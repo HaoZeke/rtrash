@@ -166,16 +166,37 @@ if [[ -n ${RTRASH_SMOKE_VOLUME:-} ]]; then
   big="$RTRASH_SMOKE_VOLUME/rtrash purge.bin"
   scratch="$RTRASH_SMOKE_VOLUME/rtrash scratch"
   mkdir -p "$scratch"
-  dd if=/dev/zero of="$big" bs=1048576 count=4 2>/dev/null
+  dd_err=$(dd if=/dev/zero of="$big" bs=1048576 count=4 2>&1) ||
+    fail "write the purge file: $dd_err"
   "$rt" put "$big" || fail "put the purge item"
-  avail=$(( $(df -k "$RTRASH_SMOKE_VOLUME" | awk 'NR==2 {print $4}') * 1024 ))
+  # A failing assignment exits under set -e (bash 3.2.57 and 5.2.21) and
+  # drops the captured text. The status is checked with errexit off.
+  set +e
+  df_out=$(df -k "$RTRASH_SMOKE_VOLUME" 2>&1)
+  df_status=$?
+  set -e
+  [[ $df_status -eq 0 ]] || fail "df: $df_out"
+  kb=$(awk 'NR==2 {print $4}' <<<"$df_out") || fail "df produced no size: $df_out"
+  [[ $kb =~ ^[0-9]+$ ]] || fail "df produced no size: $df_out"
+  avail=$(( kb * 1024 ))
   want=$(( avail + 2 * 1048576 ))
   out=$("$rt" reap -n --when-below="$want" --purge-trash --older-than=1h "$scratch" 2>&1) ||
     fail "reap --purge-trash dry run: $out"
   grep -q "would empty 1 item" <<<"$out" || fail "reap --purge-trash saw no Finder item: $out"
   listed "$big" || fail "the dry run purged the item"
+  # Same assignment exit as df. fail prints the captured text once.
+  # A hold warning on success is printed after the text has matched.
+  set +e
   out=$("$rt" empty --until-free="$want" 2>&1)
+  empty_status=$?
+  set -e
+  if [[ $empty_status -ne 0 ]]; then
+    fail "empty --until-free: $out"
+  fi
   grep -q "emptied 1 item" <<<"$out" || fail "empty --until-free: $out"
+  if [[ -n $out ]]; then
+    printf '%s\n' "$out" >&2
+  fi
   "$rt" list | has -F -- "$big" && fail "empty --until-free left the item"
   echo "ok   reap --purge-trash and empty --until-free on the volume"
 fi

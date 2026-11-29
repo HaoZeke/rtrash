@@ -1365,11 +1365,26 @@ pub fn purge_oldest(
             );
             continue;
         }
-        // An item that changed since the listing stays.
-        let path = match e.checked() {
+        // An item that changed since the listing stays. A stat that
+        // failed for another reason names the path and the OS error.
+        let path = match e.recheck() {
             Ok(p) => p,
             Err(_) if dry_run => e.path(),
-            Err(_) => continue,
+            Err(crate::finder_shared::Check::Gone) => continue,
+            Err(crate::finder_shared::Check::Changed) => {
+                eprintln!(
+                    "{prog}: {}",
+                    crate::util::Stale::Changed.reason(&crate::util::err_path(&e.path()))
+                );
+                continue;
+            }
+            Err(crate::finder_shared::Check::Os(err)) => {
+                eprintln!(
+                    "{prog}: cannot remove '{}': {err}",
+                    crate::util::err_path(&e.path())
+                );
+                continue;
+            }
         };
         let b = crate::fastdelete::disk_usage(&path);
         let inodes = 1 + crate::trash_stats::count_inodes(&path);

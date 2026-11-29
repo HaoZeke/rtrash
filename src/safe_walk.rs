@@ -12,9 +12,13 @@
 //! [`Decision::Refuse`], and an error while unlinking, leave that name,
 //! continue classified siblings, and return the first error.
 //! [`UnlinkHook::before_unlink`] runs before each `unlinkat`, and the last
-//! call before `unlinkat` is `fstatat` of that name. A regular file is held
-//! open across the check. A symlink is unlinked as itself. A name created
-//! after classification is not in the plan.
+//! call before `unlinkat` is `fstatat` of that name. A hold that misses
+//! leaves the file, prints the path and the OS error, and returns that
+//! error. A hold that opens a different inode leaves the file and returns
+//! the changed-entry error. `ELOOP` returns the changed-entry error.
+//! `EACCES` and `EPERM` keep the unheld unlink
+//! (<https://github.com/HaoZeke/rtrash/issues/49>). A symlink is unlinked
+//! as itself. A name created after classification is not in the plan.
 //!
 //! An owned directory that lacks owner rwx is widened for the operand and
 //! for a directory inside it, never for the operand's parent. Linux and
@@ -355,7 +359,17 @@ mod unix {
     }
 
     #[cfg(test)]
-    type SeamFn = fn(RawFd, &CStr);
+    pub type SeamFn = fn(RawFd, &CStr);
+    /// What [`FAIL_HOLD_OPEN`] injects in place of `openat`.
+    #[cfg(test)]
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub enum HoldOpenFail {
+        Off,
+        /// The open returns `EIO`.
+        Error,
+        /// The open returns a different inode.
+        Mismatch,
+    }
     #[cfg(test)]
     thread_local! {
         pub static BEFORE_DIR_OPEN: std::cell::Cell<Option<SeamFn>> =
@@ -365,6 +379,14 @@ mod unix {
         pub static AFTER_WIDEN: std::cell::Cell<Option<fn(RawFd)>> =
             const { std::cell::Cell::new(None) };
         pub static FAIL_GRANT_DUP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        pub static FAIL_HOLD_OPEN: std::cell::Cell<HoldOpenFail> =
+            const { std::cell::Cell::new(HoldOpenFail::Off) };
+        /// Runs when [`FAIL_HOLD_OPEN`] fires, before the walk returns.
+        /// A test uses it to replace the name the hold just refused.
+        pub static HOLD_OPEN_SWAP: std::cell::Cell<Option<SeamFn>> =
+            const { std::cell::Cell::new(None) };
+        pub static HOLD_MISS_LINE: std::cell::Cell<Option<String>> =
+            const { std::cell::Cell::new(None) };
     }
 
     #[cfg(test)]
@@ -1058,7 +1080,18 @@ mod unix {
         reject_foreign(dirfd, dir_dev, dir_mnt, &node.name, &st, look)
             .map_err(|e| tagged(at, e))?;
         let held = if is_reg(node.id) {
-            hold_regular(dirfd, &node.name, node.id).map_err(|e| tagged(at, e))?
+            match open_for_hold(dirfd, &node.name, node.id) {
+                Hold::Ready(Some(fd)) => Some(fd),
+                Hold::Ready(None) => return Err(tagged(at, changed_err())),
+                Hold::Changed(e) => return Err(tagged(at, e)),
+                Hold::Missed(e) => {
+                    report_hold_miss(at, &e);
+                    return Err(tagged(at, e));
+                }
+                // `EACCES`/`EPERM` on 929e953d. No descriptor is held, and
+                // `fresh` still accepts a reused inode. Left on purpose.
+                Hold::Denied => None,
+            }
         } else {
             None
         };
@@ -1093,24 +1126,87 @@ mod unix {
         Ok(true)
     }
 
-    fn hold_regular(dirfd: RawFd, name: &CStr, id: Id) -> io::Result<Option<OwnedFd>> {
+    /// What opening a regular file for the unlink produced.
+    enum Hold {
+        /// The descriptor of that file, or none when the open returned a
+        /// different inode. None is refused before `unlinkat`.
+        Ready(Option<OwnedFd>),
+        /// `ELOOP`. The changed-entry error is returned and the name stays.
+        Changed(io::Error),
+        /// The open or fstat failed. The file is left in place; the path
+        /// and the OS error are printed and returned.
+        Missed(io::Error),
+        /// `EACCES` or `EPERM`. The walk continues with no descriptor.
+        Denied,
+    }
+
+    /// Hold `name` across the unlink when the open returns that file.
+    fn open_for_hold(dirfd: RawFd, name: &CStr, id: Id) -> Hold {
+        #[cfg(test)]
+        match FAIL_HOLD_OPEN.with(|c| c.replace(HoldOpenFail::Off)) {
+            HoldOpenFail::Error => {
+                note_hold_swap(dirfd, name);
+                return hold_from_error(io::Error::from_raw_os_error(libc::EIO));
+            }
+            HoldOpenFail::Mismatch => {
+                note_hold_swap(dirfd, name);
+                return Hold::Ready(None);
+            }
+            HoldOpenFail::Off => {}
+        }
         let fd = unsafe { libc::openat(dirfd, name.as_ptr(), hold_flags()) };
         if fd < 0 {
-            let e = io::Error::last_os_error();
-            if e.raw_os_error() == Some(libc::ELOOP) {
-                return Err(changed_err());
-            }
-            if e.kind() == io::ErrorKind::PermissionDenied {
-                return Ok(None);
-            }
-            return Err(e);
+            return hold_from_error(io::Error::last_os_error());
         }
         let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-        let st = fstat_fd(fd.as_raw_fd())?;
-        if !same(&st, id) {
-            return Err(changed_err());
+        match fstat_fd(fd.as_raw_fd()) {
+            Ok(st) if same(&st, id) => Hold::Ready(Some(fd)),
+            Ok(_) => Hold::Ready(None),
+            Err(e) => Hold::Missed(e),
         }
-        Ok(Some(fd))
+    }
+
+    #[cfg(test)]
+    fn note_hold_swap(dirfd: RawFd, name: &CStr) {
+        if let Some(f) = HOLD_OPEN_SWAP.with(|c| c.take()) {
+            f(dirfd, name);
+        }
+    }
+
+    fn hold_from_error(e: io::Error) -> Hold {
+        if e.raw_os_error() == Some(libc::ELOOP) {
+            Hold::Changed(changed_err())
+        } else if denied(&e) {
+            Hold::Denied
+        } else {
+            Hold::Missed(e)
+        }
+    }
+
+    /// argv0's file name, the same name `main` starts from.
+    fn program_name() -> String {
+        std::env::args_os()
+            .next()
+            .as_ref()
+            .and_then(|arg| Path::new(arg).file_name())
+            .map(crate::util::str_from_os_ref)
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| "rtrash".to_string())
+    }
+
+    pub(super) fn hold_miss_line(at: &Path, err: &io::Error) -> String {
+        format!(
+            "{}: warning: left '{}' in place: {err}",
+            program_name(),
+            crate::util::err_path(at)
+        )
+    }
+
+    fn report_hold_miss(at: &Path, err: &io::Error) {
+        let line = hold_miss_line(at, err);
+        #[cfg(test)]
+        HOLD_MISS_LINE.with(|c| c.set(Some(line.clone())));
+        eprintln!("{line}");
     }
 
     struct CFrame {
@@ -1995,8 +2091,12 @@ mod tests {
             super::unix::BEFORE_GRANT.with(|c| c.set(None));
             super::unix::AFTER_WIDEN.with(|c| c.set(None));
             super::unix::FAIL_GRANT_DUP.with(|c| c.set(false));
+            super::unix::FAIL_HOLD_OPEN.with(|c| c.set(super::unix::HoldOpenFail::Off));
+            super::unix::HOLD_OPEN_SWAP.with(|c| c.set(None));
+            super::unix::HOLD_MISS_LINE.with(|c| c.set(None));
             SWAP_FOR.with(|s| *s.borrow_mut() = None);
             WIDENED.with(|c| c.set(0));
+            REUSED.with(|c| c.set(None));
         }
     }
 
@@ -2004,6 +2104,7 @@ mod tests {
         static SWAP_FOR: std::cell::RefCell<Option<(&'static [u8], std::ffi::CString)>> =
             const { std::cell::RefCell::new(None) };
         static WIDENED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+        static REUSED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     }
 
     fn snap_widened(fd: RawFd) {
@@ -2080,6 +2181,186 @@ mod tests {
         assert_eq!(mode_of(&dir), 0o555);
         assert!(sub.is_dir(), "the directory operand itself stays");
         set_mode(&dir, 0o755);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn arm_hold(kind: super::unix::HoldOpenFail, swap: Option<super::unix::SeamFn>) -> ClearSeam {
+        let clear = ClearSeam;
+        super::unix::FAIL_HOLD_OPEN.with(|c| c.set(kind));
+        super::unix::HOLD_OPEN_SWAP.with(|c| c.set(swap));
+        clear
+    }
+
+    fn hold_line_names(path: &Path, err: &io::Error) {
+        let line = super::unix::HOLD_MISS_LINE
+            .with(|c| c.take())
+            .expect("the hold failure is reported");
+        assert!(
+            line.contains(&path.display().to_string()),
+            "the path is in the report: {line}"
+        );
+        assert!(
+            line.contains(&err.to_string()),
+            "the OS error is in the report: {line}"
+        );
+    }
+
+    fn file_id(path: &Path) -> (u64, u64) {
+        use std::os::unix::fs::MetadataExt;
+        let m = fs::symlink_metadata(path).unwrap();
+        (m.dev(), m.ino())
+    }
+
+    /// Drop `name` and create it again until the same device and inode come
+    /// back. `None` means 64 creates each got a new inode; the name is gone.
+    fn reuse_the_inode(dirfd: RawFd, name: &CStr) -> Option<()> {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe { libc::fstatat(dirfd, name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) },
+            0,
+            "{}",
+            io::Error::last_os_error()
+        );
+        let (dev, ino) = (st.st_dev, st.st_ino);
+        assert_eq!(unsafe { libc::unlinkat(dirfd, name.as_ptr(), 0) }, 0);
+        for _ in 0..64 {
+            let fd = unsafe {
+                libc::openat(
+                    dirfd,
+                    name.as_ptr(),
+                    libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY | libc::O_CLOEXEC,
+                    0o644,
+                )
+            };
+            assert!(fd >= 0, "{}", io::Error::last_os_error());
+            assert_eq!(unsafe { libc::write(fd, b"POISON".as_ptr().cast(), 6) }, 6);
+            let mut now: libc::stat = unsafe { std::mem::zeroed() };
+            assert_eq!(unsafe { libc::fstat(fd, &mut now) }, 0);
+            unsafe { libc::close(fd) };
+            if now.st_dev == dev && now.st_ino == ino {
+                return Some(());
+            }
+            assert_eq!(unsafe { libc::unlinkat(dirfd, name.as_ptr(), 0) }, 0);
+        }
+        None
+    }
+
+    fn note_reused_inode(dirfd: RawFd, name: &CStr) {
+        let reused = reuse_the_inode(dirfd, name);
+        REUSED.with(|cell| cell.set(Some(reused.is_some())));
+    }
+
+    fn skip_without_a_reused_inode(root: &Path) -> bool {
+        match REUSED.with(|cell| cell.take()) {
+            Some(true) => false,
+            Some(false) => {
+                crate::test_skip::skip(
+                    "the filesystem did not reuse the inode in 64 creates; skipping",
+                );
+                let _ = fs::remove_dir_all(root);
+                true
+            }
+            None => panic!("the hold seam did not run"),
+        }
+    }
+
+    fn swap_in_a_symlink(dirfd: RawFd, name: &CStr) {
+        let aside = std::ffi::CString::new([name.to_bytes(), b".aside"].concat()).unwrap();
+        assert_eq!(
+            unsafe { libc::renameat(dirfd, name.as_ptr(), dirfd, aside.as_ptr()) },
+            0,
+            "{}",
+            io::Error::last_os_error()
+        );
+        assert_eq!(
+            unsafe { libc::symlinkat(aside.as_ptr(), dirfd, name.as_ptr()) },
+            0,
+            "{}",
+            io::Error::last_os_error()
+        );
+    }
+
+    #[test]
+    fn a_failed_hold_is_reported_and_the_file_stays() {
+        let root = tmp("holdopen");
+        let dir = root.join("files");
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("f");
+        fs::write(&path, b"x").unwrap();
+        let _clear = arm_hold(super::unix::HoldOpenFail::Error, None);
+        let err = unlink_tree(&path, &mut Allow).unwrap_err();
+        let eio = io::Error::from_raw_os_error(libc::EIO);
+        assert!(err.to_string().contains(&eio.to_string()), "{err}");
+        hold_line_names(&path, &eio);
+        assert_eq!(fs::read(&path).unwrap(), b"x");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_reused_inode_survives_a_failed_hold() {
+        let root = tmp("holdreuse");
+        let dir = root.join("files");
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("f");
+        fs::write(&path, b"x").unwrap();
+        let id = file_id(&path);
+        let _clear = arm_hold(super::unix::HoldOpenFail::Error, Some(note_reused_inode));
+        let err = unlink_tree(&path, &mut Allow).unwrap_err();
+        if skip_without_a_reused_inode(&root) {
+            return;
+        }
+        let eio = io::Error::from_raw_os_error(libc::EIO);
+        assert!(err.to_string().contains(&eio.to_string()), "{err}");
+        hold_line_names(&path, &eio);
+        assert_eq!(file_id(&path), id, "the reused inode is still there");
+        assert_eq!(fs::read(&path).unwrap(), b"POISON");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_reused_inode_survives_a_mismatched_hold() {
+        let root = tmp("holdmismatch");
+        let dir = root.join("files");
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("f");
+        fs::write(&path, b"x").unwrap();
+        let id = file_id(&path);
+        let _clear = arm_hold(super::unix::HoldOpenFail::Mismatch, Some(note_reused_inode));
+        let err = unlink_tree(&path, &mut Allow).unwrap_err();
+        if skip_without_a_reused_inode(&root) {
+            return;
+        }
+        assert!(
+            err.to_string().contains("changed"),
+            "a different inode is refused: {err}"
+        );
+        assert!(super::unix::HOLD_MISS_LINE.with(|c| c.take()).is_none());
+        assert_eq!(file_id(&path), id, "the reused inode is still there");
+        assert_eq!(fs::read(&path).unwrap(), b"POISON");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_symlink_swapped_in_on_a_failed_hold_stays() {
+        let root = tmp("holdlink");
+        let dir = root.join("files");
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("f");
+        fs::write(&path, b"x").unwrap();
+        let _clear = arm_hold(super::unix::HoldOpenFail::Error, Some(swap_in_a_symlink));
+        let err = unlink_tree(&path, &mut Allow).unwrap_err();
+        let eio = io::Error::from_raw_os_error(libc::EIO);
+        assert!(err.to_string().contains(&eio.to_string()), "{err}");
+        hold_line_names(&path, &eio);
+        assert!(
+            fs::symlink_metadata(&path)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the swapped symlink stays"
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"x");
+        assert_eq!(fs::read(dir.join("f.aside")).unwrap(), b"x");
         let _ = fs::remove_dir_all(&root);
     }
 

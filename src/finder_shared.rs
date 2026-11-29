@@ -37,6 +37,16 @@ pub struct Entry {
 /// the name, or even the inode, of a removed one still differs.
 type ItemId = (u64, u64, i64, i64);
 
+/// Why [`Entry::recheck`] did not hand back the scanned item.
+pub(crate) enum Check {
+    /// Nothing is at the path.
+    Gone,
+    /// A different item is at the path.
+    Changed,
+    /// The stat failed, and the path may still be there.
+    Os(std::io::Error),
+}
+
 fn item_id(m: &fs::Metadata) -> ItemId {
     use std::os::unix::fs::MetadataExt;
     (m.dev(), m.ino(), m.ctime(), m.ctime_nsec())
@@ -73,11 +83,21 @@ impl Entry {
     /// remove or restore another one (round 246). Every rm, restore and
     /// empty of a listed item takes its path from here.
     pub fn checked(&self) -> Result<PathBuf, Stale> {
+        self.recheck().map_err(|c| match c {
+            Check::Changed => Stale::Changed,
+            Check::Gone | Check::Os(_) => Stale::Gone,
+        })
+    }
+
+    /// [`checked`] with the OS error kept when the stat failed for a
+    /// reason other than a missing path.
+    pub(crate) fn recheck(&self) -> Result<PathBuf, Check> {
         let path = self.path();
-        match fs::symlink_metadata(&path) {
-            Err(_) => Err(Stale::Gone),
-            Ok(m) if Some(item_id(&m)) == self.id => Ok(path),
-            Ok(_) => Err(Stale::Changed),
+        match crate::util::look(&path) {
+            crate::util::Look::Gone => Err(Check::Gone),
+            crate::util::Look::Unreachable(e) => Err(Check::Os(e)),
+            crate::util::Look::There(m) if Some(item_id(&m)) == self.id => Ok(path),
+            crate::util::Look::There(_) => Err(Check::Changed),
         }
     }
 
