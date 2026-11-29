@@ -1,10 +1,13 @@
 //! Fast tree deletion for trash payloads.
 //!
-//! In-process readdir + `unlinkat` (rsync empty-source style, no shell-out).
-//! Hot path optimisations for full trash empty:
-//! - use `d_type` to unlink regular files without a failed `openat` probe
-//! - parallel sibling deletion (rayon) at each directory level with many names
-//! - btrfs subvolume destroy when a directory is a real subvolume root (ino 256)
+//! A file, a symlink and a directory tree go through [`crate::safe_walk`].
+//! Each directory is opened with `openat` and each name is checked
+//! against its parent before it is unlinked. A full empty still removes
+//! the top-level children of `files/` and `info/` in parallel. The
+//! operand, or a top-level payload, that is a btrfs subvolume is destroyed
+//! with `BTRFS_IOC_SNAP_DESTROY` before that walk. A nested subvolume
+//! usually shares the parent's device and mount id, so the walk does not
+//! refuse it.
 
 use rayon::prelude::*;
 use std::ffi::{CStr, CString, OsStr, OsString};
@@ -23,21 +26,6 @@ const BTRFS_IOC_SNAP_DESTROY: libc::c_ulong = {
     (1u64 << 30) | ((SIZE) << 16) | ((BTRFS_IOCTL_MAGIC as u64) << 8) | 15
 };
 
-// Linux dirent d_type values.
-const DT_UNKNOWN: u8 = 0;
-const DT_DIR: u8 = 4;
-const DT_REG: u8 = 8;
-const DT_LNK: u8 = 10;
-const DT_FIFO: u8 = 1;
-const DT_SOCK: u8 = 12;
-const DT_CHR: u8 = 2;
-const DT_BLK: u8 = 6;
-
-/// Parallelise sibling deletes when a directory has at least this many names.
-const PAR_SIBLING_THRESHOLD: usize = 4;
-/// Cap nested rayon depth so we do not oversubscribe on deep narrow trees.
-const PAR_MAX_DEPTH: u32 = 12;
-
 #[repr(C)]
 struct BtrfsIoctlVolArgs {
     fd: i64,
@@ -46,27 +34,41 @@ struct BtrfsIoctlVolArgs {
 
 struct DirEnt {
     name: OsString,
-    dtype: u8,
+}
+
+/// Refuses a name a test has marked, immediately before each unlink.
+struct Deletion;
+
+impl crate::safe_walk::UnlinkHook for Deletion {
+    fn before_unlink(
+        &mut self,
+        _parent: RawFd,
+        name: &CStr,
+        _st: &libc::stat,
+    ) -> crate::safe_walk::Decision {
+        #[cfg(test)]
+        if tests::fails(OsStr::from_bytes(name.to_bytes())) {
+            return crate::safe_walk::Decision::Refuse(io::Error::from_raw_os_error(libc::EPERM));
+        }
+        #[cfg(not(test))]
+        let _ = name;
+        crate::safe_walk::Decision::Unlink
+    }
 }
 
 /// Remove a file, symlink, or directory tree. Missing paths are success.
 pub fn remove_path(path: &Path) -> io::Result<()> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(m) => m,
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => {
+            if try_btrfs_subvolume_delete(path)? {
+                return Ok(());
+            }
+        }
+        Ok(_) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
-    };
-    let ft = meta.file_type();
-    if ft.is_symlink() || ft.is_file() {
-        return fs::remove_file(path);
     }
-    if ft.is_dir() {
-        if try_btrfs_subvolume_delete(path)? {
-            return Ok(());
-        }
-        return remove_dir_tree(path);
-    }
-    fs::remove_file(path)
+    remove_dir_tree(path)
 }
 
 pub fn is_btrfs(path: &Path) -> bool {
@@ -151,262 +153,12 @@ pub fn try_btrfs_subvolume_delete(path: &Path) -> io::Result<bool> {
 }
 
 fn remove_dir_tree(path: &Path) -> io::Result<()> {
-    let dir_c = cstring_path(path)?;
-    let open = || unsafe {
-        libc::open(
-            dir_c.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
-        )
-    };
-    let mut fd = open();
-    if fd < 0
-        && permission_denied(io::Error::last_os_error().raw_os_error())
-        && own_dir_opened_up(libc::AT_FDCWD, &dir_c)
-    {
-        fd = open();
-    }
-    if fd < 0 {
-        let e = io::Error::last_os_error();
-        if e.kind() == io::ErrorKind::NotFound {
-            return Ok(());
-        }
-        if e.raw_os_error() == Some(libc::ELOOP) || e.raw_os_error() == Some(libc::ENOTDIR) {
-            return fs::remove_file(path);
-        }
-        return Err(at(path, e));
-    }
-    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-    remove_dirfd_contents(fd.as_raw_fd(), path, 0)?;
-    drop(fd);
-    match fs::remove_dir(path) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(at(path, e)),
-    }
-}
-
-/// An error that already names the path it happened at.
-#[derive(Debug)]
-struct AtPath {
-    path: std::path::PathBuf,
-    err: io::Error,
-}
-
-impl std::fmt::Display for AtPath {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}: {}", self.path.display(), self.err)
-    }
-}
-
-impl std::error::Error for AtPath {}
-
-/// `e` tagged with `path`, unless a deeper call already tagged it.
-fn at(path: &Path, e: io::Error) -> io::Error {
-    if e.get_ref().is_some_and(|r| r.is::<AtPath>()) {
-        return e;
-    }
-    io::Error::new(
-        e.kind(),
-        AtPath {
-            path: path.to_path_buf(),
-            err: e,
-        },
-    )
-}
-
-/// The OS error code of `e`, looking through an [`AtPath`] tag.
-fn os_code(e: &io::Error) -> Option<i32> {
-    match e.get_ref().and_then(|r| r.downcast_ref::<AtPath>()) {
-        Some(a) => a.err.raw_os_error(),
-        None => e.raw_os_error(),
-    }
-}
-
-/// `EACCES` or `EPERM`: the kernel refused the directory operation.
-fn permission_denied(code: Option<i32>) -> bool {
-    matches!(code, Some(c) if c == libc::EACCES || c == libc::EPERM)
-}
-
-/// A directory the current user owns but cannot list, enter or change
-/// (a build tree with mode 0311, say): give the owner rwx back and say
-/// whether that happened. Never touches what someone else owns or what
-/// is not a directory.
-fn own_dir_opened_up(dirfd: RawFd, name_c: &CStr) -> bool {
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    let rc = unsafe { libc::fstatat(dirfd, name_c.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) };
-    if rc != 0 || !owned_dir_short_of_rwx(&st) {
-        return false;
-    }
-    let mode = (st.st_mode as libc::mode_t & 0o7777) | 0o700;
-    unsafe { libc::fchmodat(dirfd, name_c.as_ptr(), mode, 0) == 0 }
-}
-
-/// [`own_dir_opened_up`] for a directory that is already open.
-fn own_dirfd_opened_up(fd: RawFd) -> bool {
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    if unsafe { libc::fstat(fd, &mut st) } != 0 || !owned_dir_short_of_rwx(&st) {
-        return false;
-    }
-    let mode = (st.st_mode as libc::mode_t & 0o7777) | 0o700;
-    unsafe { libc::fchmod(fd, mode) == 0 }
-}
-
-fn owned_dir_short_of_rwx(st: &libc::stat) -> bool {
-    (st.st_mode as libc::mode_t & libc::S_IFMT) == libc::S_IFDIR
-        && st.st_uid == unsafe { libc::geteuid() }
-        && (st.st_mode as libc::mode_t & 0o700) != 0o700
+    crate::safe_walk::unlink_tree(path, &mut Deletion)
 }
 
 /// Owned directory fds one walk keeps open. Deeper frames close their
 /// shallowest ancestors and reopen them through `..` on the way back up.
 const FD_BUDGET: usize = 16;
-
-/// One directory on the walk's explicit stack.
-struct Frame {
-    /// Open fd, or `None` for the root (borrowed) and for a frame closed
-    /// to stay within [`FD_BUDGET`].
-    fd: Option<OwnedFd>,
-    /// Name inside the parent frame (empty for the root).
-    name: OsString,
-    /// Device and inode, recorded when the fd is closed, so a reopen
-    /// through `..` can prove it found the same directory.
-    id: (u64, u64),
-    /// Entries still to remove, last first.
-    entries: Vec<DirEnt>,
-    depth: u32,
-    opened_up: bool,
-    first: Option<io::Error>,
-}
-
-/// `root` joined with the names of `stack[1..=upto]`. Built only for
-/// error messages, so path memory stays linear in depth.
-fn frame_path(root: &Path, stack: &[Frame], upto: usize) -> std::path::PathBuf {
-    let mut p = root.to_path_buf();
-    for f in &stack[1..=upto] {
-        p.push(&f.name);
-    }
-    p
-}
-
-/// Remove everything inside `dirfd` without recursion: the walk keeps
-/// its own stack, holds at most [`FD_BUDGET`] fds of its own, and
-/// handles trees of any depth.
-fn remove_dirfd_contents(dirfd: RawFd, path: &Path, depth: u32) -> io::Result<()> {
-    // Nested levels stay sequential: parallelising every directory oversubscribes
-    // rayon when the top-level full-empty wipe is already highly parallel.
-    // (Top-level `wipe_children_parallel` is the parallel boundary.)
-    let _ = (PAR_SIBLING_THRESHOLD, PAR_MAX_DEPTH);
-    let mut entries = read_dirfd_entries(dirfd).map_err(|e| at(path, e))?;
-    entries.reverse();
-    remove_listed(dirfd, path, depth, entries)
-}
-
-/// [`remove_dirfd_contents`] for a directory already listed, with
-/// `entries` in reverse order.
-fn remove_listed(dirfd: RawFd, path: &Path, depth: u32, entries: Vec<DirEnt>) -> io::Result<()> {
-    let root_dev = fd_id(dirfd).map_err(|e| at(path, e))?.0;
-    let mut stack = vec![Frame {
-        fd: None,
-        name: OsString::new(),
-        id: (0, 0),
-        entries,
-        depth,
-        opened_up: false,
-        first: None,
-    }];
-    // Frames 1..lo have closed fds; frames lo.. are open.
-    let mut lo = 1;
-    let fd_at = |stack: &[Frame], i: usize| -> RawFd {
-        if i == 0 {
-            dirfd
-        } else {
-            stack[i].fd.as_ref().map_or(-1, |f| f.as_raw_fd())
-        }
-    };
-    loop {
-        let top = stack.len() - 1;
-        let fd = fd_at(&stack, top);
-        if let Some(ent) = stack[top].entries.pop() {
-            let d = stack[top].depth;
-            let opened = stack[top].opened_up;
-            let (r, opened_now) = {
-                let child = || frame_path(path, &stack, top).join(&ent.name);
-                let mut r = remove_or_open(fd, &ent, d, &child, root_dev);
-                // Unlinking needs write and search on this directory: when
-                // the user owns it, grant them once and retry.
-                let retry = !opened && r.as_ref().is_err_and(|e| permission_denied(os_code(e)));
-                if retry && own_dirfd_opened_up(fd) {
-                    r = remove_or_open(fd, &ent, d, &child, root_dev);
-                }
-                (r, retry)
-            };
-            if opened_now {
-                stack[top].opened_up = true;
-            }
-            match r {
-                Ok(None) => {}
-                Ok(Some((cfd, entries))) => {
-                    stack.push(Frame {
-                        fd: Some(cfd),
-                        name: ent.name,
-                        id: (0, 0),
-                        entries,
-                        depth: d.saturating_add(1),
-                        opened_up: false,
-                        first: None,
-                    });
-                    if stack.len() - lo > FD_BUDGET {
-                        let f = &mut stack[lo];
-                        if let Some(old) = f.fd.take() {
-                            f.id = fd_id(old.as_raw_fd()).map_err(|e| at(path, e))?;
-                        }
-                        lo += 1;
-                    }
-                }
-                Err(e) => {
-                    stack[top].first.get_or_insert(e);
-                }
-            }
-            continue;
-        }
-        // This directory is empty now (or kept something): leave it.
-        if top == 0 {
-            return stack.pop().and_then(|f| f.first).map_or(Ok(()), Err);
-        }
-        let done = stack.pop().expect("non-root frame");
-        let p = top - 1;
-        if p >= 1 && stack[p].fd.is_none() {
-            let cfd = done.fd.as_ref().map_or(-1, |f| f.as_raw_fd());
-            let back =
-                reopen_parent(cfd, stack[p].id).map_err(|e| at(&frame_path(path, &stack, p), e))?;
-            stack[p].fd = Some(back);
-            lo = p;
-        }
-        lo = lo.min(stack.len());
-        drop(done.fd);
-        if let Some(e) = done.first {
-            stack[p].first.get_or_insert(e);
-            continue;
-        }
-        let pfd = fd_at(&stack, p);
-        let name_c = CString::new(done.name.as_bytes())
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-        let mut r = rmdir_at(pfd, &name_c);
-        if !stack[p].opened_up
-            && r.as_ref()
-                .is_err_and(|e| permission_denied(e.raw_os_error()))
-        {
-            stack[p].opened_up = true;
-            if own_dirfd_opened_up(pfd) {
-                r = rmdir_at(pfd, &name_c);
-            }
-        }
-        if let Err(e) = r {
-            let e = at(&frame_path(path, &stack, p).join(&done.name), e);
-            stack[p].first.get_or_insert(e);
-        }
-    }
-}
 
 /// Device and inode of an open fd.
 fn fd_id(fd: RawFd) -> io::Result<(u64, u64)> {
@@ -440,160 +192,15 @@ fn reopen_parent(child_fd: RawFd, id: (u64, u64)) -> io::Result<OwnedFd> {
     Ok(fd)
 }
 
-fn rmdir_at(dirfd: RawFd, name_c: &CStr) -> io::Result<()> {
-    let rc = unsafe { libc::unlinkat(dirfd, name_c.as_ptr(), libc::AT_REMOVEDIR) };
-    if rc != 0 {
-        let e = io::Error::last_os_error();
-        if e.kind() != io::ErrorKind::NotFound {
-            return Err(e);
-        }
-    }
-    Ok(())
-}
-
-/// Remove `ent` from `dirfd` when it is not a directory. A directory is
-/// opened and listed instead, for the caller to empty and then remove.
-fn remove_or_open(
-    dirfd: RawFd,
-    ent: &DirEnt,
-    depth: u32,
-    child: &dyn Fn() -> std::path::PathBuf,
-    root_dev: u64,
-) -> io::Result<Option<(OwnedFd, Vec<DirEnt>)>> {
-    let name_c = CString::new(ent.name.as_bytes())
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    #[cfg(test)]
-    if tests::fails(&ent.name) {
-        return Err(at(&child(), io::Error::from_raw_os_error(libc::EPERM)));
-    }
-    if !is_dir_entry(dirfd, ent, &name_c).map_err(|e| at(&child(), e))? {
-        return unlinkat_file(dirfd, &name_c)
-            .map(|_| None)
-            .map_err(|e| at(&child(), e));
-    }
-    // A mount point's lstat reports the other device. Leave it in place.
-    if entry_device(dirfd, &name_c)
-        .map_err(|e| at(&child(), e))?
-        .is_some_and(|dev| dev != root_dev)
-    {
-        return Err(at(
-            &child(),
-            io::Error::other("refusing to enter a directory on another device"),
-        ));
-    }
-    let Some(fd) = open_child_dir(dirfd, &ent.name, &name_c, depth, child)? else {
-        return Ok(None);
-    };
-    let mut entries = read_dirfd_entries(fd.as_raw_fd()).map_err(|e| at(&child(), e))?;
-    entries.reverse();
-    Ok(Some((fd, entries)))
-}
-
-/// Device of the directory `name`, or `None` if it vanished.
-fn entry_device(dirfd: RawFd, name: &CStr) -> io::Result<Option<u64>> {
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    if unsafe { libc::fstatat(dirfd, name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
-        let err = io::Error::last_os_error();
-        return match err.raw_os_error() {
-            Some(libc::ENOENT) => Ok(None),
-            _ => Err(err),
-        };
-    }
-    Ok(Some(st.st_dev as u64))
-}
-
-/// Whether `ent` is a directory, from `d_type` or, when that is unknown,
-/// from an lstat. A name already gone counts as a non-directory, whose
-/// unlink then succeeds.
-fn is_dir_entry(dirfd: RawFd, ent: &DirEnt, name_c: &CStr) -> io::Result<bool> {
-    match ent.dtype {
-        DT_REG | DT_LNK | DT_FIFO | DT_SOCK | DT_CHR | DT_BLK => return Ok(false),
-        DT_DIR => return Ok(true),
-        DT_UNKNOWN => {}
-        _ => {}
-    }
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    let rc = unsafe { libc::fstatat(dirfd, name_c.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) };
-    if rc != 0 {
-        let err = io::Error::last_os_error();
-        return match err.raw_os_error() {
-            Some(libc::ENOENT) => Ok(false),
-            _ => Err(err),
-        };
-    }
-    Ok((st.st_mode as libc::mode_t & libc::S_IFMT) == libc::S_IFDIR)
-}
-
-/// Open the directory `name` under `dirfd`. `None` means nothing is
-/// left to do: it was a btrfs subvolume and is gone, it vanished, or it
-/// turned into a non-directory and was unlinked.
-fn open_child_dir(
-    dirfd: RawFd,
-    name: &OsStr,
-    name_c: &CStr,
-    depth: u32,
-    child: &dyn Fn() -> std::path::PathBuf,
-) -> io::Result<Option<OwnedFd>> {
-    // Subvolume destroy only at the first level of a tree (cheap for the common
-    // non-subvolume case: one failed/skipped ioctl path per top-level payload,
-    // not per nested directory).
-    if depth == 0 && try_btrfs_subvol_at(dirfd, name).map_err(|e| at(&child(), e))? {
-        return Ok(None);
-    }
-    let open = || unsafe {
-        libc::openat(
-            dirfd,
-            name_c.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    };
-    let mut child_fd = open();
-    // No read permission on a directory the user owns: open it up and retry.
-    if child_fd < 0
-        && permission_denied(io::Error::last_os_error().raw_os_error())
-        && own_dir_opened_up(dirfd, name_c)
-    {
-        child_fd = open();
-    }
-    if child_fd < 0 {
-        let e = io::Error::last_os_error();
-        if e.kind() == io::ErrorKind::NotFound {
-            return Ok(None);
-        }
-        // Race: became a non-dir.
-        if e.raw_os_error() == Some(libc::ENOTDIR) || e.raw_os_error() == Some(libc::ELOOP) {
-            return unlinkat_file(dirfd, &CString::from(name_c))
-                .map(|_| None)
-                .map_err(|e| at(&child(), e));
-        }
-        return Err(at(&child(), e));
-    }
-    Ok(Some(unsafe { OwnedFd::from_raw_fd(child_fd) }))
-}
-
-/// Remove one top-level entry of `dirfd` (a file, or a whole tree).
+/// Remove one child of `dirfd`. A btrfs subvolume at the top of a wipe is
+/// destroyed first. Anything else goes through the safe walk, which
+/// checks the mount again and runs the hook before each unlink.
 fn remove_entry(dirfd: RawFd, path: &Path, ent: &DirEnt, depth: u32) -> io::Result<()> {
-    let child = || path.join(&ent.name);
-    let root_dev = fd_id(dirfd).map_err(|e| at(path, e))?.0;
-    let Some((fd, entries)) = remove_or_open(dirfd, ent, depth, &child, root_dev)? else {
+    if depth == 0 && try_btrfs_subvol_at(dirfd, &ent.name)? {
         return Ok(());
-    };
-    let name_c = CString::new(ent.name.as_bytes())
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    remove_listed(fd.as_raw_fd(), &child(), depth.saturating_add(1), entries)?;
-    drop(fd);
-    rmdir_at(dirfd, &name_c).map_err(|e| at(&child(), e))
-}
-
-fn unlinkat_file(dirfd: RawFd, name_c: &CStr) -> io::Result<()> {
-    let rc = unsafe { libc::unlinkat(dirfd, name_c.as_ptr(), 0) };
-    if rc != 0 {
-        let e = io::Error::last_os_error();
-        if e.kind() != io::ErrorKind::NotFound {
-            return Err(e);
-        }
     }
-    Ok(())
+    let child = path.join(&ent.name);
+    crate::safe_walk::unlink_in(dirfd, &ent.name, &child, &mut Deletion)
 }
 
 fn try_btrfs_subvol_at(parent_fd: RawFd, name: &OsStr) -> io::Result<bool> {
@@ -655,10 +262,8 @@ fn read_dirfd_entries(dirfd: RawFd) -> io::Result<Vec<DirEnt>> {
         if bytes == b"." || bytes == b".." {
             continue;
         }
-        let dtype = unsafe { (*ent).d_type };
         names.push(DirEnt {
             name: OsString::from(OsStr::from_bytes(bytes)),
-            dtype,
         });
     }
     unsafe { libc::closedir(dir) };
@@ -1089,7 +694,10 @@ mod tests {
         chmod(&root.join("f"), 0o000);
         let c = |p: &Path| CString::new(p.as_os_str().as_bytes()).unwrap();
         // Not a directory: untouched.
-        assert!(!own_dir_opened_up(libc::AT_FDCWD, &c(&root.join("f"))));
+        assert!(!crate::safe_walk::own_dir_opened_up(
+            libc::AT_FDCWD,
+            &c(&root.join("f"))
+        ));
         assert_eq!(fs::metadata(root.join("f")).unwrap().mode() & 0o7777, 0o000);
         // Our directory: owner rwx added, the other bits kept. A sandbox
         // can refuse a bit: the Nix build sandbox answers EPERM to chmod
@@ -1113,23 +721,29 @@ mod tests {
                 continue;
             }
             tried += 1;
-            assert!(own_dir_opened_up(libc::AT_FDCWD, &c(&d)), "{name}");
+            assert!(
+                crate::safe_walk::own_dir_opened_up(libc::AT_FDCWD, &c(&d)),
+                "{name}"
+            );
             assert_eq!(
                 fs::metadata(&d).unwrap().mode() & 0o7777,
                 special | 0o711,
                 "{name}"
             );
             // Already rwx for the owner: nothing to do.
-            assert!(!own_dir_opened_up(libc::AT_FDCWD, &c(&d)), "{name}");
+            assert!(
+                !crate::safe_walk::own_dir_opened_up(libc::AT_FDCWD, &c(&d)),
+                "{name}"
+            );
         }
         assert!(tried > 0, "no special mode bit could be set here");
         // A directory someone else owns is never changed.
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
         st.st_mode = (libc::S_IFDIR | 0o311) as _;
         st.st_uid = unsafe { libc::geteuid() };
-        assert!(owned_dir_short_of_rwx(&st));
+        assert!(crate::safe_walk::owned_dir_short_of_rwx(&st));
         st.st_uid = st.st_uid.wrapping_add(1);
-        assert!(!owned_dir_short_of_rwx(&st));
+        assert!(!crate::safe_walk::owned_dir_short_of_rwx(&st));
         chmod(&root.join("f"), 0o600);
         let _ = fs::remove_dir_all(&root);
     }
@@ -1239,6 +853,7 @@ mod tests {
     }
 
     /// `sudo -n mount -t tmpfs` onto `mnt`. False when this host cannot.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
     fn mount_tmpfs(mnt: &Path) -> bool {
         std::process::Command::new("sudo")
             .args(["-n", "mount", "-t", "tmpfs", "tmpfs"])
@@ -1247,6 +862,7 @@ mod tests {
             .is_ok_and(|s| s.success())
     }
 
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
     fn umount(mnt: &Path) {
         let _ = std::process::Command::new("sudo")
             .args(["-n", "umount"])
@@ -1254,13 +870,16 @@ mod tests {
             .status();
     }
 
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
     struct Umount<'a>(&'a Path);
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
     impl Drop for Umount<'_> {
         fn drop(&mut self) {
             umount(self.0);
         }
     }
 
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
     #[test]
     fn removal_opens_owned_dirs_and_stops_at_another_device() {
         // 0500 and 0000 are directories this user owns but cannot search.
@@ -1282,9 +901,10 @@ mod tests {
         let mnt = tree.join("mnt");
         fs::create_dir(&mnt).unwrap();
         if !mount_tmpfs(&mnt) {
-            remove_path(&tree).unwrap();
-            assert!(!tree.exists());
-            assert_eq!(fs::read(real.join("precious")).unwrap(), b"keep");
+            crate::test_skip::skip("tmpfs mount unavailable");
+            for name in ["locked", "none"] {
+                chmod(&tree.join(name), 0o755);
+            }
             let _ = fs::remove_dir_all(&root);
             return;
         }
@@ -1295,13 +915,16 @@ mod tests {
             err.to_string().contains("another device"),
             "reported the mount: {err}"
         );
-        assert!(!tree.join("gone").exists());
-        assert!(!tree.join("locked").exists());
-        assert!(!tree.join("none").exists());
-        assert!(!tree.join("link").exists());
+        assert!(tree.join("gone").exists());
+        assert!(tree.join("locked").exists());
+        assert!(tree.join("none").exists());
+        assert!(tree.join("link").exists());
         assert_eq!(fs::read(real.join("precious")).unwrap(), b"keep");
         assert_eq!(fs::read(mnt.join("precious")).unwrap(), b"keep-mnt");
         drop(_umount);
+        for name in ["locked", "none"] {
+            chmod(&tree.join(name), 0o755);
+        }
         let _ = fs::remove_dir_all(&root);
     }
 

@@ -506,7 +506,6 @@ mod unix {
     }
 
     #[cfg(test)]
-    #[allow(dead_code)]
     pub(crate) fn own_dir_opened_up(dirfd: RawFd, name: &CStr) -> bool {
         let Ok(st) = fstat_name(dirfd, name) else {
             return false;
@@ -1461,6 +1460,9 @@ mod windows {
         crate::win_recycle::remove_forcing(path)
     }
 }
+
+#[cfg(all(test, unix))]
+pub(crate) use unix::{own_dir_opened_up, owned_dir_short_of_rwx};
 
 #[cfg(unix)]
 #[cfg(test)]

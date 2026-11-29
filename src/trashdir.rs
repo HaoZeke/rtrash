@@ -2884,7 +2884,7 @@ fn chmod_dir_fd(fd: RawFd) {
 }
 
 /// Remove a path whatever it is; used by empty, restore force-overwrite, and error cleanup.
-/// Directory trees use the bulk unlinkat walker (and btrfs subvolume destroy when applicable).
+/// The descriptor walk unlinks it (and a btrfs subvolume root is destroyed first).
 pub fn remove_any_path(path: &Path) -> io::Result<()> {
     // scratch: the primitive; permanent_guard::remove gates user data.
     crate::fastdelete::remove_path(path)

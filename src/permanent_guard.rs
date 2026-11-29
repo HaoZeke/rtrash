@@ -155,7 +155,7 @@ pub fn remove_record(path: &Path) -> io::Result<()> {
 #[cfg(windows)]
 pub fn remove(path: &Path) -> io::Result<()> {
     gate()?;
-    crate::win_recycle::remove_forcing(path)
+    crate::safe_walk::unlink_tree(path, &mut crate::safe_walk::Allow)
 }
 
 /// Whether `args` only look and delete nothing: a dry run, or help or
