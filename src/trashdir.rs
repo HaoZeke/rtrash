@@ -1225,11 +1225,23 @@ pub fn mount_points() -> Vec<PathBuf> {
 /// tests can reach those fallbacks.
 pub fn read_mount_table() -> io::Result<String> {
     const TABLE: &str = "/proc/self/mounts";
+    read_mount_file(TABLE)
+}
+
+/// `/proc/self/mountinfo`, including each mount's id. The same seam as
+/// [`read_mount_table`]: `RTRASH_TEST_NO_MOUNTS` denies it in debug builds.
+/// The safe walk uses this when `statx` returns `ENOSYS`.
+pub fn read_mountinfo() -> io::Result<String> {
+    const TABLE: &str = "/proc/self/mountinfo";
+    read_mount_file(TABLE)
+}
+
+fn read_mount_file(table: &str) -> io::Result<String> {
     if cfg!(debug_assertions) && std::env::var_os("RTRASH_TEST_NO_MOUNTS").is_some() {
         let denied = io::Error::from(io::ErrorKind::PermissionDenied);
-        return Err(io::Error::new(denied.kind(), format!("{TABLE}: {denied}")));
+        return Err(io::Error::new(denied.kind(), format!("{table}: {denied}")));
     }
-    fs::read_to_string(TABLE).map_err(|e| io::Error::new(e.kind(), format!("{TABLE}: {e}")))
+    fs::read_to_string(table).map_err(|e| io::Error::new(e.kind(), format!("{table}: {e}")))
 }
 
 /// The top of the mount `path` is on, by a walk up while the device stays

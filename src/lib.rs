@@ -82,6 +82,7 @@ pub mod retention;
 pub mod rm;
 pub mod rm_ask;
 pub mod rm_match;
+pub mod safe_walk;
 #[cfg(unix)]
 pub mod safety;
 #[cfg(unix)]

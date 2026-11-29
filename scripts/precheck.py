@@ -1070,7 +1070,8 @@ def check_removed_literals(base):
 
 REMOVAL = re.compile(r"(?<!permanent_guard::)\b(remove_any_path|remove_path|remove_any|remove_forcing|"
                      r"wipe_two_parallel|wipe_children_parallel|wipe_children_except|purge_all|"
-                     r"remove_dir_all|remove_dir|remove_file|remove_record)\s*\(")
+                     r"remove_dir_all|remove_dir|remove_file|remove_record|unlink_tree|"
+                     r"unlink_in)\s*\(")
 ANY_FN = re.compile(r"^(\s*)(?:pub(?:\([^)]*\))?\s+)?(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?"
                     r"(?:extern\s+\"[^\"]*\"\s+)?fn\s+(\w+)")
 
@@ -1139,6 +1140,14 @@ PERMANENT_ALLOW = {
                                      "not a trash item"),
     ("win_recycle.rs", "retarget_seam"): (1, "a debug seam replacing a symlink the test created, "
                                              "not a trash item"),
+    ("safe_walk.rs", "unlink_tree"): (
+        4,
+        PRIMITIVE + ": the unix walk calls unlink_in, and Windows calls remove_forcing",
+    ),
+    ("safe_walk.rs", "unlink_in"): (
+        1,
+        PRIMITIVE + ": unix unlinks with unlinkat on the held parent descriptor",
+    ),
 }
 
 
@@ -2861,8 +2870,12 @@ MOUNT_TABLE_CASES = [
 
 
 def mount_table_lines(text, reader="read_mount_table", skip=()):
-    """(fn, line) of each mount table path named outside the fn `reader`;
-    0-based `skip` lines are left out."""
+    """(fn, line) of each mount table path named outside `reader`.
+
+    `reader` is one function name, or a tuple of names that may read the
+    table. 0-based `skip` lines are left out.
+    """
+    allowed = {reader} if isinstance(reader, str) else set(reader)
     stack, out = [], []
     for n, line in enumerate(text.split("\n")):
         m = re.match(r"(\s*)(?:pub(?:\([a-z]+\))? )?(?:const )?(?:unsafe )?fn (\w+)", line)
@@ -2873,15 +2886,15 @@ def mount_table_lines(text, reader="read_mount_table", skip=()):
         if n in skip or not MOUNT_TABLE_PATH.search(line):
             continue
         fn = stack[-1][0] if stack else "(top level)"
-        if fn != reader:
+        if fn not in allowed:
             out.append((fn, n + 1))
     return out
 
 
 def check_mount_table_reads():
-    """Only trashdir::read_mount_table names a mount table path, so every
-    reader goes through its error and its debug seam. MOUNT_TABLE_CASES
-    tests the matcher."""
+    """Only trashdir::read_mount_table and trashdir::read_mountinfo name a
+    mount table path, so every reader goes through their error and the
+    debug seam. MOUNT_TABLE_CASES tests the matcher."""
     for what, text, want in MOUNT_TABLE_CASES:
         if mount_table_lines(text) != want:
             errors.append(f"scripts/precheck.py: mount_table_lines gets MOUNT_TABLE_CASES "
@@ -2890,10 +2903,13 @@ def check_mount_table_reads():
         rel = path.relative_to(ROOT).as_posix()
         raw = path.read_text(encoding="utf-8")
         skip = test_mod_lines(raw.split("\n"))
-        reader = MOUNT_TABLE_READER[1] if rel == MOUNT_TABLE_READER[0] else ""
+        reader = (
+            ("read_mount_table", "read_mountinfo") if rel == MOUNT_TABLE_READER[0] else ""
+        )
         for fn, line in mount_table_lines(rust_code(raw, strings=True), reader, skip):
             errors.append(f"{rel}:{line}: {fn} names a mount table path; read it through "
-                          "crate::trashdir::read_mount_table, which Termux may deny "
+                          "crate::trashdir::read_mount_table or "
+                          "crate::trashdir::read_mountinfo, which Termux may deny "
                           "(trash-cli #348) and tests can fail with RTRASH_TEST_NO_MOUNTS")
 
 
