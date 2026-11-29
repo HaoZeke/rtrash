@@ -1475,6 +1475,7 @@ mod tests {
     use std::os::fd::RawFd;
     use std::os::unix::ffi::OsStrExt;
     use std::path::{Path, PathBuf};
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
     use std::process::Command;
 
     fn tmp(tag: &str) -> PathBuf {
