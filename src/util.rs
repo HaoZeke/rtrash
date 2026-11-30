@@ -1156,6 +1156,12 @@ pub fn command_prog(argv0: &str, first: Option<&str>) -> String {
     }
 }
 
+/// What `rtrash wsl` says on a system that is not WSL. The name comes
+/// from [`command_prog`], the same call `main` uses for the message.
+pub fn wsl_unavailable(argv0: &str, first: Option<&str>) -> String {
+    format!("{}: wsl works only inside WSL", command_prog(argv0, first))
+}
+
 /// Whether `e` says that a path is not there: ENOENT, or ENOTDIR when a
 /// part of the path is a file (Windows: file or path not found).
 pub fn is_missing(e: &io::Error) -> bool {
@@ -1554,6 +1560,19 @@ mod tests {
         assert_eq!(super::command_prog("rm", Some("file")), "rm");
         assert_eq!(super::command_prog("rtrash", Some("-rf")), "rtrash");
         assert_eq!(super::command_prog("rtrash", None), "rtrash");
+    }
+
+    #[test]
+    fn the_wsl_message_uses_the_program_name() {
+        let msg = super::wsl_unavailable("rtrash", Some("wsl"));
+        assert_eq!(
+            msg,
+            format!(
+                "{}: wsl works only inside WSL",
+                super::command_prog("rtrash", Some("wsl"))
+            )
+        );
+        assert_ne!(msg, "rtrash: wsl works only inside WSL");
     }
 
     #[test]

@@ -2134,6 +2134,8 @@ thread_local! {
         const { std::cell::Cell::new(None) };
     static PAUSE_LOG: std::cell::RefCell<Option<Vec<u64>>> =
         const { std::cell::RefCell::new(None) };
+    static READ_LOG: std::cell::RefCell<Option<Vec<u64>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
@@ -2356,6 +2358,21 @@ fn settle_pause(wait: std::time::Duration) {
     std::thread::sleep(wait);
 }
 
+/// The read `free_until` passes to [`settle_free`]. A recording test
+/// notes how many waits had already run, so the immediate sample is
+/// the one taken before any wait.
+fn settle_read(path: &Path) -> std::io::Result<crate::space::Space> {
+    #[cfg(test)]
+    READ_LOG.with(|slot| {
+        let mut held = slot.borrow_mut();
+        if let Some(reads) = held.as_mut() {
+            let seen = PAUSE_LOG.with(|pauses| pauses.borrow().as_ref().map(Vec::len).unwrap_or(0));
+            reads.push(seen as u64);
+        }
+    });
+    crate::space::query(path)
+}
+
 /// Best-effort sync of the directory that was purged. A failure leaves
 /// the samples to read whatever the file system already publishes.
 fn publish_free(path: &Path) {
@@ -2423,7 +2440,7 @@ pub(crate) fn free_until(
         // The purge already chose its items from the immediate readings.
         // Only this last check waits, and only after a removal.
         let left = if !dry_run && purged.removed && purged.left != (0, 0) {
-            settle_free(root, floor, purged.left, crate::space::query, settle_pause)
+            settle_free(root, floor, purged.left, settle_read, settle_pause)
         } else {
             purged.left
         };
@@ -2756,6 +2773,7 @@ mod tests {
         fn drop(&mut self) {
             TEST_PURGE.with(|c| c.set(None));
             PAUSE_LOG.with(|c| *c.borrow_mut() = None);
+            READ_LOG.with(|c| *c.borrow_mut() = None);
         }
     }
 
@@ -2767,6 +2785,7 @@ mod tests {
         assert_eq!(SETTLE_WAITS_MS, [0, 100, 200, 400, 800]);
         assert_eq!(SETTLE_WAITS_MS.iter().sum::<u64>(), 1_500);
         PAUSE_LOG.with(|c| *c.borrow_mut() = Some(Vec::new()));
+        READ_LOG.with(|c| *c.borrow_mut() = Some(Vec::new()));
         TEST_PURGE.with(|c| c.set(Some((true, 90, 0))));
         let code = free_until(
             "rtrash",
@@ -2781,7 +2800,9 @@ mod tests {
             false,
         );
         let waits = PAUSE_LOG.with(|c| c.borrow().clone().unwrap());
+        let reads = READ_LOG.with(|c| c.borrow().clone().unwrap());
         assert_eq!(waits, [100, 200, 400, 800]);
+        assert_eq!(reads, [0, 1, 2, 3, 4]);
         assert_eq!(code, 1);
     }
 }

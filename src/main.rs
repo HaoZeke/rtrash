@@ -137,7 +137,10 @@ fn main() {
             Some("wsl") => rtrash::wsl_bin::run(&prog, &rest[1..]),
             #[cfg(not(unix))]
             Some("wsl") => {
-                eprintln!("{prog}: wsl works only inside WSL");
+                eprintln!(
+                    "{}",
+                    rtrash::util::wsl_unavailable(&argv0, rest.first().map(String::as_str))
+                );
                 1
             }
             Some("config") => config::run(&prog, &rest[1..]),
