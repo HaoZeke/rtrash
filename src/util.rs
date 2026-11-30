@@ -1115,13 +1115,32 @@ pub fn replace_payload_after_overwrite_seam(path: &std::path::Path) {
     }
 }
 
+/// On Windows the program name drops a trailing `.exe` in any case and
+/// is lowercase, so `TRASH-PUT.exe` is `trash-put`.
+pub fn windows_argv0(argv0: &str) -> String {
+    match argv0.len().checked_sub(4) {
+        Some(n) if argv0.is_char_boundary(n) && argv0[n..].eq_ignore_ascii_case(".exe") => {
+            argv0[..n].to_ascii_lowercase()
+        }
+        _ => argv0.to_ascii_lowercase(),
+    }
+}
+
 /// The program name on a message for this invocation.
 /// `rtrash empty` and the other named subcommands use `rtrash empty`.
 /// `rtrash put`, `rtrash keys`, a file argument and the `trash-*` names
 /// use the file name of `argv0`. `setup`, `completions` and `man` name
 /// themselves. `main` and a hold warning both call this, so the warning
-/// prefix matches the line after it.
+/// prefix matches the line after it. On Windows the file name is passed
+/// through [`windows_argv0`] first.
 pub fn command_prog(argv0: &str, first: Option<&str>) -> String {
+    let normalized;
+    let argv0 = if cfg!(windows) {
+        normalized = windows_argv0(argv0);
+        normalized.as_str()
+    } else {
+        argv0
+    };
     if argv0.starts_with("trash-") || argv0 == "rm" || argv0 == "trash" {
         return argv0.to_string();
     }
@@ -1515,6 +1534,11 @@ mod tests {
     fn the_command_name_matches_put_and_empty() {
         assert_eq!(super::command_prog("rtrash", Some("put")), "rtrash");
         assert_eq!(super::command_prog("rtrash", Some("empty")), "rtrash empty");
+        assert_eq!(super::command_prog("rtrash", Some("rm")), "rtrash rm");
+        assert_eq!(
+            super::command_prog("rtrash", Some("restore")),
+            "rtrash restore"
+        );
         assert_eq!(super::command_prog("rtrash", Some("keys")), "rtrash");
         assert_eq!(super::command_prog("rtrash", Some("setup")), "setup");
         assert_eq!(
@@ -1530,5 +1554,25 @@ mod tests {
         assert_eq!(super::command_prog("rm", Some("file")), "rm");
         assert_eq!(super::command_prog("rtrash", Some("-rf")), "rtrash");
         assert_eq!(super::command_prog("rtrash", None), "rtrash");
+    }
+
+    #[test]
+    fn a_windows_program_name_drops_exe_and_ignores_case() {
+        assert_eq!(super::windows_argv0("Rtrash.EXE"), "rtrash");
+        assert_eq!(super::windows_argv0("TRASH-PUT.exe"), "trash-put");
+        assert_eq!(super::windows_argv0("rtrash"), "rtrash");
+        assert_eq!(super::windows_argv0("file.EXE.bak"), "file.exe.bak");
+    }
+
+    /// The shared prefix, not only `main`'s copy of the strip.
+    #[cfg(windows)]
+    #[test]
+    fn the_windows_prefix_drops_exe_for_rm_and_restore() {
+        assert_eq!(super::command_prog("Rtrash.EXE", Some("rm")), "rtrash rm");
+        assert_eq!(
+            super::command_prog("Rtrash.EXE", Some("restore")),
+            "rtrash restore"
+        );
+        assert_eq!(super::command_prog("TRASH-PUT.EXE", None), "trash-put");
     }
 }

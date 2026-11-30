@@ -2127,6 +2127,25 @@ pub(crate) struct Purged {
     removed: bool,
 }
 
+// A test supplies this instead of deleting. Absent in ordinary runs.
+#[cfg(test)]
+thread_local! {
+    static TEST_PURGE: std::cell::Cell<Option<(bool, u64, u64)>> =
+        const { std::cell::Cell::new(None) };
+    static PAUSE_LOG: std::cell::RefCell<Option<Vec<u64>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn forced_purge() -> Option<Purged> {
+    TEST_PURGE.with(|c| {
+        c.take().map(|(removed, bytes, inodes)| Purged {
+            left: (bytes, inodes),
+            removed,
+        })
+    })
+}
+
 /// Empty the oldest items of this user's trashes on device `dev` until
 /// `need` (bytes, inodes) is freed, and return what is still needed:
 /// measured again after a real purge, estimated on a dry run. The
@@ -2142,6 +2161,10 @@ pub(crate) fn purge_oldest(
     dry_run: bool,
     human: crate::util::HumanOutput,
 ) -> Purged {
+    #[cfg(test)]
+    if let Some(forced) = forced_purge() {
+        return forced;
+    }
     use crate::retention::{prune, Policy, Prune};
     use std::os::unix::fs::MetadataExt;
     let dirs: Vec<crate::trashdir::TrashDir> = crate::trashdir::all()
@@ -2231,6 +2254,10 @@ pub(crate) fn purge_oldest(
     dry_run: bool,
     human: crate::util::HumanOutput,
 ) -> Purged {
+    #[cfg(test)]
+    if let Some(forced) = forced_purge() {
+        return forced;
+    }
     // The volume that holds `at`: a drive, or a volume mounted on a
     // folder, whose Recycle Bin is its own.
     // Without the `\\?\` prefix canonicalize adds, so the drive reads
@@ -2276,14 +2303,13 @@ pub(crate) fn purge_oldest(
     }
 }
 
-/// Milliseconds between free-space samples after a purge. The four waits
-/// add up to 1.5 s. The first sample is immediate, so a volume that
-/// already shows the freed blocks does not wait.
-const SETTLE_GAPS_MS: [u64; 4] = [100, 200, 400, 800];
+/// Milliseconds before each free-space sample after a purge. The first
+/// sample is immediate. The four waits after it add up to 1.5 s.
+const SETTLE_WAITS_MS: [u64; 5] = [0, 100, 200, 400, 800];
 
 /// Ask `path`'s directory to sync, so a file system can publish the
 /// blocks a purge just freed, then sample free space until `target` is
-/// met or the budget in [`SETTLE_GAPS_MS`] is spent. `read` is the
+/// met or the budget in [`SETTLE_WAITS_MS`] is spent. `read` is the
 /// free-space source and `pause` the wait. A test hands back a late
 /// reading and counts the waits without sleeping. A failed read keeps
 /// the last short figure and stops. The purge that chose the items has
@@ -2299,21 +2325,35 @@ fn settle_free(
         return left;
     }
     publish_free(path);
-    let mut left = match read(path) {
-        Ok(space) => target.need(&space),
-        Err(_) => return left,
-    };
-    for ms in SETTLE_GAPS_MS {
+    let mut left = left;
+    for ms in SETTLE_WAITS_MS {
         if left == (0, 0) {
             return left;
         }
-        pause(std::time::Duration::from_millis(ms));
+        if ms != 0 {
+            pause(std::time::Duration::from_millis(ms));
+        }
         match read(path) {
             Ok(space) => left = target.need(&space),
             Err(_) => return left,
         }
     }
     left
+}
+
+/// The wait `free_until` passes to [`settle_free`]. A recording test
+/// returns without sleeping.
+fn settle_pause(wait: std::time::Duration) {
+    #[cfg(test)]
+    if PAUSE_LOG.with(|slot| {
+        slot.borrow_mut().as_mut().is_some_and(|waits| {
+            waits.push(wait.as_millis() as u64);
+            true
+        })
+    }) {
+        return;
+    }
+    std::thread::sleep(wait);
 }
 
 /// Best-effort sync of the directory that was purged. A failure leaves
@@ -2383,13 +2423,7 @@ pub(crate) fn free_until(
         // The purge already chose its items from the immediate readings.
         // Only this last check waits, and only after a removal.
         let left = if !dry_run && purged.removed && purged.left != (0, 0) {
-            settle_free(
-                root,
-                floor,
-                purged.left,
-                crate::space::query,
-                std::thread::sleep,
-            )
+            settle_free(root, floor, purged.left, crate::space::query, settle_pause)
         } else {
             purged.left
         };
@@ -2683,8 +2717,9 @@ mod tests {
             |_| pauses += 1,
         );
         assert_eq!(left, (90, 0));
-        assert_eq!(n, 1 + SETTLE_GAPS_MS.len() as u32);
-        assert_eq!(pauses, SETTLE_GAPS_MS.len() as u32);
+        let gaps = SETTLE_WAITS_MS.iter().filter(|ms| **ms != 0).count() as u32;
+        assert_eq!(n, SETTLE_WAITS_MS.len() as u32);
+        assert_eq!(pauses, gaps);
     }
 
     /// A failed read keeps the last short figure and does not use the
@@ -2714,5 +2749,39 @@ mod tests {
         assert_eq!(left, (90, 0));
         assert_eq!(n, 2);
         assert_eq!(pauses, 1);
+    }
+
+    struct ClearSettle;
+    impl Drop for ClearSettle {
+        fn drop(&mut self) {
+            TEST_PURGE.with(|c| c.set(None));
+            PAUSE_LOG.with(|c| *c.borrow_mut() = None);
+        }
+    }
+
+    /// After a removal that is still short, `free_until` calls
+    /// `settle_free` on the pinned schedule and does not sleep.
+    #[test]
+    fn free_until_samples_on_that_schedule_after_a_removal() {
+        let _guard = ClearSettle;
+        assert_eq!(SETTLE_WAITS_MS, [0, 100, 200, 400, 800]);
+        assert_eq!(SETTLE_WAITS_MS.iter().sum::<u64>(), 1_500);
+        PAUSE_LOG.with(|c| *c.borrow_mut() = Some(Vec::new()));
+        TEST_PURGE.with(|c| c.set(Some((true, 90, 0))));
+        let code = free_until(
+            "rtrash",
+            &[std::env::temp_dir()],
+            "room",
+            Floor {
+                bytes: Some(u64::MAX),
+                ..Default::default()
+            },
+            false,
+            false,
+            false,
+        );
+        let waits = PAUSE_LOG.with(|c| c.borrow().clone().unwrap());
+        assert_eq!(waits, [100, 200, 400, 800]);
+        assert_eq!(code, 1);
     }
 }

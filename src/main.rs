@@ -86,12 +86,7 @@ fn main() {
     // On Windows a copy named trash-put.exe runs as trash-put. Names
     // there ignore case, so TRASH-PUT.exe runs as trash-put too.
     #[cfg(windows)]
-    let argv0 = match argv0.len().checked_sub(4) {
-        Some(n) if argv0.is_char_boundary(n) && argv0[n..].eq_ignore_ascii_case(".exe") => {
-            argv0[..n].to_ascii_lowercase()
-        }
-        _ => argv0.to_ascii_lowercase(),
-    };
+    let argv0 = rtrash::util::windows_argv0(&argv0);
     let mut rest = &args[1..];
     // The trash-cli names take trash-cli's command line as well.
     let joined;
@@ -142,7 +137,7 @@ fn main() {
             Some("wsl") => rtrash::wsl_bin::run(&prog, &rest[1..]),
             #[cfg(not(unix))]
             Some("wsl") => {
-                eprintln!("{argv0}: wsl works only inside WSL");
+                eprintln!("{prog}: wsl works only inside WSL");
                 1
             }
             Some("config") => config::run(&prog, &rest[1..]),
