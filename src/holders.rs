@@ -1185,6 +1185,98 @@ const SUPPORTED: bool = false;
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn scan(_s: &mut Snapshot) {}
 
+/// A process other than this one that has `dev`/`ino` open or as its
+/// working directory, read from `/proc` now. The scan ignores its own
+/// process: the deletion walk holds the descriptor it is about to unlink.
+/// Another user's process that cannot be read is not a holder.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) fn holder_of(dev: u64, ino: u64) -> Option<Hold> {
+    let me = std::process::id();
+    let dir = std::fs::read_dir("/proc").ok()?;
+    for entry in dir.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|n| n.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if pid == me {
+            continue;
+        }
+        let base = entry.path();
+        let how = if same_file(&base.join("cwd"), dev, ino) {
+            Some("cwd".to_string())
+        } else {
+            open_fd(&base.join("fd"), dev, ino)
+        };
+        let Some(how) = how else { continue };
+        let command = std::fs::read_to_string(base.join("comm"))
+            .map(|c| c.trim_end_matches('\n').to_string())
+            .unwrap_or_default();
+        return Some(Hold {
+            pid,
+            uid: None,
+            command: if command.is_empty() {
+                "unknown".to_string()
+            } else {
+                command
+            },
+            how,
+            path: PathBuf::new(),
+            cmdline: String::new(),
+            names: Vec::new(),
+        });
+    }
+    None
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn same_file(path: &Path, dev: u64, ino: u64) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).is_ok_and(|m| m.dev() == dev && m.ino() == ino)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn open_fd(dir: &Path, dev: u64, ino: u64) -> Option<String> {
+    let fds = std::fs::read_dir(dir).ok()?;
+    for fd in fds.flatten() {
+        if same_file(&fd.path(), dev, ino) {
+            return Some(format!("fd {}", fd.file_name().to_string_lossy()));
+        }
+    }
+    None
+}
+
+/// A process other than this one that has `name` in the directory `parent`
+/// open or as its working directory. macOS has no `/proc`; this asks the
+/// same libproc scan [`Snapshot`] uses and keeps a hold of this path only
+/// (`cwd` or an open file), not a file inside a directory.
+#[cfg(target_os = "macos")]
+pub(crate) fn holder_at(parent: std::os::fd::RawFd, name: &std::ffi::CStr) -> Option<Hold> {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = fd_path(parent)?;
+    let path = dir.join(std::ffi::OsStr::from_bytes(name.to_bytes()));
+    let snap = Snapshot::scan_under(std::slice::from_ref(&path), false);
+    let want = resolve(&path);
+    snap.under(&path)
+        .into_iter()
+        .find(|h| h.path == want && (h.how == "cwd" || h.how.starts_with("fd ")))
+}
+
+#[cfg(target_os = "macos")]
+fn fd_path(fd: std::os::fd::RawFd) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut buf = [0u8; 1024];
+    // SAFETY: F_GETPATH writes a NUL-terminated path into `buf`.
+    let rc = unsafe { libc::fcntl(fd, libc::F_GETPATH, buf.as_mut_ptr()) };
+    if rc == -1 {
+        return None;
+    }
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    Some(PathBuf::from(std::ffi::OsStr::from_bytes(&buf[..end])))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -61,6 +61,10 @@ unknown git work; -n reports the same refusal without deleting anything.
                      use an exact path, --id, or a basename glob instead.
       --max-count=N  refuse, deleting nothing, when more than N items
                      would go (also RTRASH_MAX_PERMANENT)
+      --refuse-in-use  leave a file another process has open, or a
+                     directory that is a process's working directory, and
+                     leave the rest of that directory. Off by default.
+                     On FreeBSD and Windows removal is unchanged
   -v, --verbose    print each permanently removed original path
       --json       emit a JSON summary (and matched originals array)
       --help       display this help and exit
@@ -98,6 +102,7 @@ fn run_inner(prog: &str, args: &[String]) -> i32 {
     let mut ids: Vec<String> = Vec::new();
     let mut all_matches = false;
     let mut batch: Option<String> = None;
+    let mut refuse_in_use = false;
     let mut size = list::SizeFilter::default();
 
     let mut no_more_opts = false;
@@ -198,6 +203,7 @@ fn run_inner(prog: &str, args: &[String]) -> i32 {
             a if a.starts_with("--trash-dir=") => {
                 trash_dirs.push(crate::util::arg_path(&a["--trash-dir=".len()..]));
             }
+            "--refuse-in-use" => refuse_in_use = true,
             a if a.starts_with("--max-count=") => match crate::permanent_guard::max_count_arg(a) {
                 Some(Ok(n)) => crate::permanent_guard::set_max_count(n),
                 _ => {
@@ -255,6 +261,7 @@ fn run_inner(prog: &str, args: &[String]) -> i32 {
         i += 1;
     }
 
+    let _refuse = crate::fastdelete::arm_refuse_in_use(refuse_in_use);
     if let Err(e) = size.check() {
         eprintln!("{prog}: {e}");
         return 2;
@@ -543,6 +550,14 @@ fn run_inner(prog: &str, args: &[String]) -> i32 {
         let sz = size_of(entry);
         if dry_run {
             let payload_scanned = crate::util::join_name(&entry.dir.files(), &entry.name);
+            if let Err(e) = crate::fastdelete::preview(&payload_scanned) {
+                eprintln!(
+                    "{prog}: cannot remove '{}': {e}",
+                    crate::util::err_path(&payload_scanned)
+                );
+                status = 1;
+                continue;
+            }
             if !force && !crate::util::is_gone(&payload_scanned) {
                 if let Some(work) = crate::du_git::risky_tree(&payload_scanned) {
                     eprintln!(

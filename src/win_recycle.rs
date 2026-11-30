@@ -3147,7 +3147,7 @@ on Windows (there is no FreeDesktop layout here).
             match arg.as_str() {
                 "-n" | "--dry-run" => dry_run = true,
                 "-v" | "--verbose" => verbose = true,
-                "-f" | "--force" | "--plain" | "--home-only" => {}
+                "-f" | "--force" | "--plain" | "--home-only" | "--refuse-in-use" => {}
                 "--json" => json = true,
                 "--all" => every = true,
                 a if a.starts_with("--max-count=") => {
@@ -3217,6 +3217,7 @@ rm --all-matches for all. A number or a duration is an age, not a path.
                    (default oldest)
       --max-count=N  refuse, deleting nothing, when more than N items
                    would go (also RTRASH_MAX_PERMANENT)
+      --refuse-in-use  accepted; Windows removal is unchanged
       --all      let an empty with no DAYS, --max-size or --until-free
                    remove items other puts left; without it such an
                    empty asks on a terminal and refuses elsewhere unless
@@ -5019,7 +5020,7 @@ registry), then the total and the free space on each (a warning under
                 }
                 a if a.starts_with("--batch=") => batch = Some(a["--batch=".len()..].to_string()),
                 "-v" | "--verbose" => verbose = true,
-                "--home-only" => {}
+                "--home-only" | "--refuse-in-use" => {}
                 "--help" => {
                     print!(
                         "\
@@ -5062,6 +5063,7 @@ left in place.
                   without it, those entries are refused
       --max-count=N  refuse, deleting nothing, when more than N items
                    would go (also RTRASH_MAX_PERMANENT)
+      --refuse-in-use  accepted; Windows removal is unchanged
   -v, --verbose  print each path
       --json     print a JSON summary (and the matched originals)
       --help     display this help and exit

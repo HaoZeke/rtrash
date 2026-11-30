@@ -613,6 +613,21 @@ items would go for good.
 It overrides
 .BR RTRASH_MAX_PERMANENT .
 .TP
+.B \-\-refuse\-in\-use
+Leave a file another process has open, or a directory that is some
+process's working directory, and leave every other name in that
+directory.
+The check reads the holder at the moment the name is about to be
+unlinked.
+On Linux and Android it reads
+.B /proc
+for that device and inode.
+On macOS it asks the same process list
+.B who
+uses, and matches the path of the name.
+On FreeBSD and Windows the flag is accepted and removal is unchanged.
+A process can open the name after the check and before it is unlinked.
+.TP
 .BI \-\-max\-size =SIZE
 Remove items until the trash directories in scope, taken together, fit in
 .IR SIZE .
@@ -4737,6 +4752,10 @@ Refuse with exit 2, deleting nothing, when more than
 items would go for good.
 It overrides
 .BR RTRASH_MAX_PERMANENT .
+.TP
+.B \-\-refuse\-in\-use
+The same refusal as
+.BR "empty \-\-refuse\-in\-use" .
 .TP
 .BI \-\-batch =ID
 Only items from one put run: an

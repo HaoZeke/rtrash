@@ -35,6 +35,9 @@
 //! Windows keeps [`crate::win_recycle::remove_forcing`]. The hook runs once
 //! for the operand. There is no directory descriptor, no mount id, and no
 //! held file descriptor.
+//!
+//! A process can open the name after `before_unlink` returns and before
+//! `unlinkat`; that window stays open.
 
 #[cfg(unix)]
 use std::ffi::CStr;
@@ -56,6 +59,14 @@ pub trait UnlinkHook {
         name: &CStr,
         st: &libc::stat,
     ) -> Decision;
+
+    /// When true, this directory is checked as soon as it is opened,
+    /// and a refusal of it or of any direct child leaves every name in
+    /// it. Each name that is still unlinked is checked again immediately
+    /// before its `unlinkat`.
+    fn keeps_directory(&self) -> bool {
+        false
+    }
 }
 
 #[cfg(windows)]
@@ -1066,6 +1077,71 @@ mod unix {
         }
     }
 
+    /// Pause in debug builds when `name` is `RTRASH_TEST_UNLINK_GATE`, after
+    /// writing `RTRASH_TEST_UNLINK_READY`, until `RTRASH_TEST_UNLINK_GO`
+    /// appears or five seconds pass. The pause is before the hook, so a
+    /// test can open the file after the walk has reached this unlink.
+    fn pause_unlink_gate(name: &CStr) {
+        if !cfg!(debug_assertions) {
+            return;
+        }
+        let Some(gate) = std::env::var_os("RTRASH_TEST_UNLINK_GATE") else {
+            return;
+        };
+        if OsStr::from_bytes(name.to_bytes()) != gate {
+            return;
+        }
+        if let Some(ready) = std::env::var_os("RTRASH_TEST_UNLINK_READY") {
+            let _ = crate::file_replace::write_own(Path::new(&ready), b"1");
+        }
+        let Some(go) = std::env::var_os("RTRASH_TEST_UNLINK_GO") else {
+            return;
+        };
+        let go = PathBuf::from(go);
+        let start = std::time::Instant::now();
+        while !go.exists() && start.elapsed() < std::time::Duration::from_secs(5) {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    /// The directory itself, checked as soon as it is open and before any
+    /// child is unlinked. `Err` is a stat failure. `Ok(Some)` is a refusal.
+    fn held_here(
+        parent: RawFd,
+        node: &Node,
+        at: &Path,
+        hook: &mut dyn UnlinkHook,
+    ) -> io::Result<Option<io::Error>> {
+        let Some(st) = fresh(parent, &node.name, node.id, at)? else {
+            return Ok(None);
+        };
+        Ok(match hook.before_unlink(parent, &node.name, &st) {
+            Decision::Refuse(e) => Some(tagged(at, e)),
+            _ => None,
+        })
+    }
+
+    /// A direct child the hook refuses, checked now. Missing or changed
+    /// names are left to the unlink loop.
+    fn held_child(
+        dirfd: RawFd,
+        children: &[Node],
+        at: &Path,
+        hook: &mut dyn UnlinkHook,
+    ) -> Option<io::Error> {
+        for child in children {
+            let child_at = at.join(OsStr::from_bytes(child.name.to_bytes()));
+            let st = match fresh(dirfd, &child.name, child.id, &child_at) {
+                Ok(Some(st)) => st,
+                _ => continue,
+            };
+            if let Decision::Refuse(e) = hook.before_unlink(dirfd, &child.name, &st) {
+                return Some(tagged(&child_at, e));
+            }
+        }
+        None
+    }
+
     fn unlink_leaf(
         dirfd: RawFd,
         dir_dev: u64,
@@ -1097,6 +1173,7 @@ mod unix {
         } else {
             None
         };
+        pause_unlink_gate(&node.name);
         match hook.before_unlink(dirfd, &node.name, &st) {
             Decision::Unlink => {}
             Decision::Skip => return Ok(false),
@@ -1372,6 +1449,28 @@ mod unix {
         loop {
             let top = stack.len() - 1;
             if stack[top].next < stack[top].node.children.len() {
+                if stack[top].next == 0 && hook.keeps_directory() {
+                    let parent = if top == 0 {
+                        parent_fd
+                    } else {
+                        frame_cfd(&stack[top - 1])
+                    };
+                    let at = stack[top].at.clone();
+                    let held = held_here(parent, &stack[top].node, &at, hook);
+                    if let Ok(Some(e)) | Err(e) = held {
+                        stack[top].kept = true;
+                        stack[top].failed.get_or_insert(e);
+                        stack[top].next = stack[top].node.children.len();
+                        continue;
+                    }
+                    let dirfd = frame_cfd(&stack[top]);
+                    if let Some(e) = held_child(dirfd, &stack[top].node.children, &at, hook) {
+                        stack[top].kept = true;
+                        stack[top].failed.get_or_insert(e);
+                        stack[top].next = stack[top].node.children.len();
+                        continue;
+                    }
+                }
                 let i = stack[top].next;
                 stack[top].next += 1;
                 let child = std::mem::take(&mut stack[top].node.children[i]);

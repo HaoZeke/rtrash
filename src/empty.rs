@@ -37,6 +37,10 @@ permanent delete). Use --plain to skip the TUI.
   -f, --force      do not ask (cancels an earlier -i)
       --max-count=N  refuse, deleting nothing, when more than N items
                      would go (also RTRASH_MAX_PERMANENT)
+      --refuse-in-use  leave a file another process has open, or a
+                     directory that is a process's working directory, and
+                     leave the rest of that directory. Off by default.
+                     On FreeBSD and Windows removal is unchanged
       --plain      skip TUI; non-interactive empty (also used when stdin is not a TTY)
       --all        allow an empty with no DAYS, --max-size, --until-free or
                      --trash-dir to remove items other puts left; without
@@ -342,6 +346,7 @@ fn run_inner(prog: &str, args: &[String]) -> i32 {
         keep: crate::keep::Keep::default(),
     };
     let mut no_more_opts = false;
+    let mut refuse_in_use = false;
     for arg in args {
         let text = arg.as_str();
         if no_more_opts || !text.starts_with('-') {
@@ -364,6 +369,7 @@ fn run_inner(prog: &str, args: &[String]) -> i32 {
             "--all" => opts.all = true,
             "--json" => opts.json = true,
             "--dangling" => opts.dangling = true,
+            "--refuse-in-use" => refuse_in_use = true,
             "--home-only" => opts.home_only = true,
             "--help" => {
                 print!("{}", HELP.replace("{prog}", prog));
@@ -427,6 +433,17 @@ fn run_inner(prog: &str, args: &[String]) -> i32 {
         }
     }
 
+    let _refuse = crate::fastdelete::arm_refuse_in_use(refuse_in_use);
+    // These dry runs list what a budget would take without reading holders.
+    // A real run still goes through the unlink hook and refuses a held file.
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+    if opts.dry_run && refuse_in_use && (opts.max_size.is_some() || opts.until_free.is_some()) {
+        eprintln!(
+            "{prog}: a dry run does not check open files with --max-size or \
+             --until-free; a real run still refuses them"
+        );
+        return 2;
+    }
     if let Some((spec, floor)) = &opts.until_free {
         if opts.days.is_some()
             || opts.max_size.is_some()
@@ -814,7 +831,7 @@ fn empty_one(
     // same two roots (every child of files/ and info/), not only .trashinfo rows.
     if cutoff.is_none() {
         if opts.dry_run {
-            full_empty_dry_run(prog, dir, opts, removed, bytes);
+            full_empty_dry_run(prog, dir, opts, removed, bytes, errors, failures);
         } else {
             let before = errors.load(Ordering::Relaxed);
             let left = full_empty_wipe(prog, seen, opts, removed, errors, failures);
@@ -919,6 +936,10 @@ fn empty_one(
         .par_iter()
         .for_each(|(target, info_path, display, name)| {
             if opts.dry_run {
+                if let Err(e) = crate::fastdelete::preview(target) {
+                    fail(failures, errors, display.clone(), &e);
+                    return;
+                }
                 // Prefer FreeDesktop directorysizes for directory payloads; fall back
                 // to a disk_usage walk. Always add the .trashinfo size when present.
                 let name = target
@@ -1116,6 +1137,14 @@ fn empty_exact(prog: &str, dirs: &[TrashDir], opts: &Opts) -> i32 {
         let sz =
             crate::fastdelete::disk_usage(&payload) + crate::fastdelete::disk_usage(&info_path);
         if opts.dry_run {
+            if let Err(e) = crate::fastdelete::preview(&payload) {
+                eprintln!(
+                    "{prog}: cannot remove '{}': {e}",
+                    crate::util::err_path(&payload)
+                );
+                status = 1;
+                continue;
+            }
             bytes = bytes.saturating_add(sz);
             crate::util::HumanOutput::new(opts.json, opts.verbose).line(&format!(
                 "would remove {} ({})",
@@ -1216,15 +1245,17 @@ fn original_of(dir: &TrashDir, info_path: &std::path::Path) -> Option<PathBuf> {
     (!rec.path.as_os_str().is_empty()).then(|| dir.resolve_original(&rec.path))
 }
 
-/// Dry-run inventory matching full wipe: every top-level child of `files/` and
-/// non-counted-as-item names under `info/` still contribute reclaim size; item
-/// count is top-level `files/` children (same as live wipe `n_files`).
+/// Dry-run inventory of a full empty. A refused item adds neither its
+/// payload nor its record. The item count is the `files/` children that
+/// would go.
 fn full_empty_dry_run(
     prog: &str,
     dir: &TrashDir,
     opts: &Opts,
     removed: &AtomicU64,
     bytes: &AtomicU64,
+    errors: &AtomicU64,
+    failures: &Failures,
 ) {
     let files_dir = dir.files();
     let info_dir = dir.info();
@@ -1245,6 +1276,12 @@ fn full_empty_dry_run(
                     crate::util::err_path(&shown)
                 );
                 kept_records.insert(info);
+                continue;
+            }
+            if let Err(e) = crate::fastdelete::preview(&p) {
+                // The record is part of the same item, so it is not reclaim.
+                kept_records.insert(info);
+                fail(failures, errors, shown, &e);
                 continue;
             }
             // Directory payloads: use validated directorysizes when present.
@@ -1317,22 +1354,27 @@ fn full_empty_wipe(
     let late_record =
         |rec: &std::ffi::OsStr| !seen.saw_record(rec) || protected_records.contains(rec);
 
-    // Verbose still lists intended removals before delete (stable UX),
-    // by original path where a record names one.
-    if opts.verbose {
-        if let Ok(entries) = fs::read_dir(&files_dir) {
-            for entry in entries
-                .flatten()
-                .filter(|e| !late(e.file_name().as_os_str()))
-            {
-                let mut info = entry.file_name();
-                info.push(".trashinfo");
-                let shown = original_of(dir, &info_dir.join(info)).unwrap_or_else(|| entry.path());
-                crate::util::HumanOutput::new(opts.json, true)
-                    .line(&format!("removed {}", shown.display()));
-            }
-        }
-    }
+    // Names -v may print, recorded before the wipe. A name is printed only
+    // after that payload is actually gone.
+    let verbose_names: Vec<(std::ffi::OsString, PathBuf)> = if opts.verbose {
+        fs::read_dir(&files_dir)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter(|e| !late(e.file_name().as_os_str()))
+                    .map(|entry| {
+                        let mut info = entry.file_name();
+                        info.push(".trashinfo");
+                        let shown =
+                            original_of(dir, &info_dir.join(info)).unwrap_or_else(|| entry.path());
+                        (entry.file_name(), shown)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
 
     // A payload that cannot go stays, with its .trashinfo; the rest of the
     // trash still empties, and the failures are reported at the end.
@@ -1358,6 +1400,17 @@ fn full_empty_wipe(
     let (wf, wi) = crate::fastdelete::wipe_two_parallel(&files_dir, &info_dir, late, late_record);
     match wf {
         Ok(w) => {
+            if opts.verbose {
+                for (name, shown) in &verbose_names {
+                    let stayed = w.failed.iter().any(|(n, _)| n == name)
+                        || w.not_reached.iter().any(|n| n == name);
+                    if stayed {
+                        continue;
+                    }
+                    crate::util::HumanOutput::new(opts.json, true)
+                        .line(&format!("removed {}", shown.display()));
+                }
+            }
             // Top-level `files/` children ≈ trashed items (incl. orphans).
             removed.fetch_add(w.removed, Ordering::Relaxed);
             // A Ctrl-C left these with their records.

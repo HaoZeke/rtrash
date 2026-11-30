@@ -16,7 +16,7 @@ _rtrash_put_opts=(
 _rtrash_empty_opts=(
   -n --dry-run -v --verbose -f --force -i --interactive --all-users
   --trash-dir= --home-only --plain --older-than= --json
-  --max-size= --max-count= --prune= --until-free= --dangling --all
+  --max-size= --max-count= --prune= --until-free= --dangling --all --refuse-in-use
   --help --version
 )
 
@@ -51,7 +51,7 @@ _rtrash_restore_opts=(
 
 _rtrash_rm_opts=(
   --trash-dir= --home-only -n --dry-run -i --interactive -y --yes -f --force -v --verbose
-  --older-than= --newer-than= --larger-than= --smaller-than= --batch= --max-count=
+  --older-than= --newer-than= --larger-than= --smaller-than= --batch= --max-count= --refuse-in-use
   --glob --prefix --substring --regex -m --match= --id= --all-matches --json
   --help --version
 )

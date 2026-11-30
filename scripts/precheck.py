@@ -1100,7 +1100,7 @@ PERMANENT_ALLOW = {
     ("empty.rs", "empty_one"): (1, RECORD),
     ("empty.rs", "full_empty_wipe"): (1, BATCH),
     ("empty_tui.rs", "permanently_remove_entries"): (1, RECORD),
-    ("fastdelete.rs", "remove_dir_tree"): (1, PRIMITIVE),
+    ("fastdelete.rs", "unlink_with"): (1, PRIMITIVE),
     ("fastdelete.rs", "remove_entry"): (1, PRIMITIVE),
     ("file_replace.rs", "replace_with"): (2, OWN + ": the .NAME.PID.tmp it writes beside the file it replaces"),
     ("fastdelete.rs", "wipe_children_parallel"): (1, PRIMITIVE),

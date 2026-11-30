@@ -17,6 +17,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const BTRFS_SUPER_MAGIC: i64 = 0x9123683E;
 const BTRFS_FIRST_FREE_OBJECTID: u64 = 256;
@@ -36,23 +37,81 @@ struct DirEnt {
     name: OsString,
 }
 
-/// Refuses a name a test has marked, immediately before each unlink.
-struct Deletion;
+/// Refuses a name a test has marked, and, when [`arm_refuse_in_use`] is
+/// on, a name another process has open or as its working directory.
+/// The holder is read inside this call, for this inode. `dry` reports
+/// that refusal and unlinks nothing.
+struct Deletion {
+    dry: bool,
+}
+
+static REFUSE_IN_USE: AtomicBool = AtomicBool::new(false);
+
+/// Turn in-use refusal on for the rest of this guard's life.
+pub fn arm_refuse_in_use(on: bool) -> RefuseGuard {
+    REFUSE_IN_USE.store(on, Ordering::SeqCst);
+    RefuseGuard
+}
+
+/// Clears the in-use refusal, including when the command returns early.
+pub struct RefuseGuard;
+
+impl Drop for RefuseGuard {
+    fn drop(&mut self) {
+        REFUSE_IN_USE.store(false, Ordering::SeqCst);
+    }
+}
+
+fn refuse_in_use() -> bool {
+    REFUSE_IN_USE.load(Ordering::SeqCst)
+}
+
+fn held_now(parent: RawFd, name: &CStr, st: &libc::stat) -> Option<crate::holders::Hold> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let _ = (parent, name);
+        crate::holders::holder_of(st.st_dev as _, st.st_ino as _)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = st;
+        crate::holders::holder_at(parent, name)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+    {
+        let _ = (parent, name, st);
+        None
+    }
+}
 
 impl crate::safe_walk::UnlinkHook for Deletion {
     fn before_unlink(
         &mut self,
-        _parent: RawFd,
+        parent: RawFd,
         name: &CStr,
-        _st: &libc::stat,
+        st: &libc::stat,
     ) -> crate::safe_walk::Decision {
         #[cfg(test)]
         if tests::fails(OsStr::from_bytes(name.to_bytes())) {
             return crate::safe_walk::Decision::Refuse(io::Error::from_raw_os_error(libc::EPERM));
         }
-        #[cfg(not(test))]
-        let _ = name;
+        if let Some(hold) = refuse_in_use()
+            .then(|| held_now(parent, name, st))
+            .flatten()
+        {
+            let who = crate::holders::describe(std::slice::from_ref(&hold));
+            return crate::safe_walk::Decision::Refuse(io::Error::other(format!(
+                "in use by {who}"
+            )));
+        }
+        if self.dry {
+            return crate::safe_walk::Decision::Skip;
+        }
         crate::safe_walk::Decision::Unlink
+    }
+
+    fn keeps_directory(&self) -> bool {
+        refuse_in_use()
     }
 }
 
@@ -153,7 +212,20 @@ pub fn try_btrfs_subvolume_delete(path: &Path) -> io::Result<bool> {
 }
 
 fn remove_dir_tree(path: &Path) -> io::Result<()> {
-    crate::safe_walk::unlink_tree(path, &mut Deletion)
+    unlink_with(path, false)
+}
+
+/// The refusal a real removal would report for `path`, without unlinking.
+/// `Ok(())` when the flag is off or nothing held would stop the removal.
+pub fn preview(path: &Path) -> io::Result<()> {
+    if !refuse_in_use() {
+        return Ok(());
+    }
+    unlink_with(path, true)
+}
+
+fn unlink_with(path: &Path, dry: bool) -> io::Result<()> {
+    crate::safe_walk::unlink_tree(path, &mut Deletion { dry })
 }
 
 /// Owned directory fds one walk keeps open. Deeper frames close their
@@ -200,7 +272,7 @@ fn remove_entry(dirfd: RawFd, path: &Path, ent: &DirEnt, depth: u32) -> io::Resu
         return Ok(());
     }
     let child = path.join(&ent.name);
-    crate::safe_walk::unlink_in(dirfd, &ent.name, &child, &mut Deletion)
+    crate::safe_walk::unlink_in(dirfd, &ent.name, &child, &mut Deletion { dry: false })
 }
 
 fn try_btrfs_subvol_at(parent_fd: RawFd, name: &OsStr) -> io::Result<bool> {
