@@ -1115,6 +1115,28 @@ pub fn replace_payload_after_overwrite_seam(path: &std::path::Path) {
     }
 }
 
+/// The program name on a message for this invocation.
+/// `rtrash empty` and the other named subcommands use `rtrash empty`.
+/// `rtrash put`, `rtrash keys`, a file argument and the `trash-*` names
+/// use the file name of `argv0`. `setup`, `completions` and `man` name
+/// themselves. `main` and a hold warning both call this, so the warning
+/// prefix matches the line after it.
+pub fn command_prog(argv0: &str, first: Option<&str>) -> String {
+    if argv0.starts_with("trash-") || argv0 == "rm" || argv0 == "trash" {
+        return argv0.to_string();
+    }
+    match first {
+        Some(
+            cmd @ ("empty" | "list" | "status" | "trash-stats" | "du" | "restore" | "rm" | "undo"
+            | "who" | "reap" | "finder" | "wsl" | "config"),
+        ) => format!("{argv0} {cmd}"),
+        Some("setup") => "setup".to_string(),
+        Some("completions") => "completions".to_string(),
+        Some("man") => "man".to_string(),
+        _ => argv0.to_string(),
+    }
+}
+
 /// Whether `e` says that a path is not there: ENOENT, or ENOTDIR when a
 /// part of the path is a file (Windows: file or path not found).
 pub fn is_missing(e: &io::Error) -> bool {
@@ -1485,5 +1507,28 @@ mod tests {
     fn wtf8_decode_replaces_bytes_no_name_made() {
         assert_eq!(wtf8_decode(&[0xFF, 0x61]), [0xFFFD, 0x61]);
         assert_eq!(wtf8_decode(&[0xE0, 0x80, 0x80]), [0xFFFD, 0xFFFD, 0xFFFD]);
+    }
+
+    /// The warning prefix for `rtrash put` is `rtrash`, and for
+    /// `rtrash empty` it is `rtrash empty`.
+    #[test]
+    fn the_command_name_matches_put_and_empty() {
+        assert_eq!(super::command_prog("rtrash", Some("put")), "rtrash");
+        assert_eq!(super::command_prog("rtrash", Some("empty")), "rtrash empty");
+        assert_eq!(super::command_prog("rtrash", Some("keys")), "rtrash");
+        assert_eq!(super::command_prog("rtrash", Some("setup")), "setup");
+        assert_eq!(
+            super::command_prog("rtrash", Some("completions")),
+            "completions"
+        );
+        assert_eq!(super::command_prog("rtrash", Some("man")), "man");
+        assert_eq!(super::command_prog("rtrash", Some("reap")), "rtrash reap");
+        assert_eq!(
+            super::command_prog("trash-empty", Some("--until-free=1")),
+            "trash-empty"
+        );
+        assert_eq!(super::command_prog("rm", Some("file")), "rm");
+        assert_eq!(super::command_prog("rtrash", Some("-rf")), "rtrash");
+        assert_eq!(super::command_prog("rtrash", None), "rtrash");
     }
 }

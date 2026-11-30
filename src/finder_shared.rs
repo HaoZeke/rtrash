@@ -80,8 +80,9 @@ impl Entry {
     /// The item's path, checked again just before rtrash acts on it: what
     /// sits there is still the item the scan saw. Finder gives a freed name
     /// to the next item, so a run that waited on a question would otherwise
-    /// remove or restore another one (round 246). Every rm, restore and
-    /// empty of a listed item takes its path from here.
+    /// remove or restore another one (round 246). rm and restore take the
+    /// path from here, and so do `prune_after_put` and `default_empty`.
+    /// `purge_oldest` takes it from [`Entry::recheck`].
     pub fn checked(&self) -> Result<PathBuf, Stale> {
         self.recheck().map_err(|c| match c {
             Check::Changed => Stale::Changed,

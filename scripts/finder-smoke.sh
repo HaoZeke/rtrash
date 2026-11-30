@@ -13,6 +13,44 @@ set -euo pipefail
 # the closed pipe, which pipefail counts as a failure; read it all instead.
 has() { grep "$@" >/dev/null; }
 
+# Bytes `statvfs` reports as available, in `volume_free_bytes`.
+# `empty --until-free` reads that figure. The assignment is checked with
+# errexit off: bash exits on a failing assignment before the captured
+# text is printed. `fail` runs in this shell, so its text is shown.
+# stderr is captured with stdout, the way `dd`'s error is, so a failed
+# statvfs names its reason.
+volume_free() {
+  local out status
+  set +e
+  out=$(python3 - "$RTRASH_SMOKE_VOLUME" 2>&1 <<'PY'
+import os, sys
+s = os.statvfs(sys.argv[1])
+unit = s.f_frsize if s.f_frsize > 0 else s.f_bsize
+print(s.f_bavail * unit)
+PY
+)
+  status=$?
+  set -e
+  [[ $status -eq 0 ]] || fail "statvfs: $out"
+  [[ $out =~ ^[0-9]+$ ]] || fail "statvfs produced no size: $out"
+  volume_free_bytes=$out
+}
+
+# On an until-free failure, print the pre-file and with-file readings
+# and the readings now, one second later and three seconds later.
+note_free_after_empty() {
+  local t0 t1 t3
+  volume_free
+  t0=$volume_free_bytes
+  sleep 1
+  volume_free
+  t1=$volume_free_bytes
+  sleep 2
+  volume_free
+  t3=$volume_free_bytes
+  echo "statvfs pre-file ${before} with-file ${after} post-empty t=0 ${t0} t=1s ${t1} t=3s ${t3}"
+}
+
 # Absolute, so the steps after `cd /` still find it.
 rt=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
 unset RTRASH_MACOS_TRASH
@@ -160,44 +198,52 @@ if [[ -n ${RTRASH_SMOKE_VOLUME:-} ]]; then
   echo "ok   external volume"
 fi
 
-# A short volume: ask for 2 MiB more free than it has, so reap
-# --purge-trash and empty --until-free must purge the 4 MiB item there.
+# A short volume. The target sits halfway between the statvfs reading
+# before the purge file exists and the reading once that file is in the
+# trash, so it stays above the with-file reading. After a purge that
+# removed something, rtrash samples free space again for a short time
+# before it calls the volume short. A failure prints the readings.
 if [[ -n ${RTRASH_SMOKE_VOLUME:-} ]]; then
   big="$RTRASH_SMOKE_VOLUME/rtrash purge.bin"
   scratch="$RTRASH_SMOKE_VOLUME/rtrash scratch"
   mkdir -p "$scratch"
+  volume_free
+  before=$volume_free_bytes
   dd_err=$(dd if=/dev/zero of="$big" bs=1048576 count=4 2>&1) ||
     fail "write the purge file: $dd_err"
   "$rt" put "$big" || fail "put the purge item"
-  # A failing assignment exits under set -e (bash 3.2.57 and 5.2.21) and
-  # drops the captured text. The status is checked with errexit off.
-  set +e
-  df_out=$(df -k "$RTRASH_SMOKE_VOLUME" 2>&1)
-  df_status=$?
-  set -e
-  [[ $df_status -eq 0 ]] || fail "df: $df_out"
-  kb=$(awk 'NR==2 {print $4}' <<<"$df_out") || fail "df produced no size: $df_out"
-  [[ $kb =~ ^[0-9]+$ ]] || fail "df produced no size: $df_out"
-  avail=$(( kb * 1024 ))
-  want=$(( avail + 2 * 1048576 ))
+  volume_free
+  after=$volume_free_bytes
+  drop=$(( before - after ))
+  [[ $drop -ge 65536 ]] ||
+    fail "the purge file reduced free space by ${drop} bytes (before ${before}, after ${after})"
+  want=$(( after + drop / 2 ))
+  echo "volume free before ${before} after ${after} want ${want}"
   out=$("$rt" reap -n --when-below="$want" --purge-trash --older-than=1h "$scratch" 2>&1) ||
     fail "reap --purge-trash dry run: $out"
   grep -q "would empty 1 item" <<<"$out" || fail "reap --purge-trash saw no Finder item: $out"
   listed "$big" || fail "the dry run purged the item"
-  # Same assignment exit as df. fail prints the captured text once.
+  # Same assignment exit as the statvfs reading. fail prints the captured text once.
   # A hold warning on success is printed after the text has matched.
   set +e
   out=$("$rt" empty --until-free="$want" 2>&1)
   empty_status=$?
   set -e
   if [[ $empty_status -ne 0 ]]; then
+    note_free_after_empty
     fail "empty --until-free: $out"
   fi
-  grep -q "emptied 1 item" <<<"$out" || fail "empty --until-free: $out"
+  grep -q "emptied 1 item" <<<"$out" || {
+    note_free_after_empty
+    fail "empty --until-free: $out"
+  }
   if [[ -n $out ]]; then
     printf '%s\n' "$out" >&2
   fi
-  "$rt" list | has -F -- "$big" && fail "empty --until-free left the item"
+  "$rt" list | has -F -- "$big" && {
+    note_free_after_empty
+    fail "empty --until-free left the item"
+  }
   echo "ok   reap --purge-trash and empty --until-free on the volume"
 fi
 

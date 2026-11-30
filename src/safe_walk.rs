@@ -15,10 +15,11 @@
 //! call before `unlinkat` is `fstatat` of that name. A hold that misses
 //! leaves the file, prints the path and the OS error, and returns that
 //! error. A hold that opens a different inode leaves the file and returns
-//! the changed-entry error. `ELOOP` returns the changed-entry error.
-//! `EACCES` and `EPERM` keep the unheld unlink
-//! (<https://github.com/HaoZeke/rtrash/issues/49>). A symlink is unlinked
-//! as itself. A name created after classification is not in the plan.
+//! the changed-entry error. `ELOOP` returns the changed-entry error and
+//! the name stays in place. `EACCES` and `EPERM` from the open keep the
+//! unheld unlink (<https://github.com/HaoZeke/rtrash/issues/49>). A symlink
+//! is unlinked as itself. A name created after classification is not in
+//! the plan.
 //!
 //! An owned directory that lacks owner rwx is widened for the operand and
 //! for a directory inside it, never for the operand's parent. Linux and
@@ -1088,8 +1089,9 @@ mod unix {
                     report_hold_miss(at, &e);
                     return Err(tagged(at, e));
                 }
-                // `EACCES`/`EPERM` on 929e953d. No descriptor is held, and
-                // `fresh` still accepts a reused inode. Left on purpose.
+                // `EACCES`/`EPERM` from the open keep the unheld unlink
+                // (https://github.com/HaoZeke/rtrash/issues/49). `fresh`
+                // still accepts a reused inode.
                 Hold::Denied => None,
             }
         } else {
@@ -1131,12 +1133,14 @@ mod unix {
         /// The descriptor of that file, or none when the open returned a
         /// different inode. None is refused before `unlinkat`.
         Ready(Option<OwnedFd>),
-        /// `ELOOP`. The changed-entry error is returned and the name stays.
+        /// `ELOOP`. The changed-entry error is returned and the name stays
+        /// in place.
         Changed(io::Error),
         /// The open or fstat failed. The file is left in place; the path
         /// and the OS error are printed and returned.
         Missed(io::Error),
-        /// `EACCES` or `EPERM`. The walk continues with no descriptor.
+        /// `EACCES` or `EPERM` from the open. The walk continues with no
+        /// descriptor.
         Denied,
     }
 
@@ -1183,23 +1187,30 @@ mod unix {
         }
     }
 
-    /// argv0's file name, the same name `main` starts from.
+    /// The name [`crate::util::command_prog`] gives this process, the same
+    /// name `main` puts on the line after a hold warning.
     fn program_name() -> String {
-        std::env::args_os()
-            .next()
+        let mut args = std::env::args_os();
+        let argv0 = args.next();
+        let name = argv0
             .as_ref()
             .and_then(|arg| Path::new(arg).file_name())
             .map(crate::util::str_from_os_ref)
             .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| "rtrash".to_string())
+            .unwrap_or_else(|| "rtrash".to_string());
+        let cmd = args.next().map(|arg| crate::util::str_from_os_ref(&arg));
+        crate::util::command_prog(&name, cmd.as_deref())
+    }
+
+    pub(super) fn hold_warning(prog: &str, at: &Path, err: &io::Error) -> String {
+        format!(
+            "{prog}: warning: left '{}' in place: {err}",
+            crate::util::err_path(at)
+        )
     }
 
     pub(super) fn hold_miss_line(at: &Path, err: &io::Error) -> String {
-        format!(
-            "{}: warning: left '{}' in place: {err}",
-            program_name(),
-            crate::util::err_path(at)
-        )
+        hold_warning(&program_name(), at, err)
     }
 
     fn report_hold_miss(at: &Path, err: &io::Error) {
@@ -2191,6 +2202,25 @@ mod tests {
         clear
     }
 
+    #[test]
+    fn the_hold_warning_prefix_matches_put_and_empty() {
+        let err = io::Error::from_raw_os_error(libc::EIO);
+        let path = Path::new("held");
+        let put = crate::util::command_prog("rtrash", Some("put"));
+        let empty = crate::util::command_prog("rtrash", Some("empty"));
+        assert_eq!(put, "rtrash");
+        assert_eq!(empty, "rtrash empty");
+        let put_line = super::unix::hold_warning(&put, path, &err);
+        let empty_line = super::unix::hold_warning(&empty, path, &err);
+        assert!(put_line.starts_with("rtrash: warning: left "), "{put_line}");
+        assert!(
+            empty_line.starts_with("rtrash empty: warning: left "),
+            "{empty_line}"
+        );
+        assert!(put_line.contains(" in place"), "{put_line}");
+        assert!(empty_line.contains(" in place"), "{empty_line}");
+    }
+
     fn hold_line_names(path: &Path, err: &io::Error) {
         let line = super::unix::HOLD_MISS_LINE
             .with(|c| c.take())
@@ -2202,6 +2232,10 @@ mod tests {
         assert!(
             line.contains(&err.to_string()),
             "the OS error is in the report: {line}"
+        );
+        assert!(
+            line.contains("left ") && line.contains(" in place"),
+            "the report says the file was left in place: {line}"
         );
     }
 
@@ -2306,12 +2340,12 @@ mod tests {
         let id = file_id(&path);
         let _clear = arm_hold(super::unix::HoldOpenFail::Error, Some(note_reused_inode));
         let err = unlink_tree(&path, &mut Allow).unwrap_err();
-        if skip_without_a_reused_inode(&root) {
-            return;
-        }
         let eio = io::Error::from_raw_os_error(libc::EIO);
         assert!(err.to_string().contains(&eio.to_string()), "{err}");
         hold_line_names(&path, &eio);
+        if skip_without_a_reused_inode(&root) {
+            return;
+        }
         assert_eq!(file_id(&path), id, "the reused inode is still there");
         assert_eq!(fs::read(&path).unwrap(), b"POISON");
         let _ = fs::remove_dir_all(&root);
@@ -2327,14 +2361,14 @@ mod tests {
         let id = file_id(&path);
         let _clear = arm_hold(super::unix::HoldOpenFail::Mismatch, Some(note_reused_inode));
         let err = unlink_tree(&path, &mut Allow).unwrap_err();
-        if skip_without_a_reused_inode(&root) {
-            return;
-        }
         assert!(
             err.to_string().contains("changed"),
             "a different inode is refused: {err}"
         );
         assert!(super::unix::HOLD_MISS_LINE.with(|c| c.take()).is_none());
+        if skip_without_a_reused_inode(&root) {
+            return;
+        }
         assert_eq!(file_id(&path), id, "the reused inode is still there");
         assert_eq!(fs::read(&path).unwrap(), b"POISON");
         let _ = fs::remove_dir_all(&root);

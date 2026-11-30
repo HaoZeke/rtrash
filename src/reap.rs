@@ -1779,7 +1779,7 @@ fn run_inner(prog: &str, args: &[String]) -> i32 {
             for (dev, need) in needs.iter_mut().filter(|(_, n)| *n != (0, 0)) {
                 let at = on.iter().find(|(d, _)| d == dev).map(|(_, p)| p.as_path());
                 let human = crate::util::HumanOutput::new(json, verbose || dry_run);
-                *need = purge_oldest(prog, *dev, at, *need, target, dry_run, human);
+                *need = purge_oldest(prog, *dev, at, *need, target, dry_run, human).left;
             }
             for g in &mut groups {
                 g.entries
@@ -2120,9 +2120,18 @@ fn run_inner(prog: &str, args: &[String]) -> i32 {
     status
 }
 
+/// What a purge left. `left` is still needed. `removed` is set when a
+/// real purge deleted something. A dry run estimates and deletes nothing.
+pub(crate) struct Purged {
+    left: (u64, u64),
+    removed: bool,
+}
+
 /// Empty the oldest items of this user's trashes on device `dev` until
 /// `need` (bytes, inodes) is freed, and return what is still needed:
-/// measured again after a real purge, estimated on a dry run.
+/// measured again after a real purge, estimated on a dry run. The
+/// measurement here is one read. [`free_until`] samples again when that
+/// read stays short after a removal.
 #[cfg(unix)]
 pub(crate) fn purge_oldest(
     prog: &str,
@@ -2132,7 +2141,7 @@ pub(crate) fn purge_oldest(
     target: Floor,
     dry_run: bool,
     human: crate::util::HumanOutput,
-) -> (u64, u64) {
+) -> Purged {
     use crate::retention::{prune, Policy, Prune};
     use std::os::unix::fs::MetadataExt;
     let dirs: Vec<crate::trashdir::TrashDir> = crate::trashdir::all()
@@ -2141,11 +2150,13 @@ pub(crate) fn purge_oldest(
         .collect();
     // On macOS a put lands in the Finder Trash, so purge that first.
     let mut left = need;
+    let mut removed = false;
     if crate::finder::is_default(false) {
         let before = left;
         left = crate::finder::purge_oldest(prog, dev, left, dry_run, human);
         purged(dry_run, u64::from(left != before));
         if !dry_run && left != before {
+            removed = true;
             if let Some(at) = at {
                 left = crate::space::query(at).map_or(left, |s| target.need(&s));
             }
@@ -2179,6 +2190,9 @@ pub(crate) fn purge_oldest(
             },
         );
         purged(dry_run, done.removed);
+        if !dry_run && done.removed > 0 {
+            removed = true;
+        }
         if done.removed > 0 {
             eprintln!(
                 "{prog}: {} {} ({}) from trash '{}'",
@@ -2202,7 +2216,7 @@ pub(crate) fn purge_oldest(
             crate::space::query(measured).map_or(left, |s| target.need(&s))
         };
     }
-    left
+    Purged { left, removed }
 }
 
 /// The Windows side: the oldest items in the Recycle Bin of the drive
@@ -2216,7 +2230,7 @@ pub(crate) fn purge_oldest(
     target: Floor,
     dry_run: bool,
     human: crate::util::HumanOutput,
-) -> (u64, u64) {
+) -> Purged {
     // The volume that holds `at`: a drive, or a volume mounted on a
     // folder, whose Recycle Bin is its own.
     // Without the `\\?\` prefix canonicalize adds, so the drive reads
@@ -2227,12 +2241,18 @@ pub(crate) fn purge_oldest(
         s.strip_prefix(r"\\?\")
             .map_or_else(|| c.clone(), PathBuf::from)
     }) else {
-        return need;
+        return Purged {
+            left: need,
+            removed: false,
+        };
     };
     let drive =
         crate::win_recycle::volume_root(&at).or_else(|| crate::win_recycle::drive_root_of(&at));
     let Some(drive) = drive else {
-        return need;
+        return Purged {
+            left: need,
+            removed: false,
+        };
     };
     let (n, bytes, files) = crate::win_recycle::purge_oldest_on(prog, &at, need, dry_run, human);
     purged(dry_run, n);
@@ -2245,18 +2265,78 @@ pub(crate) fn purge_oldest(
             crate::util::err_path(&drive)
         );
     }
-    if dry_run {
+    let left = if dry_run {
         (need.0.saturating_sub(bytes), need.1.saturating_sub(files))
     } else {
         crate::space::query(&drive).map_or(need, |s| target.need(&s))
+    };
+    Purged {
+        left,
+        removed: !dry_run && n > 0,
+    }
+}
+
+/// Milliseconds between free-space samples after a purge. The four waits
+/// add up to 1.5 s. The first sample is immediate, so a volume that
+/// already shows the freed blocks does not wait.
+const SETTLE_GAPS_MS: [u64; 4] = [100, 200, 400, 800];
+
+/// Ask `path`'s directory to sync, so a file system can publish the
+/// blocks a purge just freed, then sample free space until `target` is
+/// met or the budget in [`SETTLE_GAPS_MS`] is spent. `read` is the
+/// free-space source and `pause` the wait. A test hands back a late
+/// reading and counts the waits without sleeping. A failed read keeps
+/// the last short figure and stops. The purge that chose the items has
+/// already finished: this only rereads free space.
+fn settle_free(
+    path: &Path,
+    target: Floor,
+    left: (u64, u64),
+    mut read: impl FnMut(&Path) -> std::io::Result<crate::space::Space>,
+    mut pause: impl FnMut(std::time::Duration),
+) -> (u64, u64) {
+    if left == (0, 0) {
+        return left;
+    }
+    publish_free(path);
+    let mut left = match read(path) {
+        Ok(space) => target.need(&space),
+        Err(_) => return left,
+    };
+    for ms in SETTLE_GAPS_MS {
+        if left == (0, 0) {
+            return left;
+        }
+        pause(std::time::Duration::from_millis(ms));
+        match read(path) {
+            Ok(space) => left = target.need(&space),
+            Err(_) => return left,
+        }
+    }
+    left
+}
+
+/// Best-effort sync of the directory that was purged. A failure leaves
+/// the samples to read whatever the file system already publishes.
+fn publish_free(path: &Path) {
+    let Ok(file) = fs::File::open(path) else {
+        return;
+    };
+    let _ = file.sync_all();
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        let _ = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_FULLFSYNC) };
     }
 }
 
 /// `empty --until-free`: for each file system among `roots` (one path
 /// per file system counts) with less free than `floor`, purge the oldest
 /// trash items there until it is back at `floor`. Exits 1 when one stays
-/// short. JSON lists each short file system with what it needed and what
-/// is still missing (estimated on a dry run).
+/// short. After a real purge that removed something and still reads
+/// short, free space is sampled again for up to 1.5 s before that exit.
+/// JSON lists each short file system with what it needed and what is
+/// still missing (estimated on a dry run).
 pub(crate) fn free_until(
     prog: &str,
     roots: &[PathBuf],
@@ -2291,7 +2371,7 @@ pub(crate) fn free_until(
         if need == (0, 0) {
             continue;
         }
-        let left = purge_oldest(
+        let purged = purge_oldest(
             prog,
             dev,
             Some(root),
@@ -2300,6 +2380,19 @@ pub(crate) fn free_until(
             dry_run,
             crate::util::HumanOutput::new(json, verbose || dry_run),
         );
+        // The purge already chose its items from the immediate readings.
+        // Only this last check waits, and only after a removal.
+        let left = if !dry_run && purged.removed && purged.left != (0, 0) {
+            settle_free(
+                root,
+                floor,
+                purged.left,
+                crate::space::query,
+                std::thread::sleep,
+            )
+        } else {
+            purged.left
+        };
         if left != (0, 0) {
             still += 1;
             eprintln!(
@@ -2533,5 +2626,93 @@ mod tests {
         assert!(excluded(Path::new("/tmp/systemd-private-x-y"), &pats).is_some());
         assert!(excluded(Path::new("/tmp/a"), &pats).is_some());
         assert!(excluded(Path::new("/tmp/other"), &pats).is_none());
+    }
+
+    fn space(avail: u64) -> crate::space::Space {
+        crate::space::Space {
+            total: 1000,
+            avail,
+            inodes: None,
+            inodes_avail: None,
+        }
+    }
+
+    /// A source that stays short and then reports enough. The waits are
+    /// counted, not slept.
+    #[test]
+    fn a_late_free_reading_meets_the_floor_before_the_budget_ends() {
+        let target = Floor {
+            bytes: Some(100),
+            ..Default::default()
+        };
+        let mut n = 0usize;
+        let mut pauses = 0u32;
+        let left = settle_free(
+            Path::new("/rtrash-settle-free-late"),
+            target,
+            (90, 0),
+            |_| {
+                let s = if n < 2 { space(10) } else { space(500) };
+                n += 1;
+                Ok(s)
+            },
+            |_| pauses += 1,
+        );
+        assert_eq!(left, (0, 0));
+        assert_eq!(n, 3, "the third reading is the one that meets the floor");
+        assert_eq!(pauses, 2, "two waits sit between the three readings");
+    }
+
+    /// Every reading stays short, so the sampler stops at the gap budget.
+    #[test]
+    fn a_free_reading_that_stays_short_stops_after_the_budget() {
+        let target = Floor {
+            bytes: Some(100),
+            ..Default::default()
+        };
+        let mut n = 0u32;
+        let mut pauses = 0u32;
+        let left = settle_free(
+            Path::new("/rtrash-settle-free-short"),
+            target,
+            (90, 0),
+            |_| {
+                n += 1;
+                Ok(space(10))
+            },
+            |_| pauses += 1,
+        );
+        assert_eq!(left, (90, 0));
+        assert_eq!(n, 1 + SETTLE_GAPS_MS.len() as u32);
+        assert_eq!(pauses, SETTLE_GAPS_MS.len() as u32);
+    }
+
+    /// A failed read keeps the last short figure and does not use the
+    /// rest of the budget.
+    #[test]
+    fn a_failed_free_reading_stops_the_samples() {
+        let target = Floor {
+            bytes: Some(100),
+            ..Default::default()
+        };
+        let mut n = 0u32;
+        let mut pauses = 0u32;
+        let left = settle_free(
+            Path::new("/rtrash-settle-free-err"),
+            target,
+            (90, 0),
+            |_| {
+                n += 1;
+                if n == 1 {
+                    Ok(space(10))
+                } else {
+                    Err(std::io::Error::other("statvfs"))
+                }
+            },
+            |_| pauses += 1,
+        );
+        assert_eq!(left, (90, 0));
+        assert_eq!(n, 2);
+        assert_eq!(pauses, 1);
     }
 }

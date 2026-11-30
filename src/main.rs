@@ -109,50 +109,53 @@ fn main() {
         std::process::exit(code);
     }
 
+    // One name for every message of this invocation, including a hold
+    // warning printed before the command's own line.
+    let prog = rtrash::util::command_prog(&argv0, rest.first().map(String::as_str));
     let code = match argv0.as_str() {
-        "trash-empty" => empty::run(&argv0, rest),
-        "trash-list" => list::run(&argv0, rest),
-        "trash-restore" => restore::run(&argv0, rest),
-        "trash-rm" => rm::run(&argv0, rest),
+        "trash-empty" => empty::run(&prog, rest),
+        "trash-list" => list::run(&prog, rest),
+        "trash-restore" => restore::run(&prog, rest),
+        "trash-rm" => rm::run(&prog, rest),
         // trash-cli exits 74 (EX_IOERR) when a file could not be trashed.
-        "trash-put" => match put::run(&argv0, rest) {
+        "trash-put" => match put::run(&prog, rest) {
             1 => 74,
             c => c,
         },
-        "rm" | "trash" => put::run(&argv0, rest),
+        "rm" | "trash" => put::run(&prog, rest),
         // Subcommands name themselves in usage lines and messages
         // (`rtrash du --help`), so a hint points at the right help.
         _ => match rest.first().map(String::as_str) {
-            Some("put") => put::run(&argv0, &rest[1..]),
-            Some("empty") => empty::run(&format!("{argv0} empty"), &rest[1..]),
-            Some("list") => list::run(&format!("{argv0} list"), &rest[1..]),
-            Some("status") => status::run(&format!("{argv0} status"), &rest[1..]),
-            Some("trash-stats") => trash_stats::run(&format!("{argv0} trash-stats"), &rest[1..]),
-            Some("du") => du::run(&format!("{argv0} du"), &rest[1..]),
-            Some("restore") => restore::run(&format!("{argv0} restore"), &rest[1..]),
-            Some("rm") => rm::run(&format!("{argv0} rm"), &rest[1..]),
-            Some("undo") => undo::run(&format!("{argv0} undo"), &rest[1..]),
-            Some("who") => who::run(&format!("{argv0} who"), &rest[1..]),
-            Some("reap") => reap::run(&format!("{argv0} reap"), &rest[1..]),
-            Some("finder") => finder::run(&format!("{argv0} finder"), &rest[1..]),
+            Some("put") => put::run(&prog, &rest[1..]),
+            Some("empty") => empty::run(&prog, &rest[1..]),
+            Some("list") => list::run(&prog, &rest[1..]),
+            Some("status") => status::run(&prog, &rest[1..]),
+            Some("trash-stats") => trash_stats::run(&prog, &rest[1..]),
+            Some("du") => du::run(&prog, &rest[1..]),
+            Some("restore") => restore::run(&prog, &rest[1..]),
+            Some("rm") => rm::run(&prog, &rest[1..]),
+            Some("undo") => undo::run(&prog, &rest[1..]),
+            Some("who") => who::run(&prog, &rest[1..]),
+            Some("reap") => reap::run(&prog, &rest[1..]),
+            Some("finder") => finder::run(&prog, &rest[1..]),
             #[cfg(unix)]
-            Some("wsl") => rtrash::wsl_bin::run(&format!("{argv0} wsl"), &rest[1..]),
+            Some("wsl") => rtrash::wsl_bin::run(&prog, &rest[1..]),
             #[cfg(not(unix))]
             Some("wsl") => {
                 eprintln!("{argv0}: wsl works only inside WSL");
                 1
             }
-            Some("config") => config::run(&format!("{argv0} config"), &rest[1..]),
-            Some("setup") => setup::run("setup", &rest[1..]),
+            Some("config") => config::run(&prog, &rest[1..]),
+            Some("setup") => setup::run(&prog, &rest[1..]),
             #[cfg(feature = "tui")]
-            Some("keys") => tui_binds::run_cli(&argv0, &rest[1..]),
+            Some("keys") => tui_binds::run_cli(&prog, &rest[1..]),
             #[cfg(not(feature = "tui"))]
             Some("keys") => {
-                eprintln!("{argv0}: keys requires the TUI feature");
+                eprintln!("{prog}: keys requires the TUI feature");
                 1
             }
-            Some("completions") => setup::run("completions", &rest[1..]),
-            Some("man") => setup::run("man", &rest[1..]),
+            Some("completions") => setup::run(&prog, &rest[1..]),
+            Some("man") => setup::run(&prog, &rest[1..]),
             Some("-h") | Some("--help") | Some("help") | None => {
                 print!("{HELP}");
                 i32::from(rest.is_empty())
@@ -162,7 +165,7 @@ fn main() {
                 0
             }
             // rm-style direct invocation: `rtrash -rf dir`, `rtrash file`.
-            Some(_) => put::run(&argv0, rest),
+            Some(_) => put::run(&prog, rest),
         },
     };
     std::process::exit(code);
