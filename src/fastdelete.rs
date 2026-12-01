@@ -743,7 +743,15 @@ mod tests {
         chmod(&tree.join("pkg"), 0o311);
         chmod(&tree.join("ro/sub"), 0o500);
         chmod(&tree.join("ro"), 0o500);
-        chmod(&tree.join("none"), 0o000);
+        // Linux and Android open mode 000 with O_PATH. macOS and FreeBSD
+        // refuse 000, which has no search bit, so they use 0100. The search
+        // hold can open that and the tree is removed.
+        let none_mode = if cfg!(any(target_os = "linux", target_os = "android")) {
+            0o000
+        } else {
+            0o100
+        };
+        chmod(&tree.join("none"), none_mode);
         let w = wipe_children_parallel(&files).unwrap();
         assert!(w.failed.is_empty(), "{:?}", w.failed);
         assert_eq!(w.removed, 1);

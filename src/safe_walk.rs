@@ -16,10 +16,13 @@
 //! leaves the file, prints the path and the OS error, and returns that
 //! error. A hold that opens a different inode leaves the file and returns
 //! the changed-entry error. `ELOOP` returns the changed-entry error and
-//! the name stays in place. `EACCES` and `EPERM` from the open leave the
+//! the name stays in place. `EACCES` and `EPERM` from a file open leave the
 //! file, print the path and the OS error, and return that error
-//! (<https://github.com/HaoZeke/rtrash/issues/49>). The walk holds no
-//! descriptor, so it does not unlink. A symlink is unlinked as itself.
+//! (<https://github.com/HaoZeke/rtrash/issues/49>). A directory open that
+//! is still denied does the same: that directory stays, the warning names
+//! it, and the other names in the operand are still removed. The walk
+//! holds no descriptor for a refused entry, so it does not unlink it. A
+//! symlink is unlinked as itself.
 //! A name created after classification is not in the plan.
 //!
 //! An owned directory that lacks owner rwx is widened for the operand and
@@ -28,10 +31,15 @@
 //! type against the stat already taken, and `chmod` `/proc/self/fd/N`.
 //! `fchmod` on `O_PATH` is `EBADF`, and `fchmodat` with a zero flag follows
 //! a symlink, so neither is used. Each mode is restored unless that
-//! directory is unlinked. macOS has no `O_PATH`. It uses `fchmodat` with
-//! `AT_SYMLINK_NOFOLLOW` and then holds a directory descriptor, and an
-//! unsupported flag is an error. FreeBSD widens a directory the same way.
-//! Its regular-file hold uses `O_PATH`, as on Linux. Neither opens a
+//! directory is unlinked. macOS and FreeBSD have no directory `O_PATH`.
+//! They hold an owned directory with `O_SEARCH`, `O_DIRECTORY` and
+//! `O_NOFOLLOW`, check device and inode, and `fchmod` that descriptor.
+//! Search permission is enough, so modes 0311 and 0100 are widened and the
+//! walk opens the directory again for reading. A mode of 000 has no search
+//! bit, so the open fails and the mode stays. A directory this user does
+//! not own is not widened. Nothing is chmod'd by name. Any other target
+//! keeps the read-only open and refuses a directory it cannot read.
+//! FreeBSD's regular-file hold uses `O_PATH`, as on Linux. Neither opens a
 //! non-directory for a mount id, so a same-device file bind is not seen.
 //!
 //! Windows keeps [`crate::win_recycle::remove_forcing`]. The hook runs once
@@ -451,7 +459,7 @@ mod unix {
 
     /// Duplicate `fd` and record `old` before the mode changes. Drop restores
     /// through that descriptor. A failed duplicate puts `old` back through
-    /// the same fd, which matters when a name chmod was needed to open it.
+    /// the same fd before returning the error.
     fn grant_held(fd: RawFd, st: &libc::stat, old: u32, look: &mut MountLook) -> io::Result<()> {
         let kept = match dup_grant(fd) {
             Ok(kept) => kept,
@@ -487,36 +495,35 @@ mod unix {
     }
 
     /// Open the directory and check it is `expected` before any chmod.
-    /// On macOS and FreeBSD a mode of 000 cannot be opened, so the name is
-    /// widened first. A mismatch afterwards is an error and does not write
-    /// the old mode onto whatever inode is now at the name.
+    /// Linux and Android use `O_PATH`, which opens a mode of 000. macOS and
+    /// FreeBSD hold with `O_SEARCH` (search, not read), `O_DIRECTORY` and
+    /// `O_NOFOLLOW`. On macOS `O_SEARCH` is `O_EXEC|O_DIRECTORY`; on FreeBSD
+    /// it is `O_EXEC`, so `O_DIRECTORY` is included again. `fchmod` runs on
+    /// that descriptor. The caller then opens the directory for reading
+    /// with `dir_flags`. A mode of 000 has no search bit, so this open
+    /// fails and the mode stays. Other targets keep the read open and
+    /// refuse a directory they cannot read. Nothing is chmod'd by name. A
+    /// mismatch is an error and does not write a mode onto another inode.
     fn hold_dir(parent: RawFd, name: &CStr, expected: &libc::stat) -> io::Result<OwnedFd> {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         let flags = libc::O_PATH | libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC;
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        // libc exposes `O_SEARCH` for aarch64-apple-darwin and for
+        // x86_64-unknown-freebsd. A target without this hold keeps the
+        // read-only open below and refuses a directory that open cannot read.
+        #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+        let flags = libc::O_SEARCH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "freebsd",
+        )))]
         let flags = dir_flags();
         let opened = unsafe { libc::openat(parent, name.as_ptr(), flags) };
-        if opened >= 0 {
-            return checked_dir(opened, expected);
+        if opened < 0 {
+            return Err(io::Error::last_os_error());
         }
-        let err = io::Error::last_os_error();
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        {
-            Err(err)
-        }
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        {
-            if !denied(&err) {
-                return Err(err);
-            }
-            let old = (expected.st_mode & 0o7777) as u32;
-            chmod_nofollow(parent, name, (old | 0o700) as libc::mode_t)?;
-            let opened = unsafe { libc::openat(parent, name.as_ptr(), flags) };
-            if opened < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            checked_dir(opened, expected)
-        }
+        checked_dir(opened, expected)
     }
 
     fn checked_dir(fd: RawFd, expected: &libc::stat) -> io::Result<OwnedFd> {
@@ -566,16 +573,6 @@ mod unix {
         let changed = !look.grants.items.is_empty();
         look.grants.items.clear();
         changed
-    }
-
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    fn chmod_nofollow(parent: RawFd, name: &CStr, mode: libc::mode_t) -> io::Result<()> {
-        let rc = unsafe { libc::fchmodat(parent, name.as_ptr(), mode, libc::AT_SYMLINK_NOFOLLOW) };
-        if rc == 0 {
-            Ok(())
-        } else {
-            Err(io::Error::last_os_error())
-        }
     }
 
     fn denied(e: &io::Error) -> bool {
@@ -1021,10 +1018,24 @@ mod unix {
                     });
                     continue;
                 }
-                let Some(cfd) =
-                    open_dir_at(fd, &child, &st, look).map_err(|e| tagged(&child_at, e))?
-                else {
-                    continue;
+                // `open_up` is set only for a delete. A directory that is still
+                // denied stays in the plan with no children, so commit records
+                // the error and continues with the other names, as it does for
+                // a refused file. A check leaves `open_up` false and still
+                // returns, so an unlistable directory fails the check.
+                let cfd = match open_dir_at(fd, &child, &st, look) {
+                    Ok(Some(opened)) => opened,
+                    Ok(None) => continue,
+                    Err(e) if look.open_up && denied(&e) => {
+                        report_hold_miss(&child_at, &e);
+                        stack[top].kids.push(Node {
+                            name: child,
+                            id: cid,
+                            children: Vec::new(),
+                        });
+                        continue;
+                    }
+                    Err(e) => return Err(tagged(&child_at, e)),
                 };
                 let live = fstat_fd(cfd.as_raw_fd()).map_err(|e| tagged(&child_at, e))?;
                 if !same(&live, cid) {
@@ -2338,6 +2349,7 @@ mod tests {
         static REUSED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     }
 
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn snap_widened(fd: RawFd) {
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
         assert_eq!(unsafe { libc::fstat(fd, &mut st) }, 0);
@@ -2750,6 +2762,7 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn a_symlink_swapped_in_before_chmod_keeps_the_target_mode() {
         let root = tmp("chmod");
@@ -2809,6 +2822,115 @@ mod tests {
         set_mode(&locked, 0o755);
         assert_eq!(fs::read(locked.join("secret")).unwrap(), b"keep");
         drop(um);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// macOS and FreeBSD cannot open a mode of 000. The walk refuses that
+    /// directory and leaves the mode alone. Linux and Android open it with
+    /// `O_PATH` and still widen through the held descriptor.
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    #[test]
+    fn an_unopenable_directory_is_refused_with_its_mode_unchanged() {
+        let root = tmp("unopenable");
+        let locked = root.join("locked");
+        fs::create_dir(&locked).unwrap();
+        fs::write(locked.join("secret"), b"keep").unwrap();
+        set_mode(&locked, 0o000);
+        let c = std::ffi::CString::new(locked.as_os_str().as_bytes()).unwrap();
+        let probe = unsafe {
+            libc::open(
+                c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+            )
+        };
+        if probe >= 0 {
+            unsafe { libc::close(probe) };
+            set_mode(&locked, 0o755);
+            crate::test_skip::skip("this user can open a mode of 000");
+            let _ = fs::remove_dir_all(&root);
+            return;
+        }
+        let err = unlink_tree(&locked, &mut Allow).unwrap_err();
+        let denied = io::Error::from_raw_os_error(libc::EACCES).to_string();
+        let perm = io::Error::from_raw_os_error(libc::EPERM).to_string();
+        assert!(
+            err.to_string().contains(&denied) || err.to_string().contains(&perm),
+            "{err}"
+        );
+        assert_eq!(
+            mode_of(&locked),
+            0o000,
+            "a refused open must not widen the mode"
+        );
+        set_mode(&locked, 0o755);
+        assert_eq!(fs::read(locked.join("secret")).unwrap(), b"keep");
+        assert!(locked.is_dir());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A mode of 000 inside an operand stays, with its mode, and a sibling
+    /// file is still removed. The refusal names that directory and returns
+    /// the open error, as a refused file does.
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    #[test]
+    fn a_refused_directory_stays_and_its_sibling_is_removed() {
+        let root = tmp("unopen-sib");
+        let tree = root.join("tree");
+        let locked = tree.join("locked");
+        fs::create_dir_all(&locked).unwrap();
+        fs::write(locked.join("secret"), b"keep").unwrap();
+        fs::write(tree.join("sib"), b"go").unwrap();
+        set_mode(&locked, 0o000);
+        let c = std::ffi::CString::new(locked.as_os_str().as_bytes()).unwrap();
+        let probe = unsafe {
+            libc::open(
+                c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+            )
+        };
+        if probe >= 0 {
+            unsafe { libc::close(probe) };
+            set_mode(&locked, 0o755);
+            crate::test_skip::skip("this user can open a mode of 000");
+            let _ = fs::remove_dir_all(&root);
+            return;
+        }
+        let _clear = ClearSeam;
+        super::unix::HOLD_MISS_LINE.with(|cell| cell.set(None));
+        let err = unlink_tree(&tree, &mut Allow).unwrap_err();
+        let denied = io::Error::from_raw_os_error(libc::EACCES).to_string();
+        let perm = io::Error::from_raw_os_error(libc::EPERM).to_string();
+        assert!(
+            err.to_string().contains(&denied) || err.to_string().contains(&perm),
+            "{err}"
+        );
+        let line = super::unix::HOLD_MISS_LINE
+            .with(|cell| cell.take())
+            .expect("the refusal is reported");
+        assert!(
+            line.contains(&locked.display().to_string()),
+            "the directory is named: {line}"
+        );
+        assert!(
+            line.contains(&denied) || line.contains(&perm),
+            "the OS error is in the report: {line}"
+        );
+        assert!(
+            line.contains("left ") && line.contains(" in place"),
+            "{line}"
+        );
+        assert!(!tree.join("sib").exists(), "a sibling is still removed");
+        assert_eq!(
+            mode_of(&locked),
+            0o000,
+            "a refused directory is not widened"
+        );
+        set_mode(&locked, 0o755);
+        assert_eq!(fs::read(locked.join("secret")).unwrap(), b"keep");
+        assert!(
+            tree.is_dir(),
+            "the operand stays while it holds the directory"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 }
