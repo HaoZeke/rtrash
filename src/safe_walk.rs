@@ -8,7 +8,10 @@
 //! mountinfo after `ENOSYS`. A same-device file bind has a different id.
 //!
 //! A classification error (a stat, open, or directory-read error other
-//! than a missing name) refuses the operand and unlinks nothing.
+//! than a missing name) refuses the operand and unlinks nothing. A denied
+//! directory open (`EACCES` or `EPERM`) is let through only when `open_up`
+//! is set (`classify`); a check (`check_in` / `check_tree`, `open_up`
+//! false) still returns the error.
 //! [`Decision::Refuse`], and an error while unlinking, leave that name,
 //! continue classified siblings, and return the first error.
 //! [`UnlinkHook::before_unlink`] runs before each `unlinkat`, and the last
@@ -37,8 +40,9 @@
 //! Search permission is enough, so modes 0311 and 0100 are widened and the
 //! walk opens the directory again for reading. A mode of 000 has no search
 //! bit, so the open fails and the mode stays. A directory this user does
-//! not own is not widened. Nothing is chmod'd by name. Any other target
-//! keeps the read-only open and refuses a directory it cannot read.
+//! not own is not widened. Nothing is chmod'd by name. A target that is
+//! not Linux, Android, macOS, or FreeBSD keeps the read-only open and
+//! refuses a directory it cannot read.
 //! FreeBSD's regular-file hold uses `O_PATH`, as on Linux. Neither opens a
 //! non-directory for a mount id, so a same-device file bind is not seen.
 //!
@@ -495,21 +499,28 @@ mod unix {
     }
 
     /// Open the directory and check it is `expected` before any chmod.
-    /// Linux and Android use `O_PATH`, which opens a mode of 000. macOS and
+    /// Linux and Android use `O_PATH`, which opens a mode of 000. The
+    /// following chmod goes through `/proc/self/fd/N`, not `fchmod`,
+    /// because `fchmod` on an `O_PATH` descriptor is `EBADF`. macOS and
     /// FreeBSD hold with `O_SEARCH` (search, not read), `O_DIRECTORY` and
-    /// `O_NOFOLLOW`. On macOS `O_SEARCH` is `O_EXEC|O_DIRECTORY`; on FreeBSD
-    /// it is `O_EXEC`, so `O_DIRECTORY` is included again. `fchmod` runs on
-    /// that descriptor. The caller then opens the directory for reading
-    /// with `dir_flags`. A mode of 000 has no search bit, so this open
-    /// fails and the mode stays. Other targets keep the read open and
-    /// refuse a directory they cannot read. Nothing is chmod'd by name. A
-    /// mismatch is an error and does not write a mode onto another inode.
+    /// `O_NOFOLLOW`, and `fchmod` that descriptor. `O_DIRECTORY` is
+    /// redundant on macOS, where `O_SEARCH` is already
+    /// `O_EXEC|O_DIRECTORY`. On FreeBSD `O_SEARCH` is `O_EXEC`, so the bit
+    /// is added once. The caller then opens the directory for reading with
+    /// `dir_flags`. A mode of 000 has no search bit, so the macOS and
+    /// FreeBSD open fails and the mode stays. Other targets keep the
+    /// read-only open and refuse a directory they cannot read. Nothing is
+    /// chmod'd by name. A mismatch is an error and does not write a mode
+    /// onto another inode.
     fn hold_dir(parent: RawFd, name: &CStr, expected: &libc::stat) -> io::Result<OwnedFd> {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         let flags = libc::O_PATH | libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC;
-        // libc exposes `O_SEARCH` for aarch64-apple-darwin and for
-        // x86_64-unknown-freebsd. A target without this hold keeps the
-        // read-only open below and refuses a directory that open cannot read.
+        // The `O_DIRECTORY` bit is ORed for every macOS and FreeBSD arch.
+        // It is redundant on macOS (`O_SEARCH` is already
+        // `O_EXEC|O_DIRECTORY`) and adds the bit once on FreeBSD
+        // (`O_SEARCH` is `O_EXEC`). Other operating systems, including the
+        // other Apple systems, keep the read-only open below and refuse a
+        // directory that open cannot read.
         #[cfg(any(target_os = "macos", target_os = "freebsd"))]
         let flags = libc::O_SEARCH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
         #[cfg(not(any(

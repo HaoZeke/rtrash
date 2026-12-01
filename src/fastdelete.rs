@@ -743,9 +743,11 @@ mod tests {
         chmod(&tree.join("pkg"), 0o311);
         chmod(&tree.join("ro/sub"), 0o500);
         chmod(&tree.join("ro"), 0o500);
-        // Linux and Android open mode 000 with O_PATH. macOS and FreeBSD
-        // refuse 000, which has no search bit, so they use 0100. The search
-        // hold can open that and the tree is removed.
+        // Linux and Android open mode 000 with O_PATH, and the tree is
+        // removed. Every other target uses 0100. On macOS and FreeBSD a
+        // mode of 000 has no search bit, so the search hold cannot open
+        // it, while 0100 can. The else branch is every target other than
+        // Linux and Android, not only macOS and FreeBSD.
         let none_mode = if cfg!(any(target_os = "linux", target_os = "android")) {
             0o000
         } else {
