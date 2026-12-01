@@ -7,11 +7,19 @@
 //! unlinked. On Linux and Android the id is `statx` `STATX_MNT_ID`, or
 //! mountinfo after `ENOSYS`. A same-device file bind has a different id.
 //!
-//! A classification error (a stat, open, or directory-read error other
-//! than a missing name) refuses the operand and unlinks nothing. A denied
-//! directory open (`EACCES` or `EPERM`) is let through only when `open_up`
-//! is set (`classify`); a check (`check_in` / `check_tree`, `open_up`
-//! false) still returns the error.
+//! A stat error other than a missing name, or a directory-read error,
+//! returns before `commit`, so nothing is unlinked. A denied directory
+//! below the operand is kept while its siblings are removed (`open_up`
+//! set). A check (`check_in` / `check_tree`) leaves `open_up` and
+//! `operand` false, so a denied directory open (`EACCES` or `EPERM`)
+//! returns that error and unlinks nothing. A delete sets `operand` and
+//! opens the operand before `open_up`. `open_dir_at` still calls
+//! `grant_named` while `operand` is set, so an operand whose hold succeeds
+//! is opened up and removed. A denied operand that the hold does not open
+//! returns at `unlink_in` before any unlink and keeps everything. With
+//! `open_up` set, `classify` keeps that directory, with no children:
+//! commit records the error, removes the siblings, and returns the first
+//! error.
 //! [`Decision::Refuse`], and an error while unlinking, leave that name,
 //! continue classified siblings, and return the first error.
 //! [`UnlinkHook::before_unlink`] runs before each `unlinkat`, and the last
@@ -21,9 +29,13 @@
 //! the changed-entry error. `ELOOP` returns the changed-entry error and
 //! the name stays in place. `EACCES` and `EPERM` from a file open leave the
 //! file, print the path and the OS error, and return that error
-//! (<https://github.com/HaoZeke/rtrash/issues/49>). A directory open that
-//! is still denied does the same: that directory stays, the warning names
-//! it, and the other names in the operand are still removed. The walk
+//! (<https://github.com/HaoZeke/rtrash/issues/49>). On a delete, a directory
+//! inside the operand that is still denied does the same for that
+//! directory: it stays, the warning names it, and its siblings are still
+//! removed. `open_dir_at` still calls `grant_named` while `operand` is
+//! set, so an operand whose hold succeeds is opened up and removed. A
+//! denied operand that the hold does not open, and any denial on a check,
+//! returns the error and removes nothing. The walk
 //! holds no descriptor for a refused entry, so it does not unlink it. A
 //! symlink is unlinked as itself.
 //! A name created after classification is not in the plan.
@@ -34,15 +46,20 @@
 //! type against the stat already taken, and `chmod` `/proc/self/fd/N`.
 //! `fchmod` on `O_PATH` is `EBADF`, and `fchmodat` with a zero flag follows
 //! a symlink, so neither is used. Each mode is restored unless that
-//! directory is unlinked. macOS and FreeBSD have no directory `O_PATH`.
-//! They hold an owned directory with `O_SEARCH`, `O_DIRECTORY` and
-//! `O_NOFOLLOW`, check device and inode, and `fchmod` that descriptor.
-//! Search permission is enough, so modes 0311 and 0100 are widened and the
-//! walk opens the directory again for reading. A mode of 000 has no search
-//! bit, so the open fails and the mode stays. A directory this user does
-//! not own is not widened. Nothing is chmod'd by name. A target that is
-//! not Linux, Android, macOS, or FreeBSD keeps the read-only open and
-//! refuses a directory it cannot read.
+//! directory is unlinked. macOS has no directory `O_PATH`. FreeBSD has
+//! `O_PATH` (`0x00400000`) and the file hold uses it, but the directory
+//! hold uses `O_SEARCH` so `fchmod` can run. Both hold an owned directory
+//! with `O_SEARCH`, `O_DIRECTORY` and `O_NOFOLLOW`, check device, inode
+//! and type, and `fchmod` that descriptor. On macOS and FreeBSD, search
+//! permission is enough, so modes
+//! 0311 and 0100 are widened and the walk opens the directory again for
+//! reading. A mode of 000 has no search bit on those two systems, so the
+//! open fails and the mode stays. Linux and Android hold a mode of 000
+//! with `O_PATH` and remove it. A directory this user does not own is not
+//! widened. The directory's path name is not passed to chmod; Linux and
+//! Android chmod `/proc/self/fd/N`. A target that is not Linux, Android,
+//! macOS, or FreeBSD keeps the read-only open and refuses a directory it
+//! cannot read.
 //! FreeBSD's regular-file hold uses `O_PATH`, as on Linux. Neither opens a
 //! non-directory for a mount id, so a same-device file bind is not seen.
 //!
@@ -506,12 +523,14 @@ mod unix {
     /// `O_NOFOLLOW`, and `fchmod` that descriptor. `O_DIRECTORY` is
     /// redundant on macOS, where `O_SEARCH` is already
     /// `O_EXEC|O_DIRECTORY`. On FreeBSD `O_SEARCH` is `O_EXEC`, so the bit
-    /// is added once. The caller then opens the directory for reading with
-    /// `dir_flags`. A mode of 000 has no search bit, so the macOS and
-    /// FreeBSD open fails and the mode stays. Other targets keep the
-    /// read-only open and refuse a directory they cannot read. Nothing is
-    /// chmod'd by name. A mismatch is an error and does not write a mode
-    /// onto another inode.
+    /// is added once. The reading reopen with `dir_flags` is in
+    /// `open_dir_at`, after `grant_named` returns, not in `grant_named`
+    /// and not in this function. A mode of 000 has no search bit, so the
+    /// macOS and FreeBSD open fails and the mode stays. Other targets keep
+    /// the read-only open and refuse a directory they cannot read. There
+    /// is no path-name chmod of the directory. Linux and Android chmod the
+    /// `/proc/self/fd/N` descriptor path. A mismatch is an error and does
+    /// not write a mode onto another inode.
     fn hold_dir(parent: RawFd, name: &CStr, expected: &libc::stat) -> io::Result<OwnedFd> {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         let flags = libc::O_PATH | libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC;
@@ -520,7 +539,7 @@ mod unix {
         // `O_EXEC|O_DIRECTORY`) and adds the bit once on FreeBSD
         // (`O_SEARCH` is `O_EXEC`). Other operating systems, including the
         // other Apple systems, keep the read-only open below and refuse a
-        // directory that open cannot read.
+        // directory they cannot read.
         #[cfg(any(target_os = "macos", target_os = "freebsd"))]
         let flags = libc::O_SEARCH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
         #[cfg(not(any(

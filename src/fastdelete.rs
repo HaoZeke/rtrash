@@ -743,11 +743,11 @@ mod tests {
         chmod(&tree.join("pkg"), 0o311);
         chmod(&tree.join("ro/sub"), 0o500);
         chmod(&tree.join("ro"), 0o500);
-        // Linux and Android open mode 000 with O_PATH, and the tree is
-        // removed. Every other target uses 0100. On macOS and FreeBSD a
-        // mode of 000 has no search bit, so the search hold cannot open
-        // it, while 0100 can. The else branch is every target other than
-        // Linux and Android, not only macOS and FreeBSD.
+        // Linux and Android open mode 000 with `O_PATH`, and the tree is
+        // removed. The 0100 arm is every target other than Linux and
+        // Android. macOS and FreeBSD remove that directory through an
+        // `O_SEARCH` hold. The asserts below still require an empty
+        // `failed` list and a removed tree on that whole arm.
         let none_mode = if cfg!(any(target_os = "linux", target_os = "android")) {
             0o000
         } else {
