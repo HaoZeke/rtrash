@@ -3,7 +3,7 @@
 # Preferred install: rtrash setup
 # Or: rtrash completions zsh > …/zsh/site-functions/_rtrash
 
-local -a put_opts empty_opts list_opts status_opts trash_stats_opts du_opts restore_opts undo_opts who_opts reap_opts finder_opts wsl_opts rm_opts config_opts
+local -a put_opts empty_opts list_opts status_opts trash_stats_opts du_opts restore_opts undo_opts who_opts reap_opts scan_opts finder_opts wsl_opts rm_opts config_opts
 
 put_opts=(
   '(-f --force)'{-f,--force}'[ignore nonexistent files, never prompt]'
@@ -84,6 +84,21 @@ list_opts=(
 
 who_opts=(
   '--json[print a JSON object]'
+  '(- *)'--help'[display help and exit]'
+  '(- *)'--version'[output version and exit]'
+)
+
+scan_opts=(
+  '(-n --dry-run)'{-n,--dry-run}'[list only (the default)]'
+  '--trash[move each listed directory to the trash]'
+  '--xdev[stay on the file system of each DIR (the default)]'
+  '--no-xdev[also walk other file systems]'
+  '*--exclude=[skip a directory name]:name:'
+  '(-0 --zero)'{-0,--zero}'[print a NUL after each path]'
+  '--json[print path, kind, disk and apparent as JSON]'
+  '--trash-dir=[with --trash, put into this trash root]:dir:_files -/'
+  '--home-only[with --trash, use the home trash]'
+  '--allow-cross-device[with --trash, allow a copy onto another device]'
   '(- *)'--help'[display help and exit]'
   '(- *)'--version'[output version and exit]'
 )
@@ -401,6 +416,7 @@ _rtrash_dispatch() {
     'rm:permanently delete matching trash entries'
     'who:list the live processes holding PATH'
     'reap:trash stale temp entries no live process holds'
+    'scan:list build and cache directories'
     'finder:macOS Finder Trash with Put Back'
     'wsl:the Windows Recycle Bin from inside WSL'
     'config:show the config file and the settings it makes'
@@ -455,6 +471,9 @@ _rtrash_dispatch() {
           ;;
         reap)
           _arguments -s -C $reap_opts '*:file:_files'
+          ;;
+        scan)
+          _arguments -s -C $scan_opts '*:dir:_files -/'
           ;;
         finder)
           _arguments -s -C $finder_opts

@@ -7,7 +7,7 @@ function __rtrash_seen_subcommand
     set -e cmd[1]
     for c in $cmd
         switch $c
-            case put empty list status trash-stats du restore undo rm who reap finder wsl config setup keys completions man
+            case put empty list status trash-stats du restore undo rm who reap scan finder wsl config setup keys completions man
                 echo $c
                 return 0
         end
@@ -39,6 +39,7 @@ complete -c rtrash -n 'not __rtrash_seen_subcommand' -f -a 'undo' -d 'restore ev
 complete -c rtrash -n 'not __rtrash_seen_subcommand' -f -a 'rm' -d 'permanently delete matching trash entries'
 complete -c rtrash -n 'not __rtrash_seen_subcommand' -f -a 'who' -d 'list the live processes holding PATH'
 complete -c rtrash -n 'not __rtrash_seen_subcommand' -f -a 'reap' -d 'trash stale temp entries no live process holds'
+complete -c rtrash -n 'not __rtrash_seen_subcommand' -f -a 'scan' -d 'list build and cache directories'
 complete -c rtrash -n 'not __rtrash_seen_subcommand' -f -a 'finder' -d 'macOS Finder Trash with Put Back'
 complete -c rtrash -n 'not __rtrash_seen_subcommand' -f -a 'wsl' -d 'the Windows Recycle Bin from inside WSL'
 complete -c rtrash -n 'not __rtrash_seen_subcommand' -f -a 'config' -d 'show the config file and the settings it makes'
@@ -439,6 +440,18 @@ complete -c trash-rm -l version
 
 # who
 complete -c rtrash -n '__rtrash_seen_subcommand | string match -q who' -l json -d 'print a JSON object'
+
+# scan
+complete -c rtrash -n '__rtrash_seen_subcommand | string match -q scan' -s n -l dry-run -d 'list only (the default)'
+complete -c rtrash -n '__rtrash_seen_subcommand | string match -q scan' -l trash -d 'move each listed directory to the trash'
+complete -c rtrash -n '__rtrash_seen_subcommand | string match -q scan' -l xdev -d 'stay on the file system of each DIR (the default)'
+complete -c rtrash -n '__rtrash_seen_subcommand | string match -q scan' -l no-xdev -d 'also walk other file systems'
+complete -c rtrash -n '__rtrash_seen_subcommand | string match -q scan' -l exclude -d 'skip a directory name' -r
+complete -c rtrash -n '__rtrash_seen_subcommand | string match -q scan' -s 0 -l zero -d 'print a NUL after each path'
+complete -c rtrash -n '__rtrash_seen_subcommand | string match -q scan' -l json -d 'print path, kind, disk and apparent as JSON'
+complete -c rtrash -n '__rtrash_seen_subcommand | string match -q scan' -l trash-dir -d 'with --trash, put into this trash root' -r
+complete -c rtrash -n '__rtrash_seen_subcommand | string match -q scan' -l home-only -d 'with --trash, use the home trash'
+complete -c rtrash -n '__rtrash_seen_subcommand | string match -q scan' -l allow-cross-device -d 'with --trash, allow a copy onto another device'
 
 # reap
 complete -c rtrash -n '__rtrash_seen_subcommand | string match -q reap' -s p -l profile -x -a 'ai claude cursor codex aider ollama playwright puppeteer compilers cargo-target cargo-registry sccache ccache go zig bazel gradle jetbrains pkg pip pip-build uv npm pnpm yarn bun conda thumbnails' -d 'also reap a profile'

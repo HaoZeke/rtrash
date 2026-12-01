@@ -3478,6 +3478,113 @@ Exit status is 0 when some process holds a
 1 when none was seen or the platform cannot tell, and 2 on a usage error.
 Check stderr for the note about processes it could not inspect before
 taking status 1 for a free path.
+.SS scan
+.B rtrash scan
+[\fIOPTION\fR]... [\fIDIR\fR]...
+.PP
+List regenerable build and cache directories under
+.I DIR
+(default: the current directory) and the disk use of each.
+The kinds are the ones
+.B du
+tags, including cargo
+.BR target ,
+.BR node_modules ,
+virtualenvs and directories that contain
+.IR CACHEDIR.TAG .
+A name that is ambiguous on its own
+.RB ( target ,
+venv) needs the marker
+.B du
+uses.
+Nothing is moved unless
+.B \-\-trash
+is given.
+The walk never enters
+.BR Zotero ,
+.BR pCloudDrive ,
+.BR .Trash ,
+.B Trash
+or
+.BR .git ,
+or any name given with
+.BR \-\-exclude .
+The walk stays on the file system of
+.I DIR
+unless
+.B \-\-no\-xdev .
+.TP
+.B \-\-dry\-run
+List only. This is the default.
+.TP
+.B \-\-trash
+Move each listed directory to the trash, through put.
+.TP
+.B \-\-xdev
+Stay on the file system of each
+.IR DIR .
+This is the default.
+.TP
+.B \-\-no\-xdev
+Also walk other file systems.
+.TP
+.BI \-\-exclude =NAME
+Skip a directory of this name. Repeatable.
+.TP
+.BR \-0 ", " \-\-zero
+Print a NUL after each path, and no sizes.
+.TP
+.B \-\-json
+Print a JSON array of
+.IR path ,
+.IR kind ,
+.I disk
+and
+.IR apparent .
+.TP
+.BI \-\-trash\-dir =PATH
+With
+.BR \-\-trash ,
+put into this trash root.
+.TP
+.B \-\-home\-only
+With
+.BR \-\-trash ,
+use the home trash.
+.TP
+.B \-\-allow\-cross\-device
+With
+.BR \-\-trash ,
+allow a copy onto a trash on another device.
+.TP
+.B \-\-help
+Display help and exit.
+.TP
+.B \-\-version
+Output version information and exit.
+.PP
+On Unix, \-\-trash classifies each listed directory with check_tree before put.
+The check changes no mode, and a candidate whose check reports an error stays in place.
+On Windows, \-\-trash passes every listed directory to put.
+A mount can appear between the check and put's rename.
+.PP
+Exit status is 0 when the list is done, and 2 on a usage error.
+A
+.I DIR
+that exists but cannot be listed is counted as unread and the scan still exits 0.
+One such entry prints
+.BR "1 directory could not be read under DIR" .
+The line says
+.B directories
+when the count is not 1.
+A file that cannot be stat'd is counted in that line too.
+Exit status is 1 only when a
+.I DIR
+is missing or cannot be reached (permission denied on a parent).
+The operand itself cannot be stat'd or opened as a path.
+With
+.BR \-\-trash ,
+the exit is put's status (130 after Ctrl-C), and at least 1 when the check rejected a candidate.
 .SS reap
 .B rtrash reap
 [\fIOPTION\fR]... [\fIDIR\fR]...

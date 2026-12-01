@@ -1147,7 +1147,7 @@ pub fn command_prog(argv0: &str, first: Option<&str>) -> String {
     match first {
         Some(
             cmd @ ("empty" | "list" | "status" | "trash-stats" | "du" | "restore" | "rm" | "undo"
-            | "who" | "reap" | "finder" | "wsl" | "config"),
+            | "who" | "reap" | "scan" | "finder" | "wsl" | "config"),
         ) => format!("{argv0} {cmd}"),
         Some("setup") => "setup".to_string(),
         Some("completions") => "completions".to_string(),

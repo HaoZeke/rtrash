@@ -74,6 +74,11 @@ _rtrash_who_opts=(
   --json --help --version
 )
 
+_rtrash_scan_opts=(
+  -n --dry-run --trash --xdev --no-xdev --exclude --exclude= -0 --zero --json
+  --trash-dir --trash-dir= --home-only --allow-cross-device --help --version
+)
+
 _rtrash_reap_opts=(
   -p --profile= --list-profiles --roots= --depth= --tool --trash --older-than= --age-by= -n --dry-run --permanent --trash-dir= --home-only -v --verbose --shared --install-timer --install-timer= --watch --watch= --remove-timer --timer-status --when-below= --until= --purge-trash --json --help --version
 )
@@ -82,7 +87,7 @@ _rtrash_config_opts=(
   --path --default --help --version
 )
 
-_rtrash_subcommands=(put empty list status trash-stats du restore undo rm who reap finder wsl config setup keys completions man)
+_rtrash_subcommands=(put empty list status trash-stats du restore undo rm who reap scan finder wsl config setup keys completions man)
 
 _rtrash_keys_opts=(
   -l --list --sample --path --help
@@ -229,7 +234,7 @@ _rtrash_main() {
   local i sub=
   for ((i = 1; i < ${#COMP_WORDS[@]}; i++)); do
     case "${COMP_WORDS[i]}" in
-      put | empty | list | status | trash-stats | du | restore | undo | rm | who | reap | finder | wsl | config | setup | keys | completions | man)
+      put | empty | list | status | trash-stats | du | restore | undo | rm | who | reap | scan | finder | wsl | config | setup | keys | completions | man)
         sub="${COMP_WORDS[i]}"
         break
         ;;
@@ -261,6 +266,7 @@ _rtrash_main() {
     undo) _rtrash_complete_from _rtrash_undo_opts ;;
     who) _rtrash_complete_from _rtrash_who_opts ;;
     reap) _rtrash_complete_from _rtrash_reap_opts ;;
+    scan) _rtrash_complete_from _rtrash_scan_opts ;;
     finder) _rtrash_complete_from _rtrash_finder_opts ;;
     wsl) _rtrash_complete_wsl ;;
     config) _rtrash_complete_from _rtrash_config_opts ;;

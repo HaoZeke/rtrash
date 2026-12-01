@@ -16,6 +16,7 @@ def "nu-complete rtrash commands" [] {
         "rm"
         "who"
         "reap"
+        "scan"
         "finder"
         "wsl"
         "config"
@@ -364,6 +365,22 @@ export extern "rtrash rm" [
     --help  # display this help and exit
     --version  # output version information and exit
     ...patterns: string@"nu-complete rtrash trashed paths"
+]
+
+export extern "rtrash scan" [
+    --dry-run(-n)  # list only (the default)
+    --trash  # move each listed directory to the trash
+    --xdev  # stay on the file system of each DIR (the default)
+    --no-xdev  # also walk other file systems
+    --exclude: string  # skip a directory of this name (repeatable)
+    --zero(-0)  # print a NUL after each path, and no sizes
+    --json  # print path, kind, disk and apparent as JSON
+    --trash-dir: string  # with --trash, put into this trash root
+    --home-only  # with --trash, use the home trash
+    --allow-cross-device  # with --trash, allow a copy onto another device
+    --help  # display this help and exit
+    --version  # output version information and exit
+    ...dirs: path
 ]
 
 export extern "rtrash who" [

@@ -6,7 +6,8 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[cfg(feature = "tui")]
 use rtrash::tui_binds;
 use rtrash::{
-    config, du, empty, finder, list, put, reap, restore, rm, setup, status, trash_stats, undo, who,
+    config, du, empty, finder, list, put, reap, restore, rm, scan, setup, status, trash_stats,
+    undo, who,
 };
 
 const HELP: &str = "\
@@ -27,6 +28,7 @@ Commands:
   rm PATTERN...               permanently delete matching trash entries
   who [OPTION]... PATH...     list the live processes holding PATH
   reap [OPTION]... [DIR]...   trash stale temp entries no live process holds
+  scan [OPTION]... [DIR]...   list build and cache directories; trash with --trash
   finder put|list|restore     macOS Finder Trash with Put Back
   wsl list|restore|rm|empty   the Windows Recycle Bin from inside WSL
   config [--path|--default]   show the config file and the settings it makes
@@ -132,6 +134,7 @@ fn main() {
             Some("undo") => undo::run(&prog, &rest[1..]),
             Some("who") => who::run(&prog, &rest[1..]),
             Some("reap") => reap::run(&prog, &rest[1..]),
+            Some("scan") => scan::run(&prog, &rest[1..]),
             Some("finder") => finder::run(&prog, &rest[1..]),
             #[cfg(unix)]
             Some("wsl") => rtrash::wsl_bin::run(&prog, &rest[1..]),

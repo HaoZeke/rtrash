@@ -4,7 +4,7 @@
 
 Register-ArgumentCompleter -Native -CommandName @('rtrash', 'trash', 'trash-put', 'trash-empty', 'trash-list', 'trash-restore', 'trash-rm') -ScriptBlock {
     param($wordToComplete, $commandAst, $cursorPosition)
-    $subs = @('put', 'empty', 'list', 'status', 'trash-stats', 'du', 'restore', 'undo', 'rm', 'who', 'reap', 'finder', 'wsl', 'config', 'setup', 'keys', 'completions', 'man')
+    $subs = @('put', 'empty', 'list', 'status', 'trash-stats', 'du', 'restore', 'undo', 'rm', 'who', 'reap', 'scan', 'finder', 'wsl', 'config', 'setup', 'keys', 'completions', 'man')
     $opts = @{
         'put' = @('-f', '--force', '-i', '-I', '--interactive', '--inspect', '-r', '-R', '--recursive', '-d', '--dir', '-v', '--verbose', '--one-file-system', '--preserve-root', '--no-preserve-root', '--trash-dir=', '--home-only', '--plain', '--no-space-check', '--allow-cross-device', '--dry-run', '--in-use=', '--json', '--files-from=', '--files0-from=', '-0', '--zero', '--help', '--version')
         'empty' = @('-n', '--dry-run', '-v', '--verbose', '-f', '--force', '-i', '--interactive', '--all-users', '--plain', '--all', '--older-than=', '--max-size=', '--max-count=', '--prune=', '--until-free=', '--dangling', '--refuse-in-use', '--json', '--trash-dir=', '--home-only', '--help', '--version')
@@ -17,6 +17,7 @@ Register-ArgumentCompleter -Native -CommandName @('rtrash', 'trash', 'trash-put'
         'rm' = @('--trash-dir=', '--home-only', '--older-than=', '--newer-than=', '--larger-than=', '--smaller-than=', '--batch=', '--max-count=', '--refuse-in-use', '--glob', '--prefix', '--substring', '--regex', '-m', '--match=', '--id=', '--all-matches', '-n', '--dry-run', '-i', '--interactive', '-y', '--yes', '-f', '--force', '-v', '--verbose', '--json', '--help', '--version')
         'who' = @('--json', '--help', '--version')
         'reap' = @('-p', '--profile=', '--list-profiles', '--roots=', '--depth=', '--tool', '--older-than=', '--age-by=', '-n', '--dry-run', '--permanent', '--trash', '--trash-dir=', '--home-only', '-v', '--verbose', '--shared', '--install-timer', '--watch', '--watch=', '--remove-timer', '--timer-status', '--when-below=', '--purge-trash', '--until=', '--json', '--help', '--version')
+        'scan' = @('-n', '--dry-run', '--trash', '--xdev', '--no-xdev', '--exclude=', '-0', '--zero', '--json', '--trash-dir=', '--home-only', '--allow-cross-device', '--help', '--version')
         'wsl' = @('--older-than=', '--all', '--json', '--format=', '--glob=', '--regex=', '--name=', '-m', '--match=', '-n', '--dry-run', '-f', '--force', '--help')
         'finder' = @('--trash-dir=', '--all', '-f', '--force', '--conflict=', '-v', '--verbose', '--json', '--help')
         'config' = @('--path', '--default', '--help', '--version')

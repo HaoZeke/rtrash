@@ -22,6 +22,7 @@ const SUBCOMMANDS: &[&str] = &[
     "rm",
     "who",
     "reap",
+    "scan",
     "finder",
     "wsl",
     "config",

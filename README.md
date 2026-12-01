@@ -415,6 +415,16 @@ $ rtrash du --artefacts --pick ~/src                   # or mark rows by hand
 $ rtrash empty -n && rtrash empty 14                    # free the space
 ```
 
+### `rtrash scan [DIR]...`
+
+Lists every regenerable build and cache directory under `DIR` (default: the current directory), the same kinds as `du --artefacts`, each with its disk use. Nothing is moved unless `--trash` is given. On Unix, `--trash` classifies each listed directory with `safe_walk::check_tree` before put. The check changes no mode, and a candidate whose check reports an error stays in place. On Windows, `--trash` passes every listed directory to put. With `--trash`, the exit is put's status (130 after Ctrl-C), and at least 1 when the check rejected a candidate. A `DIR` that exists but cannot be listed is counted as unread and a plain scan still exits 0. One such entry prints "1 directory could not be read under DIR". The line says "directories" when the count is not 1, and a file that cannot be stat'd is counted in that line too. Exit status is 1 only when a `DIR` is missing or cannot be reached (permission denied on a parent): the operand itself cannot be stat'd or opened as a path. The walk never enters `Zotero`, `pCloudDrive`, `.Trash`, `Trash`, `.git`, or any name passed to `--exclude`. The walk stays on one file system unless `--no-xdev`. A name that is ambiguous on its own (`target`, `venv`) needs the marker du uses.
+
+| Invocation | Behavior |
+|------------|----------|
+| `rtrash scan ~/src` | List every such directory and its disk use |
+| `rtrash scan --trash ~/src` | Move those directories to the trash |
+| `rtrash scan -0 ~/src` | Print a NUL after each path |
+
 ### `rtrash restore [PATH]` (also `trash-restore`)
 
 | Invocation | Behavior |

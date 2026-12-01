@@ -85,6 +85,7 @@ pub mod rm_match;
 pub mod safe_walk;
 #[cfg(unix)]
 pub mod safety;
+pub mod scan;
 #[cfg(unix)]
 pub mod setup;
 pub mod shell_assets;

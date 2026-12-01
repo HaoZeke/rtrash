@@ -20,7 +20,7 @@ from collections import defaultdict
 
 ROOT = Path(__file__).resolve().parent.parent
 SUBS = ["put", "empty", "list", "status", "trash-stats", "du", "restore",
-        "undo", "rm", "who", "reap", "finder", "wsl", "config"]
+        "undo", "rm", "who", "reap", "scan", "finder", "wsl", "config"]
 SRC = {s: f"src/{s.replace('-', '_')}.rs" for s in SUBS}
 MULTI = [("trash-put", "put"), ("trash-empty", "empty"), ("trash-list", "list"),
          ("trash-restore", "restore"), ("trash-rm", "rm")]

@@ -131,6 +131,14 @@ pub fn unlink_in(
     unix::unlink_in(parent, name, err_at, hook)
 }
 
+/// Classify `path` the way `unlink_tree` does and unlink nothing.
+/// No mode is changed: a directory this user cannot open or list
+/// is an error.
+#[cfg(unix)]
+pub fn check_tree(path: &Path) -> io::Result<()> {
+    unix::check_tree(path)
+}
+
 // `mode_t` is `u16` on macOS and `st_dev` is not `u64` on every Unix.
 // The casts are no-ops on Linux.
 #[allow(clippy::unnecessary_cast)]
@@ -1641,6 +1649,67 @@ mod unix {
         let parent_fd = open_parent(parent).map_err(|e| tagged(path, e))?;
         unlink_in(parent_fd.as_raw_fd(), name, path, hook)
     }
+
+    pub(super) fn check_tree(path: &Path) -> io::Result<()> {
+        check_in(path).map_err(as_check)
+    }
+
+    /// Word a shared error as a check: a mount, or a change during the check.
+    fn as_check(err: io::Error) -> io::Error {
+        let shown = err.to_string();
+        let next = shown
+            .replace(&format!(": {MOUNT_MSG}"), " is on another device or mount")
+            .replace(CHANGED_MSG, "the entry changed during the check");
+        if next == shown {
+            err
+        } else {
+            io::Error::new(err.kind(), next)
+        }
+    }
+
+    fn check_in(path: &Path) -> io::Result<()> {
+        let Some(name) = path.file_name() else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a path with no file name",
+            ));
+        };
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let parent_fd = open_parent(parent).map_err(|e| tagged(path, e))?;
+        let fd = parent_fd.as_raw_fd();
+        let name_c = cstring_name(name)?;
+        let st = match fstat_name(fd, &name_c) {
+            Ok(st) => st,
+            Err(e) if missing(&e) => return Ok(()),
+            Err(e) => return Err(tagged(path, e)),
+        };
+        let mut look = mount_look();
+        let parent_st = fstat_fd(fd).map_err(|e| tagged(path, e))?;
+        let parent_dev = parent_st.st_dev as u64;
+        let parent_mnt = fd_mount(fd, &mut look).map_err(|e| tagged(path, e))?;
+        reject_foreign(fd, parent_dev, parent_mnt, &name_c, &st, &mut look)
+            .map_err(|e| tagged(path, e))?;
+        if !is_dir(id_of(&st)) {
+            return Ok(());
+        }
+        let Some(opened) = open_dir_at(fd, &name_c, &st, &mut look).map_err(|e| tagged(path, e))?
+        else {
+            return Ok(());
+        };
+        let live = fstat_fd(opened.as_raw_fd()).map_err(|e| tagged(path, e))?;
+        if !same(&live, id_of(&st)) {
+            return Err(tagged(path, changed_err()));
+        }
+        let mnt = fd_mount(opened.as_raw_fd(), &mut look).map_err(|e| tagged(path, e))?;
+        if mnt != parent_mnt {
+            return Err(tagged(path, mount_err()));
+        }
+        classify(opened, name_c, &st, path, &mut look)?;
+        Ok(())
+    }
 }
 
 #[cfg(windows)]
@@ -2194,6 +2263,44 @@ mod tests {
         fs::symlink_metadata(path).unwrap().permissions().mode() & 0o777
     }
 
+    fn stamp_of(path: &Path) -> (i64, i64) {
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::symlink_metadata(path).unwrap();
+        (meta.ctime(), meta.ctime_nsec())
+    }
+
+    fn count_grant(_parent: RawFd, _name: &CStr) {
+        GRANTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    static GRANTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+    #[test]
+    fn check_tree_leaves_an_unlistable_directory_unchanged() {
+        if unsafe { libc::geteuid() } == 0 {
+            crate::test_skip::skip("root can list mode 0311");
+            return;
+        }
+        let root = tmp("check-unlist");
+        let hid = root.join("tree/hid");
+        fs::create_dir_all(&hid).unwrap();
+        fs::write(hid.join("x"), b"x").unwrap();
+        set_mode(&hid, 0o311);
+        let before = stamp_of(&hid);
+        GRANTS.store(0, std::sync::atomic::Ordering::Relaxed);
+        let _clear = ClearSeam;
+        super::unix::BEFORE_GRANT.with(|c| c.set(Some(count_grant)));
+        let err = super::check_tree(&root.join("tree")).unwrap_err();
+        let grants = GRANTS.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            (grants, mode_of(&hid), stamp_of(&hid)),
+            (0, 0o311, before),
+            "{err}"
+        );
+        set_mode(&hid, 0o755);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
     struct ClearSeam;
     impl Drop for ClearSeam {
         fn drop(&mut self) {
@@ -2254,6 +2361,39 @@ mod tests {
         } else {
             super::unix::BEFORE_GRANT.with(|c| c.set(Some(swap_name_for_symlink)));
         }
+        ClearSeam
+    }
+
+    /// After the check has statted `name`, replace that directory with a
+    /// new one so the opened descriptor is a different inode.
+    fn replace_named_dir(parent: RawFd, name: &CStr) {
+        let job = SWAP_FOR.with(|s| s.borrow().clone());
+        let Some((want, _)) = job else {
+            return;
+        };
+        if name.to_bytes() != want {
+            return;
+        }
+        SWAP_FOR.with(|s| *s.borrow_mut() = None);
+        let real = std::ffi::CString::new([want, b".real"].concat()).unwrap();
+        assert_eq!(
+            unsafe { libc::renameat(parent, name.as_ptr(), parent, real.as_ptr()) },
+            0,
+            "{}",
+            io::Error::last_os_error()
+        );
+        assert_eq!(
+            unsafe { libc::mkdirat(parent, name.as_ptr(), 0o755) },
+            0,
+            "{}",
+            io::Error::last_os_error()
+        );
+    }
+
+    fn arm_replaced(name: &'static [u8]) -> ClearSeam {
+        let dummy = std::ffi::CString::new(".").unwrap();
+        SWAP_FOR.with(|s| *s.borrow_mut() = Some((name, dummy)));
+        super::unix::BEFORE_DIR_OPEN.with(|c| c.set(Some(replace_named_dir)));
         ClearSeam
     }
 
@@ -2552,6 +2692,31 @@ mod tests {
         );
         assert_eq!(fs::read(outside.join("precious")).unwrap(), b"keep");
         assert!(tree.join("sub.real").is_dir());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn check_tree_rejects_a_path_with_no_file_name() {
+        for path in [Path::new("."), Path::new(".."), Path::new("/")] {
+            let text = super::check_tree(path).unwrap_err().to_string();
+            assert_eq!(text, "a path with no file name", "{path:?}");
+        }
+    }
+
+    #[test]
+    fn a_directory_replaced_before_open_changed_during_the_check() {
+        let root = tmp("check-changed");
+        let tree = root.join("tree");
+        fs::create_dir(&tree).unwrap();
+        fs::write(tree.join("f"), b"keep").unwrap();
+        let _clear = arm_replaced(b"tree");
+        let text = super::check_tree(&tree).unwrap_err().to_string();
+        assert!(
+            text.contains("the entry changed during the check"),
+            "{text}"
+        );
+        assert!(!text.contains("between the check and the unlink"), "{text}");
+        assert_eq!(fs::read(root.join("tree.real").join("f")).unwrap(), b"keep");
         let _ = fs::remove_dir_all(&root);
     }
 
