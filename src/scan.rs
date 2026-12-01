@@ -54,11 +54,10 @@ the scan still exits 0. One such entry prints
 \"1 directory could not be read under DIR\". The line says
 \"directories\" when the count is not 1.
 A file that cannot be stat'd is counted in that line too.
-Exit status is 1 only when a DIR is missing or cannot be reached
-(permission denied on a parent).
-The operand itself cannot be stat'd or opened as a path.
-With --trash, the exit is put's status (130 after Ctrl-C), and
-at least 1 when the check rejected a candidate.
+Exit status is 1 only when a DIR is missing or cannot be reached as a path
+(for example a parent that is not a directory or cannot be searched).
+With --trash, the exit is put's status (130 after Ctrl-C), and at
+least 1 when the check rejected a candidate.
 ";
 
 struct Args {

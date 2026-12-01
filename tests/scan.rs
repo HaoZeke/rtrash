@@ -122,7 +122,11 @@ fn help_names_the_default_and_the_trash_flag() {
         "{help}"
     );
     assert!(
-        help.contains("cannot be stat'd or opened as a path"),
+        help.contains("missing or cannot be reached as a path"),
+        "{help}"
+    );
+    assert!(
+        help.contains("a parent that is not a directory or cannot be searched"),
         "{help}"
     );
     assert!(!help.contains("1 when a DIR cannot be read"), "{help}");
@@ -335,6 +339,34 @@ fn a_missing_directory_is_an_error_and_an_unknown_flag_is_usage() {
     assert_eq!(bad.status.code(), Some(2), "{}", stderr(&bad));
     let slash = run(home.home(), &["scan", "--exclude=a/b"]);
     assert_eq!(slash.status.code(), Some(2), "{}", stderr(&slash));
+}
+
+/// Scratch canonicalizes, which on Windows is a `\\?\` path. Messages
+/// use the plain form of that path.
+fn plain_shown(path: &Path) -> String {
+    rtrash::util::plain_path(path).display().to_string()
+}
+
+fn assert_scan_cannot_reach(home: &Scratch, operand: &Path) {
+    let out = run(home.home(), &["scan", operand.to_str().unwrap()]);
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains(&plain_shown(operand)), "{err}");
+    #[cfg(unix)]
+    assert!(err.contains("Not a directory"), "{err}");
+    assert!(!err.contains("could not be read under"), "{err}");
+}
+
+/// A parent that is a file is not a directory, so `scan file/child` exits 1.
+/// `scan file/child/grand` exits 1 because that operand's parent cannot be
+/// canonicalized.
+#[test]
+fn a_path_through_a_file_exits_1() {
+    let home = Scratch::new("notdir");
+    let file = home.work().join("file");
+    fs::write(&file, b"x").unwrap();
+    assert_scan_cannot_reach(&home, &file.join("child"));
+    assert_scan_cannot_reach(&home, &file.join("child").join("grand"));
 }
 
 #[cfg(unix)]
