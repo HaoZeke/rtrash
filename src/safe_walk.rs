@@ -16,10 +16,11 @@
 //! leaves the file, prints the path and the OS error, and returns that
 //! error. A hold that opens a different inode leaves the file and returns
 //! the changed-entry error. `ELOOP` returns the changed-entry error and
-//! the name stays in place. `EACCES` and `EPERM` from the open keep the
-//! unheld unlink (<https://github.com/HaoZeke/rtrash/issues/49>). A symlink
-//! is unlinked as itself. A name created after classification is not in
-//! the plan.
+//! the name stays in place. `EACCES` and `EPERM` from the open leave the
+//! file, print the path and the OS error, and return that error
+//! (<https://github.com/HaoZeke/rtrash/issues/49>). The walk holds no
+//! descriptor, so it does not unlink. A symlink is unlinked as itself.
+//! A name created after classification is not in the plan.
 //!
 //! An owned directory that lacks owner rwx is widened for the operand and
 //! for a directory inside it, never for the operand's parent. Linux and
@@ -27,9 +28,10 @@
 //! type against the stat already taken, and `chmod` `/proc/self/fd/N`.
 //! `fchmod` on `O_PATH` is `EBADF`, and `fchmodat` with a zero flag follows
 //! a symlink, so neither is used. Each mode is restored unless that
-//! directory is unlinked. macOS and FreeBSD have no `O_PATH`: they
-//! `fchmodat` with `AT_SYMLINK_NOFOLLOW` and then hold a directory
-//! descriptor, and an unsupported flag is an error. They do not open a
+//! directory is unlinked. macOS has no `O_PATH`. It uses `fchmodat` with
+//! `AT_SYMLINK_NOFOLLOW` and then holds a directory descriptor, and an
+//! unsupported flag is an error. FreeBSD widens a directory the same way.
+//! Its regular-file hold uses `O_PATH`, as on Linux. Neither opens a
 //! non-directory for a mount id, so a same-device file bind is not seen.
 //!
 //! Windows keeps [`crate::win_recycle::remove_forcing`]. The hook runs once
@@ -389,6 +391,8 @@ mod unix {
         Error,
         /// The open returns a different inode.
         Mismatch,
+        /// The open returns `EACCES`.
+        Denied,
     }
     #[cfg(test)]
     thread_local! {
@@ -1075,11 +1079,16 @@ mod unix {
     }
 
     fn hold_flags() -> libc::c_int {
-        #[cfg(any(target_os = "linux", target_os = "android"))]
+        // `O_PATH` needs no read permission, so an unreadable file is held.
+        // macOS has no `O_PATH` and opens `O_RDONLY`; a denial is refused.
+        #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
         {
             libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NOCTTY
         }
-        #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+        #[cfg(all(
+            unix,
+            not(any(target_os = "linux", target_os = "android", target_os = "freebsd"))
+        ))]
         {
             libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NOCTTY
         }
@@ -1169,14 +1178,14 @@ mod unix {
                 Hold::Ready(Some(fd)) => Some(fd),
                 Hold::Ready(None) => return Err(tagged(at, changed_err())),
                 Hold::Changed(e) => return Err(tagged(at, e)),
-                Hold::Missed(e) => {
+                // A miss, or `EACCES`/`EPERM`, leaves the file. There is no
+                // descriptor, so the name is not unlinked: `fresh` would
+                // accept a reused inode
+                // (https://github.com/HaoZeke/rtrash/issues/49).
+                Hold::Missed(e) | Hold::Denied(e) => {
                     report_hold_miss(at, &e);
                     return Err(tagged(at, e));
                 }
-                // `EACCES`/`EPERM` from the open keep the unheld unlink
-                // (https://github.com/HaoZeke/rtrash/issues/49). `fresh`
-                // still accepts a reused inode.
-                Hold::Denied => None,
             }
         } else {
             None
@@ -1224,9 +1233,10 @@ mod unix {
         /// The open or fstat failed. The file is left in place; the path
         /// and the OS error are printed and returned.
         Missed(io::Error),
-        /// `EACCES` or `EPERM` from the open. The walk continues with no
-        /// descriptor.
-        Denied,
+        /// `EACCES` or `EPERM` from the open. The file stays; the path and
+        /// the OS error are printed and returned. The walk has no
+        /// descriptor, so the name is not unlinked.
+        Denied(io::Error),
     }
 
     /// Hold `name` across the unlink when the open returns that file.
@@ -1240,6 +1250,10 @@ mod unix {
             HoldOpenFail::Mismatch => {
                 note_hold_swap(dirfd, name);
                 return Hold::Ready(None);
+            }
+            HoldOpenFail::Denied => {
+                note_hold_swap(dirfd, name);
+                return hold_from_error(io::Error::from_raw_os_error(libc::EACCES));
             }
             HoldOpenFail::Off => {}
         }
@@ -1266,7 +1280,7 @@ mod unix {
         if e.raw_os_error() == Some(libc::ELOOP) {
             Hold::Changed(changed_err())
         } else if denied(&e) {
-            Hold::Denied
+            Hold::Denied(e)
         } else {
             Hold::Missed(e)
         }
@@ -2551,6 +2565,22 @@ mod tests {
             "{}",
             io::Error::last_os_error()
         );
+    }
+
+    #[test]
+    fn a_denied_hold_is_reported_and_the_file_stays() {
+        let root = tmp("holddeny");
+        let dir = root.join("files");
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("f");
+        fs::write(&path, b"x").unwrap();
+        let _clear = arm_hold(super::unix::HoldOpenFail::Denied, None);
+        let err = unlink_tree(&path, &mut Allow).unwrap_err();
+        let denied = io::Error::from_raw_os_error(libc::EACCES);
+        assert!(err.to_string().contains(&denied.to_string()), "{err}");
+        hold_line_names(&path, &denied);
+        assert_eq!(fs::read(&path).unwrap(), b"x");
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
