@@ -175,8 +175,14 @@ fn scan_lists_build_caches_and_leaves_them_in_place() {
         Some("cache"),
         "{listed}"
     );
-    assert!(!shows(&listed, &work.join("other").join("target")), "{listed}");
-    assert!(!shows(&listed, &work.join("bare").join(".venv")), "{listed}");
+    assert!(
+        !shows(&listed, &work.join("other").join("target")),
+        "{listed}"
+    );
+    assert!(
+        !shows(&listed, &work.join("bare").join(".venv")),
+        "{listed}"
+    );
     assert!(!listed.contains("Zotero"), "{listed}");
     assert!(!listed.contains(".git"), "{listed}");
     assert!(
@@ -205,8 +211,14 @@ fn scan_of_the_working_directory_lists_the_same_caches() {
     let out = run(home.home(), &["scan"]);
     assert!(out.status.success(), "{}", stderr(&out));
     let listed = stdout(&out);
-    assert!(shows(&listed, &work.join("proj").join("target")), "{listed}");
-    assert!(shows(&listed, &work.join("js").join("node_modules")), "{listed}");
+    assert!(
+        shows(&listed, &work.join("proj").join("target")),
+        "{listed}"
+    );
+    assert!(
+        shows(&listed, &work.join("js").join("node_modules")),
+        "{listed}"
+    );
     assert!(work.join("proj/target/debug/foo").is_file());
 }
 
@@ -272,8 +284,14 @@ fn exclude_drops_a_name_and_a_zotero_root_is_not_entered() {
     );
     assert!(out.status.success(), "{}", stderr(&out));
     let listed = stdout(&out);
-    assert!(!shows(&listed, &work.join("js").join("node_modules")), "{listed}");
-    assert!(shows(&listed, &work.join("proj").join("target")), "{listed}");
+    assert!(
+        !shows(&listed, &work.join("js").join("node_modules")),
+        "{listed}"
+    );
+    assert!(
+        shows(&listed, &work.join("proj").join("target")),
+        "{listed}"
+    );
     let zotero = work.join("Zotero");
     let skipped = run(home.home(), &["scan", zotero.to_str().unwrap()]);
     assert!(skipped.status.success(), "{}", stderr(&skipped));
