@@ -84,15 +84,17 @@ fn stderr(out: &Output) -> String {
 }
 
 fn shows(text: &str, path: &Path) -> bool {
-    text.contains(&path.display().to_string())
+    row_kind(text, path).is_some()
 }
 
 /// The kind column of the human row whose path is `path`.
 fn row_kind(text: &str, path: &Path) -> Option<String> {
-    let path = path.display().to_string();
-    let line = text.lines().find(|line| line.ends_with(&path))?;
-    let head = line.strip_suffix(&path)?.trim_end();
-    head.rsplit("  ").next().map(str::to_string)
+    let path = plain_shown(path);
+    text.lines().find_map(|line| {
+        let (_, rest) = line.split_once("  ")?;
+        let (kind, name) = rest.split_once("  ")?;
+        (name == path).then(|| kind.to_string())
+    })
 }
 
 #[test]
@@ -143,10 +145,10 @@ fn scan_lists_build_caches_and_leaves_them_in_place() {
     let out = run(home.home(), &["scan", work.to_str().unwrap()]);
     assert!(out.status.success(), "{}", stderr(&out));
     let listed = stdout(&out);
-    let target = work.join("proj/target");
-    let venv = work.join("env/.venv");
-    let modules = work.join("js/node_modules");
-    let pyc = work.join("pkg/__pycache__");
+    let target = work.join("proj").join("target");
+    let venv = work.join("env").join(".venv");
+    let modules = work.join("js").join("node_modules");
+    let pyc = work.join("pkg").join("__pycache__");
     let cache = work.join("cache");
     assert_eq!(
         row_kind(&listed, &target).as_deref(),
@@ -173,11 +175,15 @@ fn scan_lists_build_caches_and_leaves_them_in_place() {
         Some("cache"),
         "{listed}"
     );
-    assert!(!shows(&listed, &work.join("other/target")), "{listed}");
-    assert!(!shows(&listed, &work.join("bare/.venv")), "{listed}");
+    assert!(!shows(&listed, &work.join("other").join("target")), "{listed}");
+    assert!(!shows(&listed, &work.join("bare").join(".venv")), "{listed}");
     assert!(!listed.contains("Zotero"), "{listed}");
     assert!(!listed.contains(".git"), "{listed}");
-    assert!(!listed.contains("keep/file"), "{listed}");
+    assert!(
+        !shows(&listed, &work.join("keep").join("file.txt")),
+        "{listed}"
+    );
+    assert_eq!(listed.lines().count(), 5, "{listed}");
     assert!(
         target.join("debug/foo").is_file(),
         "a list moved a build file"
@@ -199,8 +205,8 @@ fn scan_of_the_working_directory_lists_the_same_caches() {
     let out = run(home.home(), &["scan"]);
     assert!(out.status.success(), "{}", stderr(&out));
     let listed = stdout(&out);
-    assert!(shows(&listed, &work.join("proj/target")), "{listed}");
-    assert!(shows(&listed, &work.join("js/node_modules")), "{listed}");
+    assert!(shows(&listed, &work.join("proj").join("target")), "{listed}");
+    assert!(shows(&listed, &work.join("js").join("node_modules")), "{listed}");
     assert!(work.join("proj/target/debug/foo").is_file());
 }
 
@@ -209,18 +215,49 @@ fn json_and_nul_list_the_same_directories() {
     let home = Scratch::new("formats");
     let work = home.work();
     plant(&work);
-    let target = work.join("proj/target");
+    let target = work.join("proj").join("target");
     let json = run(home.home(), &["scan", "--json", work.to_str().unwrap()]);
     assert!(json.status.success(), "{}", stderr(&json));
-    let body = stdout(&json);
-    assert!(body.contains("\"kind\":\"cargo-target\""), "{body}");
-    assert!(body.contains("\"disk\":"), "{body}");
-    assert!(shows(&body, &target), "{body}");
-    assert!(!body.contains("Zotero"), "{body}");
+    let expected = [
+        (plain_shown(&target), "cargo-target"),
+        (plain_shown(&work.join("env").join(".venv")), "python-env"),
+        (
+            plain_shown(&work.join("js").join("node_modules")),
+            "node-modules",
+        ),
+        (
+            plain_shown(&work.join("pkg").join("__pycache__")),
+            "python-cache",
+        ),
+        (plain_shown(&work.join("cache")), "cache"),
+    ];
+    let rows: Vec<serde_json::Value> = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(rows.len(), expected.len(), "{rows:?}");
+    assert!(!stdout(&json).contains("Zotero"), "{}", stdout(&json));
+    let table = run(home.home(), &["scan", work.to_str().unwrap()]);
+    assert!(table.status.success(), "{}", stderr(&table));
+    let listed = stdout(&table);
+    assert_eq!(listed.lines().count(), expected.len(), "{listed}");
+    for (path, kind) in &expected {
+        let row = rows
+            .iter()
+            .find(|row| row["path"].as_str() == Some(path.as_str()))
+            .unwrap_or_else(|| panic!("missing {path} in {rows:?}"));
+        assert_eq!(row["kind"].as_str(), Some(*kind), "{row}");
+        assert!(row["apparent"].as_u64().unwrap() > 0, "{row}");
+        let size = rtrash::util::format_bytes(row["disk"].as_u64().unwrap());
+        let line = format!("{size}  {kind}  {path}");
+        assert!(listed.lines().any(|s| s == line), "{listed}");
+    }
     let zero = run(home.home(), &["scan", "-0", work.to_str().unwrap()]);
     assert!(zero.status.success(), "{}", stderr(&zero));
-    assert!(zero.stdout.contains(&0), "no NUL separator");
-    assert!(shows(&stdout(&zero), &target), "{}", stdout(&zero));
+    let body = String::from_utf8(zero.stdout).unwrap();
+    assert!(body.ends_with('\0'), "missing final NUL");
+    let mut paths: Vec<_> = body.split_terminator('\0').collect();
+    let mut names = expected.each_ref().map(|(path, _)| path.as_str());
+    paths.sort_unstable();
+    names.sort_unstable();
+    assert_eq!(paths, names);
     assert!(target.join("debug/foo").is_file());
 }
 
@@ -235,8 +272,8 @@ fn exclude_drops_a_name_and_a_zotero_root_is_not_entered() {
     );
     assert!(out.status.success(), "{}", stderr(&out));
     let listed = stdout(&out);
-    assert!(!shows(&listed, &work.join("js/node_modules")), "{listed}");
-    assert!(shows(&listed, &work.join("proj/target")), "{listed}");
+    assert!(!shows(&listed, &work.join("js").join("node_modules")), "{listed}");
+    assert!(shows(&listed, &work.join("proj").join("target")), "{listed}");
     let zotero = work.join("Zotero");
     let skipped = run(home.home(), &["scan", zotero.to_str().unwrap()]);
     assert!(skipped.status.success(), "{}", stderr(&skipped));
@@ -301,7 +338,7 @@ fn scanning_a_cache_directory_itself_lists_that_directory() {
     let home = Scratch::new("root");
     let work = home.work();
     plant(&work);
-    let target = work.join("proj/target");
+    let target = work.join("proj").join("target");
     let out = run(home.home(), &["scan", target.to_str().unwrap()]);
     assert!(out.status.success(), "{}", stderr(&out));
     let listed = stdout(&out);
@@ -310,7 +347,11 @@ fn scanning_a_cache_directory_itself_lists_that_directory() {
         Some("cargo-target"),
         "{listed}"
     );
-    assert!(!listed.contains("debug/foo"), "{listed}");
+    assert!(
+        !shows(&listed, &target.join("debug").join("foo")),
+        "{listed}"
+    );
+    assert_eq!(listed.lines().count(), 1, "{listed}");
     assert!(target.join("debug/foo").is_file());
 }
 
