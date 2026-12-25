@@ -691,12 +691,6 @@ pub fn wipe_two_parallel(
     wipe_pair(files, info, crate::interrupt::requested, keep, keep_record)
 }
 
-/// [`wipe_two_parallel`], asking `stop` before each payload. Each
-/// payload's record goes right after it, in an
-/// [`crate::interrupt::critical`] section, so a Ctrl-C never leaves a
-/// record whose payload is gone. Once `stop` says so, the payloads not
-/// started keep their records, and the rest of `info/` (strays, records
-/// without a payload) stays as it was.
 /// After the `files/` pass: stop when a payload was not started, keep the
 /// record of one that failed, and add the records already unlinked to the
 /// `info/` count. Both wipe entry points share this so the pairing cannot
@@ -735,6 +729,12 @@ fn paired_info(
     (ra, rb)
 }
 
+/// [`wipe_two_parallel`], asking `stop` before each payload. Each
+/// payload's record goes right after it, in an
+/// [`crate::interrupt::critical`] section, so a Ctrl-C never leaves a
+/// record whose payload is gone. Once `stop` says so, the payloads not
+/// started keep their records, and the rest of `info/` (strays, records
+/// without a payload) stays as it was.
 fn wipe_pair(
     files: &Path,
     info: &Path,
