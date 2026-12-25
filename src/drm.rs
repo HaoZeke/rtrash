@@ -1688,7 +1688,7 @@ fn link_file_checked(
 /// readable pin path, the error names the source name and no path.
 #[cfg(not(target_os = "macos"))]
 fn replaced_source(pin: Option<&OwnedFd>) -> io::Error {
-    let still = pin.and_then(|pin| descriptor_path(pin.as_raw_fd()));
+    let still = pin.and_then(pin_path);
     match still {
         Some(path) => {
             let shown = crate::util::err_path(&path);
@@ -1892,9 +1892,11 @@ fn same_pin(pin: &OwnedFd, dir: libc::c_int, name: &CStr) -> bool {
 /// The last component is not followed.
 /// A moved quarantine directory can leave another inode at that path.
 fn path_names_pin(path: &Path, pin: &OwnedFd) -> bool {
-    let Ok(want) = id_of(pin.as_raw_fd()) else {
-        return false;
-    };
+    id_of(pin.as_raw_fd()).is_ok_and(|want| path_names_id(path, want))
+}
+
+/// True when `path` itself is the inode `want` names.
+fn path_names_id(path: &Path, want: Id) -> bool {
     let Ok(c) = cstring(path.as_os_str()) else {
         return false;
     };
@@ -1921,12 +1923,33 @@ fn quarantined_path(
     qdir: &Path,
     unique: &OsStr,
 ) -> Option<PathBuf> {
+    quarantined_id_path(id_of(pin.as_raw_fd()).ok()?, qfd, qdir, unique)
+}
+
+/// A path to the inode `want` in the open quarantine directory.
+fn quarantined_id_path(
+    want: Id,
+    qfd: libc::c_int,
+    qdir: &Path,
+    unique: &OsStr,
+) -> Option<PathBuf> {
     let at = qdir.join(unique);
-    if path_names_pin(&at, pin) {
+    if path_names_id(&at, want) {
         return Some(at);
     }
     let moved = descriptor_path(qfd)?.join(unique);
-    path_names_pin(&moved, pin).then_some(moved)
+    path_names_id(&moved, want).then_some(moved)
+}
+
+/// A path to the entry now at `unique` in the open quarantine directory.
+fn quarantined_entry_path(
+    qfd: libc::c_int,
+    qdir: &Path,
+    unique_c: &CStr,
+    unique: &OsStr,
+) -> Option<PathBuf> {
+    let (id, _) = stated(qfd, unique_c).ok()?;
+    quarantined_id_path(id, qfd, qdir, unique)
 }
 
 fn live_id(pin: Option<&OwnedFd>, saved: Id) -> io::Result<Id> {
@@ -2020,17 +2043,8 @@ fn descriptor_path(fd: libc::c_int) -> Option<PathBuf> {
     if end == 0 {
         return None;
     }
-    let path = CString::new(&buf[..end]).ok()?;
-    let mut named: libc::stat = unsafe { std::mem::zeroed() };
-    // SAFETY: lstat(2) of the path F_GETPATH returned.
-    if unsafe { libc::lstat(path.as_ptr(), &mut named) } != 0 {
-        return None;
-    }
-    let want = id_of(fd).ok()?;
-    if named.st_dev as u64 != want.dev || named.st_ino as u64 != want.ino {
-        return None;
-    }
-    Some(PathBuf::from(OsStr::from_bytes(&buf[..end])))
+    let path = PathBuf::from(OsStr::from_bytes(&buf[..end]));
+    path_names_id(&path, id_of(fd).ok()?).then_some(path)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
@@ -2253,7 +2267,7 @@ fn pin_has_no_name(pin: &OwnedFd) -> bool {
 /// the quarantine directory and does not say the payload is still there.
 fn different_entry(pin: &OwnedFd, qdir: &Path, name: &OsStr) -> io::Error {
     let at_name = crate::util::err_path(&qdir.join(name));
-    if let Some(path) = descriptor_path(pin.as_raw_fd()) {
+    if let Some(path) = pin_path(pin) {
         let still = crate::util::err_path(&path);
         return io::Error::other(format!(
             "a different entry was removed at '{at_name}'; the payload is still at '{still}'"
@@ -2290,8 +2304,13 @@ fn delete_saved(got: &Captured<'_>, pinned: Id) -> io::Result<()> {
                 return Err(delete_error(got.root, got.name, e));
             }
             let changed = delete_error(got.root, got.name, e);
-            let shown = crate::util::err_path(&got.qdir.join(got.unique));
-            Err(io::Error::other(format!("{changed}; left '{shown}'")))
+            match quarantined_entry_path(got.qfd, got.qdir, got.unique_c, got.unique) {
+                Some(at) => {
+                    let shown = crate::util::err_path(&at);
+                    Err(io::Error::other(format!("{changed}; left '{shown}'")))
+                }
+                None => Err(changed),
+            }
         }
     }
 }
@@ -2443,8 +2462,11 @@ fn remove_pinned(hold: &mut Hold, name: &OsStr, pinned: Id, spawned: bool) -> io
         }
         restore_mode(widened.as_ref(), None);
         let changed = changed_payload(&root, name, why);
-        let shown = crate::util::err_path(&qdir.join(&unique));
-        return Err(io::Error::other(format!("{changed}; left '{shown}'")));
+        if let Some(at) = quarantined_entry_path(qfd, &qdir, &unique_c, &unique) {
+            let shown = crate::util::err_path(&at);
+            return Err(io::Error::other(format!("{changed}; left '{shown}'")));
+        }
+        return Err(changed);
     }
     let Some(pin) = pin_fd else {
         drop(widened);
