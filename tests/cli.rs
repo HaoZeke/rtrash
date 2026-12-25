@@ -18561,6 +18561,72 @@ fn drm_link_fallback_leaves_the_pin_when_the_source_changes_first() {
     assert!(sb.trash().join("info/note.trashinfo").is_file(), "{err}");
 }
 
+/// The quarantine directory can leave its path after the link is made.
+/// The open directory still holds the pin, and the path can then hold
+/// another inode under the same name. The error may name a path only
+/// when that path is the pin.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn drm_link_fallback_does_not_name_a_swapped_quarantine_inode() {
+    let sb = Sandbox::new("drm-link-swap-name");
+    fs::write(sb.work().join("note"), b"NOTE").unwrap();
+    assert!(sb.run(&["put", "note"]).status.success());
+    let note = sb.trash().join("files/note");
+    let trash = sb.trash();
+    let script = format!(
+        "q=$(find '{t}' -mindepth 1 -maxdepth 1 -type d -name '.rtrash-q-*')\n\
+         f=$(find \"$q\" -mindepth 1 -maxdepth 1 -type f)\n\
+         base=$(basename \"$f\")\n\
+         mv -- \"$q\" \"$q.aside\"\n\
+         mkdir -- \"$q\"\n\
+         printf SECRET > \"$q/$base\"\n\
+         printf '%s\\n' \"$q/$base\" > '{t}/decoy'\n\
+         printf '%s\\n' \"$q.aside/$base\" > '{t}/pinpath'\n\
+         rm -f -- '{n}'\n\
+         printf PLANTED > '{n}'\n",
+        t = trash.display(),
+        n = note.display()
+    );
+    let pin = trash_pin(&sb);
+    let out = run_drm(
+        &sb,
+        &["rm", "-f", "--drm", &pin, "--id=note"],
+        &[
+            ("RTRASH_TEST_LINK_FALLBACK", "1"),
+            ("RTRASH_TEST_AFTER_LINKAT", script.as_str()),
+        ],
+    );
+    let err = stderr_of(&out);
+    let decoy = fs::read_to_string(trash.join("decoy")).unwrap_or_default();
+    let pinpath = fs::read_to_string(trash.join("pinpath")).unwrap_or_default();
+    let decoy = decoy.trim();
+    let pinpath = pinpath.trim();
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(!err.contains("Permanently removed"), "{err}");
+    assert!(
+        !decoy.is_empty() && fs::read(decoy).unwrap() == b"SECRET",
+        "{err}"
+    );
+    assert!(
+        !pinpath.is_empty() && fs::read(pinpath).unwrap() == b"NOTE",
+        "{err}\npinpath={pinpath}"
+    );
+    assert!(!err.contains(decoy), "named the decoy inode\n{err}");
+    if let Some(at) = err
+        .split("the payload is at '")
+        .nth(1)
+        .and_then(|rest| rest.split('\'').next())
+    {
+        assert_eq!(
+            fs::read(at).unwrap(),
+            b"NOTE",
+            "named path is not the pin\n{err}"
+        );
+    }
+    assert_eq!(fs::read(&note).unwrap(), b"PLANTED", "{err}");
+    assert!(sb.trash().join("info/note.trashinfo").is_file(), "{err}");
+}
+
 /// The source unlink can fail after the source stops being the pin.
 /// The new link stays, because it can be the pin's last name.
 #[cfg(any(target_os = "linux", target_os = "android"))]

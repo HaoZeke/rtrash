@@ -1888,6 +1888,25 @@ fn same_pin(pin: &OwnedFd, dir: libc::c_int, name: &CStr) -> bool {
     }
 }
 
+/// True when `path` itself is the inode `pin` holds.
+/// The last component is not followed.
+/// A moved quarantine directory can leave another inode at that path.
+fn path_names_pin(path: &Path, pin: &OwnedFd) -> bool {
+    let Ok(want) = id_of(pin.as_raw_fd()) else {
+        return false;
+    };
+    let Ok(c) = cstring(path.as_os_str()) else {
+        return false;
+    };
+    let mut named: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: lstat(2) of the path an error would show. The last
+    // component is not followed, so a symlink there is not the pin.
+    if unsafe { libc::lstat(c.as_ptr(), &mut named) } != 0 {
+        return false;
+    }
+    named.st_dev as u64 == want.dev && named.st_ino as u64 == want.ino
+}
+
 fn live_id(pin: Option<&OwnedFd>, saved: Id) -> io::Result<Id> {
     match pin {
         Some(pin) => id_of(pin.as_raw_fd()),
@@ -2330,17 +2349,19 @@ fn remove_pinned(hold: &mut Hold, name: &OsStr, pinned: Id, spawned: bool) -> io
         if e.kind() == io::ErrorKind::AlreadyExists {
             return Err(name_taken(&qdir, &unique));
         }
-        if pin_fd
-            .as_ref()
-            .is_some_and(|pin| same_pin(pin, qfd, &unique_c))
-        {
+        if let Some(pin) = pin_fd.as_ref() {
             // The link fallback left the pin at the new name, which can be
             // its only name once the source unlink removed a planted file.
-            let changed = delete_error(&root, name, e);
-            let shown = crate::util::err_path(&qdir.join(&unique));
-            return Err(io::Error::other(format!(
-                "{changed}; the payload is at '{shown}'"
-            )));
+            // The open directory can leave this path, and another inode can
+            // take the name. Name the path only when it is still the pin.
+            let at = qdir.join(&unique);
+            if same_pin(pin, qfd, &unique_c) && path_names_pin(&at, pin) {
+                let changed = delete_error(&root, name, e);
+                let shown = crate::util::err_path(&at);
+                return Err(io::Error::other(format!(
+                    "{changed}; the payload is at '{shown}'"
+                )));
+            }
         }
         return Err(missing_name(&root, name, spawned, e));
     }
