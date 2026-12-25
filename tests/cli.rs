@@ -18300,7 +18300,7 @@ fn drm_link_fallback_replaced_after_the_count_is_not_success() {
     assert_eq!(out.status.code(), Some(1), "{err}");
     assert!(!err.contains("Permanently removed"), "{err}");
     assert!(err.contains("different entry was removed"), "{err}");
-    // The pin was unlinked before the count, so its path cannot be read.
+    // The pin was unlinked after the count, so its path cannot be read.
     // Its one name left is the new link, and the error names that.
     assert!(!err.contains("still at"), "{err}");
     assert!(!note.exists(), "planted name was left\n{err}");
