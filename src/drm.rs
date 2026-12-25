@@ -1927,12 +1927,7 @@ fn quarantined_path(
 }
 
 /// A path to the inode `want` in the open quarantine directory.
-fn quarantined_id_path(
-    want: Id,
-    qfd: libc::c_int,
-    qdir: &Path,
-    unique: &OsStr,
-) -> Option<PathBuf> {
+fn quarantined_id_path(want: Id, qfd: libc::c_int, qdir: &Path, unique: &OsStr) -> Option<PathBuf> {
     let at = qdir.join(unique);
     if path_names_id(&at, want) {
         return Some(at);
@@ -3895,5 +3890,84 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("changed while drm ran"), "{text}");
+    }
+
+    /// `delete_saved` leaves a different entry in the open quarantine directory.
+    /// After that directory moves, the error must not name a decoy or a symlink
+    /// planted at the old quarantine path.
+    #[test]
+    fn delete_saved_does_not_name_a_swapped_quarantine_inode() {
+        let root = fs::canonicalize(tmp("saved-swap")).unwrap();
+        let files = open_dir_path(&root.join("files")).unwrap();
+        let qdir = root.join("q");
+        fs::create_dir(&qdir).unwrap();
+        let qfd = open_dir_path(&qdir).unwrap();
+        let unique = OsStr::new("i1");
+        let unique_c = c"i1";
+        fs::write(qdir.join(unique), b"OTHER").unwrap();
+
+        let aside = root.join("q.aside");
+        fs::rename(&qdir, &aside).unwrap();
+        fs::create_dir(&qdir).unwrap();
+        let decoy = qdir.join(unique);
+        let moved = aside.join(unique);
+        fs::write(&decoy, b"SECRET").unwrap();
+
+        let got = Captured {
+            root: &root,
+            name: OsStr::new("box"),
+            files: files.as_raw_fd(),
+            name_c: c"box",
+            qfd: qfd.as_raw_fd(),
+            unique_c,
+            qdir: &qdir,
+            unique,
+        };
+        let err = delete_saved(&got, Id { dev: 0, ino: 0 })
+            .unwrap_err()
+            .to_string();
+        assert!(
+            !err.contains(&format!("left '{}'", decoy.display())),
+            "named the decoy inode\n{err}"
+        );
+        if cfg!(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos"
+        )) {
+            assert!(
+                err.contains(&format!("left '{}'", moved.display())),
+                "moved quarantine path not named\n{err}"
+            );
+        } else {
+            assert!(!err.contains("; left '"), "unexpected path\n{err}");
+        }
+
+        // A symlink planted at the old quarantine path is not followed.
+        fs::remove_file(&decoy).unwrap();
+        symlink(&moved, &decoy).unwrap();
+        let err = delete_saved(&got, Id { dev: 0, ino: 0 })
+            .unwrap_err()
+            .to_string();
+        assert!(
+            !err.contains(&format!("left '{}'", decoy.display())),
+            "followed symlink at old quarantine path\n{err}"
+        );
+        if cfg!(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos"
+        )) {
+            assert!(
+                err.contains(&format!("left '{}'", moved.display())),
+                "moved quarantine path not named after symlink\n{err}"
+            );
+        }
+
+        // When the entry in the open quarantine directory is gone, no path is named.
+        fs::remove_file(&moved).unwrap();
+        assert!(quarantined_entry_path(qfd.as_raw_fd(), &qdir, unique_c, unique).is_none());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
