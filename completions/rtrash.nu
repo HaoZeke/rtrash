@@ -148,6 +148,7 @@ export extern "rtrash empty" [
     --prune: string@"nu-complete rtrash prune"  # which items --max-size removes first
     --max-count: string  # refuse when more than N items would go
     --refuse-in-use  # leave an entry a process has open or as its cwd
+    --drm  # hand directory payloads to the external drm program
     --until-free: string  # remove the oldest items until each trash file system has SPEC free
     --dangling  # remove only the .trashinfo records whose payload is gone
     --json  # emit a JSON summary on stdout ({dry_run, removed, bytes, days})
@@ -349,6 +350,7 @@ export extern "rtrash rm" [
     --batch: string  # only items from one put run: an ID from `undo --list`, or `last`
     --max-count: string  # refuse when more than N items would go
     --refuse-in-use  # leave an entry a process has open or as its cwd
+    --drm  # hand directory payloads to the external drm program
     --glob  # PATHs are shell-style globs
     --prefix  # PATHs match themselves and paths below them
     --substring  # PATHs are searched in the original path
@@ -520,6 +522,7 @@ export extern "trash-empty" [
     --prune: string@"nu-complete rtrash prune"  # which items --max-size removes first
     --max-count: string  # refuse when more than N items would go
     --refuse-in-use  # leave an entry a process has open or as its cwd
+    --drm  # hand directory payloads to the external drm program
     --until-free: string  # remove the oldest items until each trash file system has SPEC free
     --dangling  # remove only the .trashinfo records whose payload is gone
     --json  # emit a JSON summary on stdout ({dry_run, removed, bytes, days})
@@ -600,6 +603,7 @@ export extern "trash-rm" [
     --batch: string  # only items from one put run: an ID from `undo --list`, or `last`
     --max-count: string  # refuse when more than N items would go
     --refuse-in-use  # leave an entry a process has open or as its cwd
+    --drm  # hand directory payloads to the external drm program
     --glob  # PATHs are shell-style globs
     --prefix  # PATHs match themselves and paths below them
     --substring  # PATHs are searched in the original path

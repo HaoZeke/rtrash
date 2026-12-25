@@ -221,10 +221,10 @@ pub fn prune(prog: &str, dirs: &[TrashDir], p: &Prune) -> Outcome {
                 format_bytes(c.bytes)
             ));
         } else {
-            if let Err(e) = remove_entry(dir, c) {
+            if let Err((path, e)) = remove_entry(dir, c) {
                 eprintln!(
                     "{prog}: cannot remove '{}': {e}",
-                    crate::util::err_path(&shown)
+                    crate::util::err_path(&path)
                 );
                 out.errors += 1;
                 continue;
@@ -283,29 +283,35 @@ fn tree_inodes(path: &std::path::Path) -> u64 {
     n
 }
 
-fn remove_entry(dir: &TrashDir, c: &Candidate) -> io::Result<()> {
+fn remove_entry(dir: &TrashDir, c: &Candidate) -> Result<(), (std::path::PathBuf, io::Error)> {
     crate::catalog_cache::invalidate(dir);
     // prune already holds this trash's lock. Entry::relock would take it
     // again. This is the record read relock makes, and the payload
     // identity it would compare.
-    let live = crate::list::confirmed_named(dir, &c.name)
-        .ok_or_else(|| io::Error::other("item changed after it was selected; left as it is"))?;
-    if live.original != c.original || live.epoch != c.epoch || live.batch != c.batch {
-        return Err(io::Error::other(
-            "item changed after it was selected; left as it is",
-        ));
-    }
     let payload = crate::util::join_name(&dir.files(), &c.name);
-    if trashdir::payload_id(&payload) != c.identity {
-        return Err(io::Error::other(
-            "item changed after it was selected; left as it is",
+    let changed = io::Error::other("item changed after it was selected; left as it is");
+    let live =
+        crate::list::confirmed_named(dir, &c.name).ok_or_else(|| (payload.clone(), changed))?;
+    if live.original != c.original || live.epoch != c.epoch || live.batch != c.batch {
+        return Err((
+            payload,
+            io::Error::other("item changed after it was selected; left as it is"),
         ));
     }
-    crate::permanent_guard::remove(&payload)?;
+    if trashdir::payload_id(&payload) != c.identity {
+        return Err((
+            payload,
+            io::Error::other("item changed after it was selected; left as it is"),
+        ));
+    }
+    if let Err(e) = crate::permanent_guard::remove(&payload) {
+        return Err((payload, e));
+    }
     // The payload is gone: its record goes too before a Ctrl-C acts.
+    let record = crate::util::join_info(&dir.info(), &c.name);
     let _section = crate::interrupt::critical();
-    match fs::remove_file(crate::util::join_info(&dir.info(), &c.name)) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+    match crate::drm::drop_record(&record) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err((record, e)),
         _ => Ok(()),
     }
 }

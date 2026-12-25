@@ -911,6 +911,11 @@ impl Seen {
         self.files.len() as u64
     }
 
+    /// Device and inode of the payload `name`, as counted.
+    pub fn dev_ino(&self, name: &OsStr) -> Option<(u64, u64)> {
+        self.files.get(name).map(|(dev, ino, _, _)| (*dev, *ino))
+    }
+
     /// The payload `name` in files/ is the one counted.
     pub fn saw_payload(&self, name: &OsStr) -> bool {
         self.files
@@ -971,14 +976,20 @@ impl TrashLock {
         flags: i32,
         at: &'static std::panic::Location<'static>,
     ) -> io::Result<Self> {
-        fs::create_dir_all(root)?;
-        let path = root.join(".rtrash.lock");
-        let file = fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(&path)?;
+        let file = match crate::drm::open_lock_file(root) {
+            Ok(Some(file)) => file,
+            Err(e) => return Err(e),
+            Ok(None) => {
+                fs::create_dir_all(root)?;
+                let path = root.join(".rtrash.lock");
+                fs::OpenOptions::new()
+                    .create(true)
+                    .truncate(false)
+                    .read(true)
+                    .write(true)
+                    .open(&path)?
+            }
+        };
         // Before the flock, which would never return.
         #[cfg(debug_assertions)]
         let mark = {
@@ -2223,6 +2234,9 @@ pub fn directorysizes_rewrite(
     edit: impl FnOnce(&mut Vec<SizeLine>),
 ) -> io::Result<()> {
     let path = trash.root.join("directorysizes");
+    if crate::drm::root_frozen(&trash.root) {
+        return Ok(());
+    }
     let before = read_size_lines(&path).unwrap_or_default();
     let mut lines = before.clone();
     edit(&mut lines);
@@ -2230,7 +2244,11 @@ pub fn directorysizes_rewrite(
         return Ok(());
     }
     if lines.is_empty() {
-        return fs::remove_file(&path);
+        match crate::drm::remove_owned_file(&path) {
+            Ok(true) => return Ok(()),
+            Err(e) => return Err(e),
+            Ok(false) => return fs::remove_file(&path),
+        }
     }
     let body: String = lines
         .iter()
@@ -2239,7 +2257,11 @@ pub fn directorysizes_rewrite(
             format!("{} {} {enc}\n", l.size, l.mtime)
         })
         .collect();
-    crate::file_replace::write_own(&path, body.as_bytes())
+    match crate::drm::write_owned_file(&path, body.as_bytes()) {
+        Ok(true) => Ok(()),
+        Err(e) => Err(e),
+        Ok(false) => crate::file_replace::write_own(&path, body.as_bytes()),
+    }
 }
 
 /// The raw bytes of trash entry `name`, as [`SizeLine::name`] holds them.

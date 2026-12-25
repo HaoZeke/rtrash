@@ -65,6 +65,34 @@ unknown git work; -n reports the same refusal without deleting anything.
                      directory that is a process's working directory, and
                      leave the rest of that directory. Off by default.
                      On FreeBSD and Windows removal is unchanged
+      --drm        hand each directory payload to the external drm
+                     program (also RTRASH_DRM=1). A plain file, a
+                     symbolic link and a btrfs subvolume stay on the
+                     native deleter. A dry run never runs drm. With
+                     --refuse-in-use the native deleter stays, so a
+                     file in use is still refused. drm is started in
+                     the held files/ directory, on the payload name.
+                     If the trash directory, files/ or info/ is
+                     replaced or becomes a symbolic link while drm
+                     runs, nothing further is deleted or written and
+                     the command exits 1. The payload name is checked
+                     again after drm returns. A different file is left
+                     in place and the command exits 1. If drm exits 0
+                     and the name is gone, that is the removal only
+                     when the pinned inode has no name left. A
+                     renamed inode stays, the record stays, and the
+                     command exits 1. If drm does not exit 0 and the
+                     name is gone, the record stays and the command
+                     exits 1. A name already gone
+                     when the delete is staged keeps its record and
+                     the command exits 1. When the quarantined name
+                     is unlinked, a link count that does not show
+                     this unlink removed the pinned inode is not
+                     success. The command exits 1, keeps the record,
+                     and prints no success line. The error names the
+                     quarantine path where the other entry was
+                     removed. The Finder Trash refuses
+                     this option and exits 2
   -v, --verbose    print each permanently removed original path
       --json       emit a JSON summary (and matched originals array)
       --help       display this help and exit
@@ -103,6 +131,7 @@ fn run_inner(prog: &str, args: &[String]) -> i32 {
     let mut all_matches = false;
     let mut batch: Option<String> = None;
     let mut refuse_in_use = false;
+    let mut drm = false;
     let mut size = list::SizeFilter::default();
 
     let mut no_more_opts = false;
@@ -204,6 +233,7 @@ fn run_inner(prog: &str, args: &[String]) -> i32 {
                 trash_dirs.push(crate::util::arg_path(&a["--trash-dir=".len()..]));
             }
             "--refuse-in-use" => refuse_in_use = true,
+            "--drm" => drm = true,
             a if a.starts_with("--max-count=") => match crate::permanent_guard::max_count_arg(a) {
                 Some(Ok(n)) => crate::permanent_guard::set_max_count(n),
                 _ => {
@@ -262,6 +292,15 @@ fn run_inner(prog: &str, args: &[String]) -> i32 {
     }
 
     let _refuse = crate::fastdelete::arm_refuse_in_use(refuse_in_use);
+    if crate::drm::asked(drm) && crate::finder::is_default(!trash_dirs.is_empty()) {
+        eprintln!(
+            "{prog}: --drm does not apply to the Finder Trash; pin --trash-dir \
+             or set RTRASH_MACOS_TRASH=freedesktop"
+        );
+        eprintln!("Try '{prog} --help' for more information.");
+        return 2;
+    }
+    crate::drm::arm(prog, drm);
     if let Err(e) = size.check() {
         eprintln!("{prog}: {e}");
         return 2;
@@ -658,7 +697,7 @@ fn run_inner(prog: &str, args: &[String]) -> i32 {
         if !orphan {
             crate::trash_total::forget(&entry.dir);
         }
-        let info_gone = std::fs::remove_file(&info_path);
+        let info_gone = crate::drm::drop_record(&info_path);
         if let (Ok(()), Some((b, n))) = (&info_gone, carry) {
             crate::trash_total::store(&entry.dir, b, n);
         }

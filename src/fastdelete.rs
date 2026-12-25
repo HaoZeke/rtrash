@@ -20,7 +20,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const BTRFS_SUPER_MAGIC: i64 = 0x9123683E;
-const BTRFS_FIRST_FREE_OBJECTID: u64 = 256;
+pub(crate) const BTRFS_FIRST_FREE_OBJECTID: u64 = 256;
 const BTRFS_IOCTL_MAGIC: u8 = 0x94;
 const BTRFS_IOC_SNAP_DESTROY: libc::c_ulong = {
     const SIZE: libc::c_ulong = 4096;
@@ -62,7 +62,7 @@ impl Drop for RefuseGuard {
     }
 }
 
-fn refuse_in_use() -> bool {
+pub(crate) fn refuse_in_use() -> bool {
     REFUSE_IN_USE.load(Ordering::SeqCst)
 }
 
@@ -134,6 +134,16 @@ pub fn is_btrfs(path: &Path) -> bool {
     statfs_type(path)
         .map(|t| t == BTRFS_SUPER_MAGIC)
         .unwrap_or(false)
+}
+
+/// [`is_btrfs`] of an open directory, so the check does not follow a path.
+pub(crate) fn is_btrfs_fd(fd: RawFd) -> bool {
+    let mut buf: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: fstatfs(2) on an open descriptor.
+    if unsafe { libc::fstatfs(fd, &mut buf) } != 0 {
+        return false;
+    }
+    buf.f_type as i64 == BTRFS_SUPER_MAGIC
 }
 
 fn statfs_type(path: &Path) -> io::Result<i64> {
@@ -275,7 +285,7 @@ fn remove_entry(dirfd: RawFd, path: &Path, ent: &DirEnt, depth: u32) -> io::Resu
     crate::safe_walk::unlink_in(dirfd, &ent.name, &child, &mut Deletion { dry: false })
 }
 
-fn try_btrfs_subvol_at(parent_fd: RawFd, name: &OsStr) -> io::Result<bool> {
+pub(crate) fn try_btrfs_subvol_at(parent_fd: RawFd, name: &OsStr) -> io::Result<bool> {
     let name_c = CString::new(name.as_bytes())
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
@@ -316,6 +326,13 @@ fn read_dirfd_entries(dirfd: RawFd) -> io::Result<Vec<DirEnt>> {
     let dup = unsafe { libc::fcntl(dirfd, libc::F_DUPFD_CLOEXEC, 0) };
     if dup < 0 {
         return Err(io::Error::last_os_error());
+    }
+    // A dup shares the directory offset. An earlier listing of this same
+    // descriptor leaves it at the end, and the next read would see nothing.
+    if unsafe { libc::lseek(dup, 0, libc::SEEK_SET) } < 0 {
+        let e = io::Error::last_os_error();
+        unsafe { libc::close(dup) };
+        return Err(e);
     }
     let dir = unsafe { libc::fdopendir(dup) };
     if dir.is_null() {
@@ -551,6 +568,53 @@ fn open_dir_nofollow(dir: &Path) -> io::Result<Option<OwnedFd>> {
     Ok(Some(unsafe { OwnedFd::from_raw_fd(fd) }))
 }
 
+/// Names in `dirfd`, without `.` or `..`. The descriptor stays open.
+pub(crate) fn dir_names(dirfd: RawFd) -> io::Result<Vec<OsString>> {
+    Ok(read_dirfd_entries(dirfd)?
+        .into_iter()
+        .map(|e| e.name)
+        .collect())
+}
+
+/// Remove `name` only when it is still device `dev` and inode `ino`.
+/// A different inode or a missing name deletes nothing. A btrfs subvolume
+/// is destroyed only after that same check.
+#[allow(clippy::unnecessary_cast)]
+pub(crate) fn remove_name_pinned(
+    parent: RawFd,
+    dir: &Path,
+    name: &OsStr,
+    dev: u64,
+    ino: u64,
+) -> io::Result<()> {
+    let name_c = CString::new(name.as_bytes())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::fstatat(parent, name_c.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) };
+    if rc != 0 {
+        let e = io::Error::last_os_error();
+        if e.kind() == io::ErrorKind::NotFound {
+            return Err(io::Error::other("it is no longer there"));
+        }
+        return Err(e);
+    }
+    if st.st_dev as u64 != dev || st.st_ino as u64 != ino {
+        return Err(io::Error::other("it is a different file"));
+    }
+    let dir_bit = (st.st_mode & libc::S_IFMT) == libc::S_IFDIR;
+    if dir_bit && ino == BTRFS_FIRST_FREE_OBJECTID && try_btrfs_subvol_at(parent, name)? {
+        return Ok(());
+    }
+    crate::safe_walk::unlink_in_if(
+        parent,
+        name,
+        &dir.join(name),
+        &mut Deletion { dry: false },
+        dev,
+        ino,
+    )
+}
+
 /// [`wipe_children_except`] that asks `stop` before each child, leaving
 /// the children not started in [`Wipe::not_reached`], and calls `gone`
 /// with the name of each child once it is removed.
@@ -563,7 +627,17 @@ fn wipe_children_with(
     let Some(fd) = open_dir_nofollow(dir)? else {
         return Ok(Wipe::default());
     };
-    let entries: Vec<DirEnt> = read_dirfd_entries(fd.as_raw_fd())?
+    wipe_fd(fd.as_raw_fd(), dir, keep, stop, gone)
+}
+
+fn wipe_fd(
+    fd: RawFd,
+    dir: &Path,
+    keep: impl Fn(&OsStr) -> bool + Sync,
+    stop: impl Fn() -> bool + Sync,
+    gone: impl Fn(&OsStr) + Sync,
+) -> io::Result<Wipe> {
+    let entries: Vec<DirEnt> = read_dirfd_entries(fd)?
         .into_iter()
         .filter(|e| !keep(&e.name))
         .collect();
@@ -580,7 +654,7 @@ fn wipe_children_with(
                     "refused by RTRASH_TEST_FAIL_DELETE",
                 )));
             }
-            let r = remove_entry(fd.as_raw_fd(), dir, e, 0);
+            let r = remove_entry(fd, dir, e, 0);
             if r.is_ok() {
                 gone(&e.name);
             }
@@ -623,6 +697,44 @@ pub fn wipe_two_parallel(
 /// record whose payload is gone. Once `stop` says so, the payloads not
 /// started keep their records, and the rest of `info/` (strays, records
 /// without a payload) stays as it was.
+/// After the `files/` pass: stop when a payload was not started, keep the
+/// record of one that failed, and add the records already unlinked to the
+/// `info/` count. Both wipe entry points share this so the pairing cannot
+/// drift.
+fn paired_info(
+    ra: io::Result<Wipe>,
+    taken: u64,
+    wipe_info: impl FnOnce(&std::collections::HashSet<OsString>) -> io::Result<Wipe>,
+) -> (io::Result<Wipe>, io::Result<Wipe>) {
+    if matches!(&ra, Ok(w) if !w.not_reached.is_empty()) {
+        return (
+            ra,
+            Ok(Wipe {
+                removed: taken,
+                ..Wipe::default()
+            }),
+        );
+    }
+    let kept: std::collections::HashSet<OsString> = match &ra {
+        Ok(w) => w
+            .failed
+            .iter()
+            .map(|(n, _)| {
+                let mut i = n.clone();
+                i.push(".trashinfo");
+                i
+            })
+            .collect(),
+        // files/ unreadable: keep every record.
+        Err(_) => return (ra, Ok(Wipe::default())),
+    };
+    let rb = wipe_info(&kept).map(|mut w| {
+        w.removed += taken;
+        w
+    });
+    (ra, rb)
+}
+
 fn wipe_pair(
     files: &Path,
     info: &Path,
@@ -652,40 +764,61 @@ fn wipe_pair(
         crate::interrupt::test_seam("after-item");
     });
     let taken = records.load(std::sync::atomic::Ordering::Relaxed);
-    if matches!(&ra, Ok(w) if !w.not_reached.is_empty()) {
-        let rb = Wipe {
-            removed: taken,
-            ..Wipe::default()
+    paired_info(ra, taken, |kept| {
+        // The record of a payload kept on purpose stays with it.
+        let kept_payload = |n: &OsStr| {
+            n.as_bytes()
+                .strip_suffix(b".trashinfo")
+                .is_some_and(|stem| keep(OsStr::from_bytes(stem)))
         };
-        return (ra, Ok(rb));
-    }
-    let kept: std::collections::HashSet<OsString> = match &ra {
-        Ok(w) => w
-            .failed
-            .iter()
-            .map(|(n, _)| {
-                let mut i = n.clone();
-                i.push(".trashinfo");
-                i
-            })
-            .collect(),
-        // files/ unreadable: keep every record.
-        Err(_) => return (ra, Ok(Wipe::default())),
-    };
-    // The record of a payload kept on purpose stays with it.
-    let kept_payload = |n: &OsStr| {
-        n.as_bytes()
-            .strip_suffix(b".trashinfo")
-            .is_some_and(|stem| keep(OsStr::from_bytes(stem)))
-    };
-    let rb = wipe_children_except(info, |n| {
-        kept.contains(n) || kept_payload(n) || keep_record(n)
+        wipe_children_except(info, |n| {
+            kept.contains(n) || kept_payload(n) || keep_record(n)
+        })
     })
-    .map(|mut w| {
-        w.removed += taken;
-        w
+}
+
+/// [`wipe_pair`] on directory descriptors already open. `files` and `info`
+/// are those directories' paths, used only in errors. Neither descriptor
+/// is closed.
+pub(crate) fn wipe_pair_fds(
+    files_fd: RawFd,
+    info_fd: RawFd,
+    files: &Path,
+    info: &Path,
+    stop: impl Fn() -> bool + Sync,
+    keep: impl Fn(&OsStr) -> bool + Sync,
+    keep_record: impl Fn(&OsStr) -> bool + Sync,
+) -> (io::Result<Wipe>, io::Result<Wipe>) {
+    let records = std::sync::atomic::AtomicU64::new(0);
+    let ra = wipe_fd(files_fd, files, &keep, &stop, |name| {
+        let mut rec = name.to_os_string();
+        rec.push(".trashinfo");
+        let Ok(rec_c) = CString::new(rec.as_bytes()) else {
+            return;
+        };
+        let section = crate::interrupt::critical();
+        // SAFETY: unlinkat(2) on a NUL-terminated name in the open info/.
+        if unsafe { libc::unlinkat(info_fd, rec_c.as_ptr(), 0) } == 0 {
+            records.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        drop(section);
+        crate::interrupt::test_seam("after-item");
     });
-    (ra, rb)
+    let taken = records.load(std::sync::atomic::Ordering::Relaxed);
+    paired_info(ra, taken, |kept| {
+        let kept_payload = |n: &OsStr| {
+            n.as_bytes()
+                .strip_suffix(b".trashinfo")
+                .is_some_and(|stem| keep(OsStr::from_bytes(stem)))
+        };
+        wipe_fd(
+            info_fd,
+            info,
+            |n| kept.contains(n) || kept_payload(n) || keep_record(n),
+            || false,
+            |_| {},
+        )
+    })
 }
 
 fn cstring_path(path: &Path) -> io::Result<CString> {

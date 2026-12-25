@@ -130,7 +130,7 @@ pub fn permanently_remove_entries(
         }
         // The payload is gone: its record goes too before a Ctrl-C acts.
         let _section = crate::interrupt::critical();
-        if let Err(e) = std::fs::remove_file(&info_path) {
+        if let Err(e) = crate::drm::drop_record(&info_path) {
             if e.kind() != std::io::ErrorKind::NotFound {
                 reasons.push(format!(
                     "{prog}: cannot remove '{}': {e}",
@@ -651,7 +651,13 @@ pub fn run(prog: &str, entries: Vec<&Entry>, dry_run: bool) -> i32 {
         eprintln!("{prog}: tui error: {e}");
         return 1;
     }
-    0
+    // A stop, or any entry that stayed, is a failure. Help and the man
+    // page say that exit is 1.
+    if app.said.is_empty() {
+        0
+    } else {
+        1
+    }
 }
 
 #[cfg(test)]

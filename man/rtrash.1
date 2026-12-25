@@ -732,6 +732,66 @@ set each record must name a path under a root, while one whose origin
 cannot be read refuses the run.
 A refused run removes nothing and exits 2.
 .TP
+.B \-\-drm
+Hand each directory payload to the external
+.B drm
+program (also
+.BR RTRASH_DRM ).
+A plain file, a symbolic link and a btrfs subvolume stay on the
+native deleter.
+A dry run never runs
+.BR drm .
+With
+.B \-\-refuse\-in\-use
+the native deleter stays, so a file in use is still refused.
+.B drm
+is started with its working directory set to the
+.B files/
+descriptor opened before the spawn, and the argument after
+.B \-\-
+is the payload's name, one component.
+That name is checked again after the directory change.
+The payload name is checked again after
+.B drm
+returns.
+A different file is left in place and the command exits 1.
+If
+.B drm
+exits 0 and the name is gone, that is the removal only when the
+pinned inode has no name left.
+A renamed inode stays, the record stays, and the command exits 1.
+If
+.B drm
+does not exit 0 and the name is gone, the record stays and the
+command exits 1.
+A name already gone when the delete is staged keeps its record
+and the command exits 1.
+If the trash directory,
+.B files/
+or
+.B info/
+is replaced or becomes a symbolic link while
+.B drm
+runs, nothing further is deleted or written and the command exits 1.
+When the quarantined name is unlinked, a link count that does not
+show that this unlink removed the pinned inode is not success.
+The command exits 1, keeps the record, and prints no success line.
+The error names the quarantine path where the other entry was removed.
+When the path of the pinned inode can be read, the error names it as
+where the payload still is.
+When that inode has no name left, the error says so and names the
+quarantine directory.
+It does not say the payload is still there.
+When the inode still has a name and its path cannot be read, the error
+names the quarantine directory and does not say the payload is still there.
+The Finder Trash refuses
+.B \-\-drm
+and exits 2.
+A mount can still appear inside the payload after the check and
+before
+.B drm
+runs.
+.TP
 .B \-\-json
 Emit a JSON summary on stdout
 (\fIdry_run\fR, \fIremoved\fR, \fIbytes\fR, \fIdays\fR, \fImax_size\fR).
@@ -4863,6 +4923,55 @@ It overrides
 The same refusal as
 .BR "empty \-\-refuse\-in\-use" .
 .TP
+.B \-\-drm
+The same hand-off as
+.BR "empty \-\-drm" .
+A dry run never runs
+.BR drm ,
+and
+.B \-\-refuse\-in\-use
+keeps the native deleter.
+If the trash directory,
+.B files/
+or
+.B info/
+is replaced or becomes a symbolic link while
+.B drm
+runs, nothing further is deleted or written and the command exits 1.
+The payload name is checked again after
+.B drm
+returns.
+A different file is left in place and the command exits 1.
+If
+.B drm
+exits 0 and the name is gone, that is the removal only when the
+pinned inode has no name left.
+A renamed inode stays, the record stays, and the command exits 1.
+If
+.B drm
+does not exit 0 and the name is gone, the record stays and the
+command exits 1.
+A name already gone when the delete is staged keeps its record
+and the command exits 1.
+When the quarantined name is unlinked, a link count that does not
+show that this unlink removed the pinned inode is not success.
+The command exits 1, keeps the record, and prints no success line.
+The error names the quarantine path where the other entry was removed.
+When the path of the pinned inode can be read, the error names it as
+where the payload still is.
+When that inode has no name left, the error says so and names the
+quarantine directory.
+It does not say the payload is still there.
+When the inode still has a name and its path cannot be read, the error
+names the quarantine directory and does not say the payload is still there.
+The Finder Trash refuses
+.B \-\-drm
+and exits 2.
+A mount can still appear inside the payload after the check and
+before
+.B drm
+runs.
+.TP
 .BI \-\-batch =ID
 Only items from one put run: an
 .I ID
@@ -5183,6 +5292,75 @@ once the run reaches the cap, with an error that names the variable.
 .B \-\-max\-count
 overrides it for one run.
 A value that is not a whole number refuses every permanent deletion.
+.TP
+.B RTRASH_DRM
+Ask
+.B empty
+and
+.B rm
+to hand each directory payload to the external
+.B drm
+program, as
+.B \-\-drm
+does.
+.BR 1 ,
+.BR on ,
+.BR yes ,
+.BR true
+and
+.B always
+turn it on.
+An empty value,
+.BR 0 ,
+.BR off ,
+.BR no ,
+.BR false
+and
+.B never
+leave it off.
+Any other value is ignored, with a warning, and
+.B \-\-drm
+still asks.
+A dry run never runs
+.BR drm .
+If the trash directory,
+.B files/
+or
+.B info/
+is replaced or becomes a symbolic link while
+.B drm
+runs, nothing further is deleted or written and the command exits 1.
+The payload name is checked again after
+.B drm
+returns.
+A different file is left in place and the command exits 1.
+If
+.B drm
+exits 0 and the name is gone, that is the removal only when the
+pinned inode has no name left.
+A renamed inode stays, the record stays, and the command exits 1.
+If
+.B drm
+does not exit 0 and the name is gone, the record stays and the
+command exits 1.
+A name already gone when the delete is staged keeps its record
+and the command exits 1.
+When the quarantined name is unlinked, a link count that does not
+show that this unlink removed the pinned inode is not success.
+The command exits 1, keeps the record, and prints no success line.
+The error names the quarantine path where the other entry was removed.
+When the path of the pinned inode can be read, the error names it as
+where the payload still is.
+When that inode has no name left, the error says so and names the
+quarantine directory.
+It does not say the payload is still there.
+When the inode still has a name and its path cannot be read, the error
+names the quarantine directory and does not say the payload is still there.
+The Finder Trash refuses the hand-off and exits 2.
+A mount can still appear inside the payload after the check and
+before
+.B drm
+runs.
 .TP
 .B RTRASH_MIN_FREE
 A size such as 10G that a put or restore copying across devices must

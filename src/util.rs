@@ -776,11 +776,23 @@ pub fn stdout_is_tty() -> bool {
     *TTY.get_or_init(|| io::stdout().is_terminal())
 }
 
-/// Whether stderr is a terminal, checked once per process.
+/// Whether stderr is a terminal right now.
+///
+/// The empty browser points fd 2 at a file while it owns the screen, and
+/// puts the terminal back when it leaves. A once-per-process sample taken
+/// during that hold would stay false, so a payload name with a control
+/// character would be written raw onto the restored terminal. While the
+/// hold is up, the answer is the saved terminal. After it, the answer is
+/// fd 2 again.
 pub fn stderr_is_tty() -> bool {
     use std::io::IsTerminal;
-    static TTY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *TTY.get_or_init(|| io::stderr().is_terminal())
+    // The saved terminal lives in the tui module. A build without that
+    // feature has no browser holding fd 2, so the answer is fd 2 itself.
+    #[cfg(feature = "tui")]
+    if crate::tui_term::held_stderr_is_tty() {
+        return true;
+    }
+    io::stderr().is_terminal()
 }
 
 /// Characters a terminal would act on instead of print: C0 and C1 controls,

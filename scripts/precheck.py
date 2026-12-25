@@ -369,6 +369,17 @@ LIBC_CONST_PARAMS = {
     "utimensat": {2},
     "futimens": {1},
     "nanosleep": {0},
+    "openat": {1},
+    "fstatat": {1},
+    "renameat": {1, 3},
+    "renameatx_np": {1, 3},
+    "linkat": {1, 3},
+    "chmod": {0},
+    "unlinkat": {1},
+    "readlink": {0},
+    "lstat": {0},
+    "mkdirat": {1},
+    "fchmodat": {1},
 }
 LIBC_CALL = re.compile(r"\blibc::(\w+)\s*\(")
 
@@ -1096,10 +1107,14 @@ PERMANENT_ALLOW = {
     ),
     ("du_dupes.rs", "clone_file"): (2, OWN + ": the clone target it just created"),
     ("du_dupes.rs", "link_one"): (2, OWN + ": the .rtrash-link temp beside the duplicate"),
-    ("empty.rs", "empty_exact"): (1, RECORD),
-    ("empty.rs", "empty_one"): (1, RECORD),
+    ("drm.rs", "drop_record"): (1, RECORD),
+    ("drm.rs", "unlink_pinned_children"): (
+        1,
+        "children of a drm payload, unlinked from a second descriptor "
+        "opened on the pin; the payload name is unlinked only when it "
+        "still matches the pin",
+    ),
     ("empty.rs", "full_empty_wipe"): (1, BATCH),
-    ("empty_tui.rs", "permanently_remove_entries"): (1, RECORD),
     ("fastdelete.rs", "unlink_with"): (1, PRIMITIVE),
     ("fastdelete.rs", "remove_entry"): (1, PRIMITIVE),
     ("file_replace.rs", "replace_with"): (2, OWN + ": the .NAME.PID.tmp it writes beside the file it replaces"),
@@ -1108,8 +1123,6 @@ PERMANENT_ALLOW = {
     ("finder_total.rs", "prune_stale"): (1, OWN),
     ("reap_timer.rs", "remove"): (1, OWN + ": the timer unit files it installed"),
     ("restore.rs", "restore_one_to"): (1, "the record of the restored item"),
-    ("retention.rs", "remove_entry"): (1, RECORD),
-    ("rm.rs", "run_inner"): (1, RECORD),
     ("setup.rs", "link_multicall"): (1, OWN),
     ("setup.rs", "run_setup"): (2, OWN),
     ("trash_total.rs", "forget"): (1, OWN),
@@ -1147,6 +1160,10 @@ PERMANENT_ALLOW = {
     ("safe_walk.rs", "unlink_in"): (
         1,
         PRIMITIVE + ": unix unlinks with unlinkat on the held parent descriptor",
+    ),
+    ("safe_walk.rs", "unlink_in_if"): (
+        1,
+        PRIMITIVE + ": the same walk, and only when the inode is still the one pinned",
     ),
 }
 
@@ -1857,7 +1874,7 @@ def check_du_rows():
 
 
 PAYLOAD_GONE = re.compile(r"\bpermanent_guard::remove\(")
-RECORD_GONE = re.compile(r"\bremove_file\(|\bremove_record\(")
+RECORD_GONE = re.compile(r"\bremove_file\(|\bremove_record\(|\bdrop_record\(")
 
 
 def check_record_sections():

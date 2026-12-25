@@ -111,10 +111,11 @@ pub fn stored(dir: &TrashDir) -> Option<(u64, u64, bool)> {
 /// user cannot write simply goes without a total.
 pub fn store(dir: &TrashDir, bytes: u64, items: u64) {
     if let Some(s) = stamp(dir) {
-        let _ = crate::file_replace::write_own(
-            &path(dir),
-            format!("v1 {bytes} {items} {s}\n").as_bytes(),
-        );
+        let body = format!("v1 {bytes} {items} {s}\n");
+        let file = path(dir);
+        if let Ok(false) = crate::drm::write_owned_file(&file, body.as_bytes()) {
+            let _ = crate::file_replace::write_own(&file, body.as_bytes());
+        }
     }
 }
 
@@ -124,7 +125,10 @@ pub fn store(dir: &TrashDir, bytes: u64, items: u64) {
 pub fn forget(dir: &TrashDir) {
     #[cfg(unix)]
     crate::catalog_cache::invalidate(dir);
-    let _ = fs::remove_file(path(dir));
+    let file = path(dir);
+    if let Ok(false) = crate::drm::remove_owned_file(&file) {
+        let _ = fs::remove_file(file);
+    }
 }
 
 /// The trash's size in bytes (payloads and `.trashinfo` files, as
@@ -184,6 +188,12 @@ pub fn touched(dir: &TrashDir) {
 pub fn log_touched(event: &str) {
     let dirs = std::mem::take(&mut *TOUCHED.lock().unwrap_or_else(|e| e.into_inner()));
     for dir in dirs {
+        // A stopped trash already reported why. Measuring it again takes
+        // the lock and prints a second line under a different name.
+        #[cfg(unix)]
+        if crate::drm::root_frozen(&dir.root) {
+            continue;
+        }
         let (bytes, items) = match cached(&dir) {
             Some(t) => t,
             None => {
