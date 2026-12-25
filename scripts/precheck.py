@@ -1,13 +1,11 @@
 #!/usr/bin/env python3
 """Cheap pre-push checks for rtrash that need no cargo build.
 
-Each check mirrors a mistake that cost a CI round (see the agent rule table
-in AGENTS.md). Run from the repo root:
+Each check mirrors a mistake that cost a CI round. Run from the repo root:
 
     python3 scripts/precheck.py            # whole tree
     python3 scripts/precheck.py --no-fmt   # skip the cargo fmt step
     python3 scripts/precheck.py --base origin/main   # also diff-aware checks, codespell
-    python3 scripts/precheck.py --commit-msg FILE    # the commit-msg hook only
 
 When cargo fmt works (a toolchain with rustfmt), it also runs
 `cargo fmt --all --check`, which formats in memory and builds nothing.
@@ -680,45 +678,6 @@ def check_call_arity(base):
                 errors.append(f"{rel}:{line}: {name} changed its parameters in this range and "
                               f"takes {want} argument(s), but this call passes {got}; cargo "
                               "would refuse it (E0061)")
-
-
-# A conventional-commit prefix: `feat(du): ...`, `fix: ...`, `ci!: ...`.
-# Subjects here are plain sentences that start with a capital (round 209).
-TYPED_SUBJECT = re.compile(r"^[a-z][a-z0-9-]*(?:\([^)]*\))?!?:\s")
-
-
-def subject_error(subject):
-    if TYPED_SUBJECT.match(subject):
-        return (f"commit subject '{subject}' starts with a type prefix; write a plain "
-                "sentence instead, as in 'Read zstd-compressed ncdu exports in du -f'")
-    return None
-
-
-def check_commit_subjects(base):
-    """Every commit after BASE has a plain-sentence subject."""
-    if not base:
-        return
-    log = subprocess.run(["git", "log", "--no-merges", "--format=%s", f"{base}..HEAD"],
-                         cwd=ROOT, capture_output=True, text=True)
-    if log.returncode != 0:
-        warnings.append(f"git log {base}..HEAD failed; commit subjects not checked")
-        return
-    for subject in log.stdout.splitlines():
-        e = subject_error(subject)
-        if e:
-            errors.append(e)
-
-
-def commit_msg_hook(path):
-    """`--commit-msg FILE`, the prek commit-msg hook: check the subject of
-    the message git is about to commit, skipping its comment lines."""
-    text = Path(path).read_text(encoding="utf-8", errors="replace")
-    lines = (l for l in text.splitlines() if not l.startswith("#"))
-    e = subject_error(next((l for l in lines if l.strip()), ""))
-    if e:
-        print("error:", e)
-        return 1
-    return 0
 
 
 def codespell_hook():
@@ -4125,12 +4084,10 @@ def check_rustfmt():
 
 
 def main():
-    if "--commit-msg" in sys.argv:
-        return commit_msg_hook(sys.argv[sys.argv.index("--commit-msg") + 1])
     base = sys.argv[sys.argv.index("--base") + 1] if "--base" in sys.argv else None
     check_rust_code(); check_stale_cases(); check_split_cases(); check_completions(); check_test_tags(); check_pid_paths(); check_long_sleeps(); check_clock_waits(); check_tight_elapsed()
     check_fn_params(); check_permanent_gate(); check_test_seams(); check_os_trash_scoped(); check_cfg_helpers(); check_cfg_dead(); check_refusal_helpers(); check_rtrash_pinned(); check_bin_seam(); check_du_json_compares(); check_du_rows(); check_record_sections(); check_lock_rechecks(); check_scan_rechecks(); check_put_says(); check_browser_prints(); check_dot_operands(); check_copy_then_remove(); check_volume_trash_owner(); check_whole_file_writes(); check_key_reads(); check_prompt_answers(); check_doc_gaps(); check_size_sums(); check_size_args(); check_report_literals(); check_explorer_walks(); check_chain_totals(); check_mount_probes(); check_bounded_walks(); check_missing_looks(); check_filtered_opens(); check_mount_table_reads(); check_reparse_links(); check_mklink_calls(); check_exact_encoded(); check_message_paths(); check_lock_waits(); check_trash_root_sets(); check_link_credit(); check_claim_paths(); check_win_paths(); check_compressed_sizes(); check_disk_floors(); check_disk_reads(); check_directorysizes_paths(); check_link_copies(); check_rank_order(); check_listing_parsers(); check_pair_refusals()
-    check_long_lines(base); check_struct_field_drift(base); check_call_arity(base); check_split_attributes(base); check_removed_literals(base); check_commit_subjects(base); check_codespell(base)
+    check_long_lines(base); check_struct_field_drift(base); check_call_arity(base); check_split_attributes(base); check_removed_literals(base); check_codespell(base)
     check_musl_aliases(); check_libc_const_args(); check_copy_progress(); check_manual_contains(); check_global_state(); check_skip_notes(); check_du_df_audit(); check_config_docs(); check_man_coverage()
     if "--no-fmt" not in sys.argv:
         check_rustfmt()

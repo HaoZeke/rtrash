@@ -243,7 +243,7 @@ $ rtrash setup --prefix=/usr --force    # system prefix when packaging
   - `towncrier create -c "Short description." +slug.added.md` (or `.fixed.md`, `.changed.md`, …)
   - At release: `towncrier build --version X.Y.Z --yes` then tag `vX.Y.Z`
 - **Version lockstep:** cocogitto (`cog.toml`) bumps `Cargo.toml`, `pyproject.toml`, and `docs/source/conf.py` together (`disable_changelog = true`; towncrier owns `CHANGELOG.md`).
-- **Hooks:** `prek install` then `prek run -a` (builtin large-file check, yaml/toml, codespell, version lockstep). CI also runs [HaoZeke/large-file-auditor](https://github.com/HaoZeke/large-file-auditor) and [lychee](https://github.com/lycheeverse/lychee).
+- **Hooks:** `prek install` then `prek run -a` (builtin large-file check, yaml/toml, codespell, version lockstep). CI also runs the [shared policy](https://github.com/stackhands/.github) and [lychee](https://github.com/lycheeverse/lychee).
 - **Docs PRs:** the documentation workflow uploads a `documentation` artifact; [HaoZeke/doc-previewer](https://github.com/HaoZeke/doc-previewer) comments a preview link on the PR.
 
 ## Tutorial

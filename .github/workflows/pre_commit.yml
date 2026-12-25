@@ -22,8 +22,3 @@ jobs:
       - name: Run prek
         run: |
           pipx run prek run -a
-
-      - name: Audit for large files
-        uses: HaoZeke/large-file-auditor@073018dbb5800643bbd19b305a7a3cbbd5cd67c0 # v0.1.0
-        with:
-          file-size-threshold: "1M"
