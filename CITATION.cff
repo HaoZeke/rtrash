@@ -1,0 +1,15 @@
+cff-version: 1.2.0
+title: "rtrash"
+message: If you use this software, please cite it with the metadata from this file.
+type: software
+abstract: "FreeDesktop trash in Rust: an rm-compatible put, the trash-cli commands (list, restore, empty), parallel empty and Python bindings, in one multi-call binary."
+authors:
+  - family-names: Goswami
+    given-names: Rohit
+    email: rgoswami@ieee.org
+    orcid: "https://orcid.org/0000-0002-2393-8056"
+repository-code: "https://github.com/HaoZeke/rtrash"
+url: "https://rtrash.rgoswami.me/"
+license: MIT
+version: "0.1.5"
+date-released: "2026-11-20"
