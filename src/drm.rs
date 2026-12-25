@@ -2701,7 +2701,7 @@ pub(crate) fn purge_directories(files: &Path, info: &Path, take: impl Fn(&OsStr)
         if crate::interrupt::requested() {
             break;
         }
-        if !take(&name) || missing.iter().any(|m| m == &name) {
+        if !take(&name) || missing.contains(&name) {
             continue;
         }
         let path = files.join(&name);
