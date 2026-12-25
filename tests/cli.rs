@@ -18062,6 +18062,57 @@ printf DECOY > \"$q/sub/a\"
     assert!(sb.trash().join("info/box.trashinfo").is_file(), "{err}");
 }
 
+/// The quarantine directory can leave its path after the inside check.
+/// A kept pin that cannot go back is named only at a path that is the pin.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn drm_keep_does_not_name_a_swapped_quarantine_inode() {
+    let sb = Sandbox::new("drm-keep-swap-name");
+    put_dir(&sb, "box");
+    let files = sb.trash().join("files");
+    let script = format!(
+        "q=\"$RTRASH_QUARANTINE_DIR\"\n\
+         n=\"$RTRASH_QUARANTINE_NAME\"\n\
+         mv -- \"$q\" \"$q.aside\"\n\
+         mkdir -p -- \"$q/$n\"\n\
+         printf SECRET > \"$q/$n/a\"\n\
+         printf '%s\\n' \"$q/$n\" > '{t}/decoy'\n\
+         printf '%s\\n' \"$q.aside/$n\" > '{t}/pinpath'\n\
+         mkdir -- '{f}/box'\n",
+        t = sb.trash().display(),
+        f = files.display()
+    );
+    let pin = trash_pin(&sb);
+    let out = run_drm(
+        &sb,
+        &["rm", "-f", "--drm", &pin, "--id=box"],
+        &[
+            ("RTRASH_FAKE_DRM", "fail"),
+            ("RTRASH_TEST_FAIL_DELETE", "sub"),
+            ("RTRASH_TEST_BEFORE_CHILD_OPEN", script.as_str()),
+        ],
+    );
+    let err = stderr_of(&out);
+    let decoy = fs::read_to_string(sb.trash().join("decoy")).unwrap_or_default();
+    let pinpath = fs::read_to_string(sb.trash().join("pinpath")).unwrap_or_default();
+    let decoy = decoy.trim();
+    let pinpath = pinpath.trim();
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(!err.contains("Permanently removed"), "{err}");
+    assert!(!decoy.is_empty(), "{err}");
+    assert_eq!(fs::read(Path::new(decoy).join("a")).unwrap(), b"SECRET");
+    assert!(
+        Path::new(pinpath).join("sub/a").is_file(),
+        "{err}\npinpath={pinpath}"
+    );
+    assert!(
+        !err.contains(&format!("left '{decoy}'")),
+        "named the decoy inode\n{err}"
+    );
+    assert!(err.contains(pinpath), "pin path not named\n{err}");
+    assert!(sb.trash().join("info/box.trashinfo").is_file(), "{err}");
+}
+
 /// A swap after the first authorizing stat and before the link count
 /// removes the file then at the capture name.
 /// The later stat is false, and the pin's link count does not drop.
@@ -18612,6 +18663,7 @@ fn drm_link_fallback_does_not_name_a_swapped_quarantine_inode() {
         "{err}\npinpath={pinpath}"
     );
     assert!(!err.contains(decoy), "named the decoy inode\n{err}");
+    assert!(err.contains(pinpath), "pin path not named\n{err}");
     if let Some(at) = err
         .split("the payload is at '")
         .nth(1)

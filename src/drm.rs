@@ -1867,12 +1867,12 @@ impl Captured<'_> {
         if same_pin(pin, self.files, self.name_c) {
             return changed_payload(self.root, self.name, why);
         }
-        if same_pin(pin, self.qfd, self.unique_c) {
-            let shown = crate::util::err_path(&self.qdir.join(self.unique));
+        if let Some(at) = quarantined_path(pin, self.qfd, self.qdir, self.unique) {
+            let shown = crate::util::err_path(&at);
             let changed = changed_payload(self.root, self.name, why);
             return io::Error::other(format!("{changed}; left '{shown}'"));
         }
-        if let Some(path) = descriptor_path(pin.as_raw_fd()) {
+        if let Some(path) = pin_path(pin) {
             let shown = crate::util::err_path(&path);
             let changed = changed_payload(self.root, self.name, why);
             return io::Error::other(format!("{changed}; the inode is at '{shown}'"));
@@ -1905,6 +1905,28 @@ fn path_names_pin(path: &Path, pin: &OwnedFd) -> bool {
         return false;
     }
     named.st_dev as u64 == want.dev && named.st_ino as u64 == want.ino
+}
+
+/// Where the pin is now, when the kernel names a path that is still it.
+fn pin_path(pin: &OwnedFd) -> Option<PathBuf> {
+    descriptor_path(pin.as_raw_fd()).filter(|path| path_names_pin(path, pin))
+}
+
+/// A path to the pin in the open quarantine directory, when one is still
+/// the pin. The kernel's path for that directory follows it when it moves.
+/// A file pin's own path does not: it stays on the name it was opened by.
+fn quarantined_path(
+    pin: &OwnedFd,
+    qfd: libc::c_int,
+    qdir: &Path,
+    unique: &OsStr,
+) -> Option<PathBuf> {
+    let at = qdir.join(unique);
+    if path_names_pin(&at, pin) {
+        return Some(at);
+    }
+    let moved = descriptor_path(qfd)?.join(unique);
+    path_names_pin(&moved, pin).then_some(moved)
 }
 
 fn live_id(pin: Option<&OwnedFd>, saved: Id) -> io::Result<Id> {
@@ -2353,9 +2375,8 @@ fn remove_pinned(hold: &mut Hold, name: &OsStr, pinned: Id, spawned: bool) -> io
             // The link fallback left the pin at the new name, which can be
             // its only name once the source unlink removed a planted file.
             // The open directory can leave this path, and another inode can
-            // take the name. Name the path only when it is still the pin.
-            let at = qdir.join(&unique);
-            if same_pin(pin, qfd, &unique_c) && path_names_pin(&at, pin) {
+            // take the name. Name a path only when it is still the pin.
+            if let Some(at) = quarantined_path(pin, qfd, &qdir, &unique) {
                 let changed = delete_error(&root, name, e);
                 let shown = crate::util::err_path(&at);
                 return Err(io::Error::other(format!(
