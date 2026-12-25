@@ -18301,10 +18301,15 @@ fn drm_link_fallback_replaced_after_the_count_is_not_success() {
     assert!(!err.contains("Permanently removed"), "{err}");
     assert!(err.contains("different entry was removed"), "{err}");
     // The pin was unlinked before the count, so its path cannot be read.
-    // The error names the source and no path.
+    // Its one name left is the new link, and the error names that.
     assert!(!err.contains("still at"), "{err}");
     assert!(!note.exists(), "planted name was left\n{err}");
-    assert!(bytes_under(&sb.trash(), b"NOTE"), "payload deleted\n{err}");
+    let at = err
+        .split("the payload is at '")
+        .nth(1)
+        .and_then(|rest| rest.split('\'').next())
+        .unwrap_or_else(|| panic!("no quarantine path named\n{err}"));
+    assert_eq!(fs::read(at).unwrap(), b"NOTE", "{err}");
     assert!(sb.trash().join("info/note.trashinfo").is_file(), "{err}");
 }
 

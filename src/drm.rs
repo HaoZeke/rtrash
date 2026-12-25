@@ -2330,9 +2330,12 @@ fn remove_pinned(hold: &mut Hold, name: &OsStr, pinned: Id, spawned: bool) -> io
         if e.kind() == io::ErrorKind::AlreadyExists {
             return Err(name_taken(&qdir, &unique));
         }
-        if e.to_string().contains("the new link was left") {
-            // The new link stays in the quarantine directory.
-            // Name that path beside the payload's own error.
+        if pin_fd
+            .as_ref()
+            .is_some_and(|pin| same_pin(pin, qfd, &unique_c))
+        {
+            // The link fallback left the pin at the new name, which can be
+            // its only name once the source unlink removed a planted file.
             let changed = delete_error(&root, name, e);
             let shown = crate::util::err_path(&qdir.join(&unique));
             return Err(io::Error::other(format!(
