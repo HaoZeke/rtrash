@@ -16,7 +16,8 @@ on:
       - "benches/**"
       - ".github/workflows/ci_benchmark.yml"
 
-permissions: read-all
+permissions:
+  contents: read
 
 jobs:
   benchmark:
