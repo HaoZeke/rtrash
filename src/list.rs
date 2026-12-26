@@ -87,8 +87,9 @@ pub struct Entry {
 impl Entry {
     /// True when the record's payload under `files/` is gone, so the item
     /// cannot be restored (`rtrash empty --dangling` removes such records).
+    /// A payload that cannot be reached is not gone.
     pub fn missing(&self) -> bool {
-        fs::symlink_metadata(crate::util::join_name(&self.dir.files(), &self.name)).is_err()
+        crate::util::is_gone(&crate::util::join_name(&self.dir.files(), &self.name))
     }
 
     /// Lock this entry's trash and check the entry again: what a scan
@@ -109,7 +110,7 @@ impl Entry {
         // scan saw. One that is gone is for the caller to judge.
         let now = crate::util::fingerprint(&payload);
         let swapped = matches!((self.payload, now), (Some(seen), Some(now)) if seen != now);
-        if fs::symlink_metadata(&record).is_ok() {
+        if crate::util::is_there(&record) {
             if orphan {
                 return Err(Relock::Changed);
             }
@@ -308,8 +309,9 @@ pub struct Listing {
     pub entries: Vec<Entry>,
     pub left: Vec<Unlisted>,
     /// For each trash, in the order given: the names in its `info/` that
-    /// are not `NAME.trashinfo` (a `.DS_Store`, a temporary file), which
-    /// `status --check` reports as stray.
+    /// are not records: a name that is not `NAME.trashinfo` (a
+    /// `.DS_Store`, a temporary file), or a `NAME.trashinfo` that is a
+    /// symlink. `status --check` reports both as stray.
     pub strays: Vec<u64>,
 }
 
@@ -354,7 +356,11 @@ fn collect_with(dirs: &[TrashDir], pathless: Pathless) -> Listing {
                 crate::util::trash_item_name(&crate::util::str_from_os_ref(f)).is_some()
             })
         };
-        let stray = paths.iter().filter(|p| !is_record(p)).count() as u64;
+        // A symlink is not a record, the same as `status --check`: the
+        // name may end in `.trashinfo`, and the link is still stray.
+        let symlink =
+            |p: &PathBuf| fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink());
+        let stray = paths.iter().filter(|p| !is_record(p) || symlink(p)).count() as u64;
         strays.push(stray);
         // One read per item: spread a big trash over the rayon pool. A
         // name that is not a record gives None.
@@ -411,6 +417,9 @@ fn read_records(dir: &TrashDir, pathless: Pathless, paths: &[PathBuf]) -> Vec<Re
     paths
         .par_iter()
         .filter_map(|path| {
+            if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+                return None;
+            }
             let fname = crate::util::str_from_os_ref(path.file_name()?);
             let name = crate::util::trash_item_name(&fname)?.to_string();
             let file_name = {
@@ -712,8 +721,10 @@ pub fn orphans(dirs: &[TrashDir]) -> Vec<Entry> {
             .filter_map(|ent| {
                 let name = crate::util::str_from_os_ref(&ent.file_name());
                 let info = crate::util::join_info(&info_dir, &name);
-                // symlink_metadata: a dangling .trashinfo symlink still counts.
-                if fs::symlink_metadata(&info).is_ok() {
+                // The info name is present, including when it is a symlink
+                // and therefore not a record. The payload is not also an orphan.
+                // A record that cannot be reached is not "no record".
+                if !crate::util::is_gone(&info) {
                     return None;
                 }
                 Some(Entry {
@@ -1684,13 +1695,9 @@ mod tests {
             dir.starts_with("[Errno 21] ") && dir.ends_with(&shown),
             "{dir}"
         );
-        assert_eq!(
-            line("dangling.trashinfo").unwrap(),
-            format!(
-                "[Errno 2] No such file or directory: '{}'",
-                root.join("dangling.trashinfo").display()
-            )
-        );
+        // A symlink is refused as not a record, not opened and followed
+        // into a missing target (that used to report ENOENT).
+        assert!(line("dangling.trashinfo").is_none());
         assert_eq!(
             line("big.trashinfo"),
             None,
@@ -1889,6 +1896,50 @@ mod tests {
         assert!(matches!(seen[0].relock(), Err(Relock::Changed)));
         let fresh = collect(&dirs);
         assert!(fresh[0].relock().is_ok());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A `.trashinfo` symlink is not a record, for list and for the totals.
+    /// Its target is not parsed, and the payload under that name is not an
+    /// item of the link.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_trashinfo_is_not_a_record() {
+        let root = std::env::temp_dir().join(format!("rtrash-infolink-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("files")).unwrap();
+        fs::create_dir_all(root.join("info")).unwrap();
+        fs::write(root.join("files/real.txt"), b"real").unwrap();
+        fs::write(
+            root.join("info/real.txt.trashinfo"),
+            "[Trash Info]\nPath=/tmp/real.txt\nDeletionDate=2026-01-02T03:04:05\n",
+        )
+        .unwrap();
+        let target = root.join("outside.trashinfo");
+        fs::write(
+            &target,
+            "[Trash Info]\nPath=/tmp/evil.txt\nDeletionDate=2026-01-02T03:04:05\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&target, root.join("info/evil.txt.trashinfo")).unwrap();
+        fs::write(root.join("files/evil.txt"), b"evil-payload").unwrap();
+        let dirs = [TrashDir {
+            root: root.clone(),
+            topdir: None,
+        }];
+        let names: Vec<String> = collect(&dirs).into_iter().map(|e| e.name).collect();
+        assert_eq!(names, ["real.txt"]);
+        let listing = collect_counted(&dirs);
+        assert_eq!(listing.strays, [1]);
+        assert!(
+            listing.left.is_empty(),
+            "a symlink is stray, not a failed record"
+        );
+        assert!(
+            orphans(&dirs).is_empty(),
+            "the symlink still occupies the name"
+        );
+        assert!(fs::read(&target).unwrap().starts_with(b"[Trash Info]\n"));
         let _ = fs::remove_dir_all(&root);
     }
 }

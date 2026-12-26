@@ -31,7 +31,7 @@ use std::path::{Path, PathBuf};
 use crate::trashdir::TrashDir;
 
 const MAGIC: &[u8; 4] = b"RTR1";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 const SUM_LEN: usize = 16;
 /// A record body or a path stored in the blob, matching [`crate::info::RECORD_CAP`].
 const BODY_CAP: usize = 1 << 20;
