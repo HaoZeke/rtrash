@@ -197,12 +197,22 @@ fn a_bump_keeps_the_hud_crate_on_the_same_version() {
 }
 
 /// The quoted commands in `pre_bump_hooks`, with TOML escapes undone.
+/// taplo writes a one-element array on the key's line. That line is the
+/// whole array: the reader stops there, and does not continue into
+/// `[commit_types]` and collect those titles. A multiline array stops at
+/// the line that is `]`.
 fn bump_hooks(cog: &str) -> Vec<String> {
     let mut hooks = Vec::new();
     let mut inside = false;
     for line in cog.lines() {
         let trimmed = line.trim();
-        if trimmed.starts_with("pre_bump_hooks") {
+        if let Some(rest) = trimmed.strip_prefix("pre_bump_hooks") {
+            let rest = rest.trim_start();
+            let rest = rest.strip_prefix('=').unwrap_or(rest).trim_start();
+            if rest.contains('[') && rest.contains(']') {
+                push_quoted(&mut hooks, rest);
+                break;
+            }
             inside = true;
             continue;
         }
@@ -212,14 +222,42 @@ fn bump_hooks(cog: &str) -> Vec<String> {
         if trimmed.starts_with(']') {
             break;
         }
-        let Some(start) = trimmed.find('"') else {
-            continue;
-        };
-        let rest = &trimmed[start + 1..];
-        let Some(end) = rest.rfind('"') else {
-            continue;
-        };
-        hooks.push(rest[..end].replace("\\\"", "\""));
+        push_quoted(&mut hooks, trimmed);
     }
     hooks
+}
+
+fn push_quoted(hooks: &mut Vec<String>, line: &str) {
+    let Some(start) = line.find('"') else {
+        return;
+    };
+    let rest = &line[start + 1..];
+    let Some(end) = rest.rfind('"') else {
+        return;
+    };
+    hooks.push(rest[..end].replace("\\\"", "\""));
+}
+
+#[test]
+fn bump_hooks_stops_at_the_end_of_an_inline_array() {
+    let want = ["perl scripts/bump-version.pl {{version}}"];
+    let inline = "\
+pre_bump_hooks = [\"perl scripts/bump-version.pl {{version}}\"]
+[commit_types]
+feat = { changelog_title = \"Features\" }
+fix = { changelog_title = \"Bug Fixes\" }
+";
+    assert_eq!(bump_hooks(inline), want);
+    let multi = "\
+pre_bump_hooks = [
+  \"perl scripts/bump-version.pl {{version}}\",
+]
+[commit_types]
+feat = { changelog_title = \"Features\" }
+";
+    assert_eq!(bump_hooks(multi), want);
+    assert!(bump_hooks(
+        "tag_prefix = \"v\"\n[commit_types]\nfeat = { changelog_title = \"Features\" }\n"
+    )
+    .is_empty());
 }
