@@ -152,7 +152,7 @@ fn a_bump_keeps_the_hud_crate_on_the_same_version() {
         "a pin stayed at 0.0.1:\n{bumped}"
     );
     let script = root.join("scripts/check-version-lockstep.sh");
-    let matched = Command::new("bash")
+    let matched = lockstep_shell()
         .arg(&script)
         .output()
         .expect("run check-version-lockstep.sh");
@@ -176,7 +176,7 @@ fn a_bump_keeps_the_hud_crate_on_the_same_version() {
     );
     assert!(pin_left.contains("version = \"9.9.9\""), "{pin_left}");
     fs::write(&hud, &pin_left).unwrap();
-    let drifted_pin = Command::new("bash").arg(&script).output().unwrap();
+    let drifted_pin = lockstep_shell().arg(&script).output().unwrap();
     assert!(
         !drifted_pin.status.success(),
         "the lockstep script ignored a pinned rtrash dependency left at 0.0.1: {}",
@@ -188,12 +188,36 @@ fn a_bump_keeps_the_hud_crate_on_the_same_version() {
         bumped.replace("version = \"9.9.9\"", "version = \"0.0.1\""),
     )
     .unwrap();
-    let drifted = Command::new("bash").arg(&script).output().unwrap();
+    let drifted = lockstep_shell().arg(&script).output().unwrap();
     assert!(
         !drifted.status.success(),
         "the lockstep script accepted a hud crate left at 0.0.1: {}",
         String::from_utf8_lossy(&drifted.stdout)
     );
+}
+
+/// Starts `scripts/check-version-lockstep.sh`.
+///
+/// On Windows, `bash` names `System32\bash.exe`, the WSL launcher.
+/// That launcher exits when no distribution is installed.
+/// Windows finds that file before a `bash` later on `PATH`.
+/// Windows starts `sh`.
+/// Other systems start `bash`.
+fn lockstep_shell() -> Command {
+    Command::new(if cfg!(windows) { "sh" } else { "bash" })
+}
+
+#[test]
+fn lockstep_shell_is_sh_only_on_windows() {
+    let program = lockstep_shell()
+        .get_program()
+        .to_string_lossy()
+        .into_owned();
+    if cfg!(windows) {
+        assert_eq!(program, "sh");
+    } else {
+        assert_eq!(program, "bash");
+    }
 }
 
 /// The quoted commands in `pre_bump_hooks`, with TOML escapes undone.
