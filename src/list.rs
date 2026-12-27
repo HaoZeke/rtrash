@@ -326,6 +326,11 @@ pub struct Unlisted {
     /// The root of the trash the record is in.
     pub root: PathBuf,
     pub trash_cli: Option<String>,
+    /// A `.trashinfo` symlink. [`Listing::strays`] already counts it, so
+    /// the hint must not count it again as a record. The target is not
+    /// opened or parsed. `trash_cli` is set when the stat of the target
+    /// fails, or when that target is a directory.
+    pub symlink: bool,
 }
 
 /// What to do with a record that has no `Path=`.
@@ -418,7 +423,7 @@ fn read_records(dir: &TrashDir, pathless: Pathless, paths: &[PathBuf]) -> Vec<Re
         .par_iter()
         .filter_map(|path| {
             if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
-                return None;
+                return dangling_symlink_row(dir, path);
             }
             let fname = crate::util::str_from_os_ref(path.file_name()?);
             let name = crate::util::trash_item_name(&fname)?.to_string();
@@ -429,6 +434,34 @@ fn read_records(dir: &TrashDir, pathless: Pathless, paths: &[PathBuf]) -> Vec<Re
             Some(read_row(dir, path, name, file_name, pathless))
         })
         .collect()
+}
+
+/// A `.trashinfo` symlink is stray, not a record. Its target is not opened
+/// and not parsed. `metadata` follows the link and does not read it.
+/// A missing target is trash-cli's `[Errno 2]`. A directory target is
+/// `[Errno 21]`, the error Python's `open` raises. Any other stat error
+/// is reported as itself, so a denied path is not relabeled ENOENT.
+/// A target that is not a directory gets no line. `saved` stays empty,
+/// so this name is not sealed into a catalog.
+fn dangling_symlink_row(dir: &TrashDir, path: &std::path::Path) -> Option<ReadRow> {
+    let fname = crate::util::str_from_os_ref(path.file_name()?);
+    crate::util::trash_item_name(&fname)?;
+    let line = match fs::metadata(path) {
+        Ok(meta) if meta.is_dir() => {
+            trash_cli_os_line(&std::io::Error::from_raw_os_error(libc::EISDIR), path)?
+        }
+        Ok(_) => return None,
+        Err(err) => trash_cli_os_line(&err, path)?,
+    };
+    Some(ReadRow {
+        result: Err(Unlisted {
+            record: path.to_path_buf(),
+            root: dir.root.clone(),
+            trash_cli: Some(line),
+            symlink: true,
+        }),
+        saved: None,
+    })
 }
 
 fn read_row(
@@ -447,6 +480,7 @@ fn read_row(
                     record: path.to_path_buf(),
                     root: dir.root.clone(),
                     trash_cli: trash_cli_read_line(&e, path),
+                    symlink: false,
                 }),
                 saved: None,
             };
@@ -462,6 +496,7 @@ fn read_row(
             record: path.to_path_buf(),
             root: dir.root.clone(),
             trash_cli,
+            symlink: false,
         });
     ReadRow { result, saved }
 }
@@ -485,6 +520,7 @@ fn apply_saved(
                 record: path,
                 root: dir.root.clone(),
                 trash_cli: None,
+                symlink: false,
             });
             continue;
         };
@@ -494,6 +530,7 @@ fn apply_saved(
                 record: path,
                 root: dir.root.clone(),
                 trash_cli,
+                symlink: false,
             }),
         }
     }
@@ -1350,7 +1387,9 @@ fn folder_hints(
         .filter_map(|(dir, &strays)| {
             let records = left
                 .iter()
-                .filter(|u| u.root == dir.root && !(trash_cli && u.trash_cli.is_some()))
+                .filter(|u| {
+                    u.root == dir.root && !u.symlink && !(trash_cli && u.trash_cli.is_some())
+                })
                 .count() as u64;
             let strays = if trash_cli { 0 } else { strays };
             folder_hint(prog, &dir.root, records, strays)
@@ -1695,8 +1734,8 @@ mod tests {
             dir.starts_with("[Errno 21] ") && dir.ends_with(&shown),
             "{dir}"
         );
-        // A symlink is refused as not a record, not opened and followed
-        // into a missing target (that used to report ENOENT).
+        // read_bounded refuses the symlink, so this helper stays None.
+        // The listing asks whether the target is missing without opening it.
         assert!(line("dangling.trashinfo").is_none());
         assert_eq!(
             line("big.trashinfo"),
@@ -1940,6 +1979,81 @@ mod tests {
             "the symlink still occupies the name"
         );
         assert!(fs::read(&target).unwrap().starts_with(b"[Trash Info]\n"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A dangling `.trashinfo` symlink is still not a record and its target
+    /// is not parsed. trash-list prints trash-cli's ENOENT line, and
+    /// EISDIR when the link points at a directory. A second collect prints
+    /// the same lines. A link to a file stays out, and that file is not read.
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_symlink_trashinfo_names_the_missing_target_without_reading_it() {
+        let root = std::env::temp_dir().join(format!("rtrash-dangleinfo-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("files")).unwrap();
+        fs::create_dir_all(root.join("info")).unwrap();
+        fs::write(root.join("files/real.txt"), b"real").unwrap();
+        fs::write(
+            root.join("info/real.txt.trashinfo"),
+            "[Trash Info]\nPath=/tmp/real.txt\nDeletionDate=2026-01-02T03:04:05\n",
+        )
+        .unwrap();
+        let secret = root.join("secret.trashinfo");
+        fs::write(
+            &secret,
+            "[Trash Info]\nPath=/tmp/secret-must-not-list\nDeletionDate=2026-01-02T03:04:05\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&secret, root.join("info/live.trashinfo")).unwrap();
+        let dangling = root.join("info/dangling.trashinfo");
+        std::os::unix::fs::symlink(root.join("nowhere"), &dangling).unwrap();
+        let dir_link = root.join("info/dirlink.trashinfo");
+        fs::create_dir(root.join("subdir")).unwrap();
+        std::os::unix::fs::symlink(root.join("subdir"), &dir_link).unwrap();
+        let dirs = [TrashDir {
+            root: root.clone(),
+            topdir: None,
+        }];
+        let lines_of = || {
+            let listing = collect_counted(&dirs);
+            assert_eq!(listing.strays, [3]);
+            let names: Vec<&str> = listing.entries.iter().map(|e| e.name.as_str()).collect();
+            assert_eq!(names, ["real.txt"]);
+            let mut lines: Vec<String> = listing
+                .left
+                .iter()
+                .map(|u| {
+                    assert!(u.symlink);
+                    u.trash_cli.clone().unwrap()
+                })
+                .collect();
+            lines.sort();
+            lines
+        };
+        let want = vec![
+            format!("[Errno 21] Is a directory: '{}'", dir_link.display()),
+            format!(
+                "[Errno 2] No such file or directory: '{}'",
+                dangling.display()
+            ),
+        ];
+        let first = lines_of();
+        assert_eq!(first, want);
+        assert!(
+            first
+                .iter()
+                .all(|line| !line.contains("secret-must-not-list")),
+            "{first:?}"
+        );
+        let second = lines_of();
+        assert_eq!(second, first);
+        let secret_body = fs::read(&secret).unwrap();
+        let marker = b"/tmp/secret-must-not-list";
+        assert!(
+            secret_body.windows(marker.len()).any(|w| w == marker),
+            "the target was rewritten"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 }

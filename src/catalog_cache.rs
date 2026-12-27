@@ -1536,6 +1536,49 @@ mod tests {
         assert_eq!(notes, ["scan"], "a symlink record must not hit");
     }
 
+    /// A catalog sealed before the link must not be replayed over it.
+    /// The link makes the stamp fail, so the next listing scans and still
+    /// prints trash-cli's ENOENT line. A following listing scans again.
+    #[test]
+    fn a_dangling_symlink_is_not_replayed_from_the_catalog() {
+        let iso = Isolated::open();
+        write_record(&iso.dir, "hello.txt", "/tmp/hello.txt");
+        backdate_tree(&iso.dir);
+        let _ = crate::list::collect(std::slice::from_ref(&iso.dir));
+        NOTES.with(|n| n.borrow_mut().clear());
+        let _ = crate::list::collect(std::slice::from_ref(&iso.dir));
+        let notes = NOTES.with(|n| n.borrow().clone());
+        assert_eq!(notes, ["hit"], "the record seals before the link exists");
+        let link = iso.dir.info().join("dangling.trashinfo");
+        std::os::unix::fs::symlink(iso.root.join("nowhere"), &link).unwrap();
+        backdate_link(&link);
+        let line_of = || {
+            let listing = crate::list::collect_counted(std::slice::from_ref(&iso.dir));
+            listing
+                .left
+                .iter()
+                .find(|u| u.record == link)
+                .and_then(|u| u.trash_cli.clone())
+        };
+        NOTES.with(|n| n.borrow_mut().clear());
+        let first = line_of().expect("the missing target has a line");
+        assert!(
+            first.starts_with("[Errno 2] ") && first.contains("dangling.trashinfo"),
+            "{first}"
+        );
+        let notes = NOTES.with(|n| n.borrow().clone());
+        assert_eq!(
+            notes,
+            ["scan"],
+            "the sealed catalog must not hide the symlink"
+        );
+        NOTES.with(|n| n.borrow_mut().clear());
+        let second = line_of().expect("the second listing still names it");
+        assert_eq!(second, first);
+        let notes = NOTES.with(|n| n.borrow().clone());
+        assert_eq!(notes, ["scan"], "a dangling symlink must not hit");
+    }
+
     #[test]
     fn an_unreadable_record_never_seals_a_catalog() {
         let iso = Isolated::open();

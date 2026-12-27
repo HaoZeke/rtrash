@@ -5134,12 +5134,14 @@ fn list_leaves_out_a_record_with_no_path_and_counts_it() {
 }
 
 /// trash-list prints trash-cli's stderr line for each record trash-cli
-/// reports (no `Path=` line, a record it cannot open), in path order and
-/// before the rows, and its hint counts only the records trash-cli would
-/// list (an empty `Path=`, one over the size cap). A symlink is not a
-/// record, so it gets no line. `rtrash list` prints no such lines and
-/// counts every record it left out, plus names in `info/` that are not
-/// records. Each record is reported once.
+/// reports (no `Path=` line, a record it cannot open, a `.trashinfo`
+/// symlink whose target is missing, a `.trashinfo` symlink to a
+/// directory), in path order and before the rows, and its hint counts
+/// only the records trash-cli would list (an empty `Path=`, one over the
+/// size cap). Those links are not opened. `rtrash list` prints no such
+/// lines and counts every record it left out, plus names in `info/` that
+/// are not records. Each record is reported once. A second trash-list
+/// prints the same stderr.
 #[test]
 fn trash_list_prints_trash_cli_lines_and_hints_the_rest() {
     let sb = Sandbox::new("trash-list-errors");
@@ -5175,12 +5177,15 @@ fn trash_list_prints_trash_cli_lines_and_hints_the_rest() {
     assert!(clean.status.success(), "{}", stderr_of(&clean));
     assert_eq!(stderr_of(&clean), "");
 
-    // trash-cli reports the directory and the record with no Path= line.
-    // A dangling symlink is not a record, so it gets no ENOENT line.
+    // trash-cli reports the directory, a symlink to a directory, the
+    // dangling symlink and the record with no Path= line. Neither
+    // symlink's target is read.
     let nopath = info.join("nopath.txt.trashinfo");
     fs::write(&nopath, "[Trash Info]\nDeletionDate=2026-01-02T03:04:05\n").unwrap();
     let dir = info.join("d.trashinfo");
     fs::create_dir(&dir).unwrap();
+    let dir_link = info.join("dirlink.trashinfo");
+    std::os::unix::fs::symlink(&dir, &dir_link).unwrap();
     let dangling = info.join("dl.trashinfo");
     std::os::unix::fs::symlink(sb.root.join("nowhere"), &dangling).unwrap();
     // trash-cli would list these two; only the hint counts them.
@@ -5195,23 +5200,38 @@ fn trash_list_prints_trash_cli_lines_and_hints_the_rest() {
     assert!(cli.status.success(), "{}", stderr_of(&cli));
     assert_eq!(cli.stdout, clean.stdout, "the rows stay the same");
     let err = stderr_of(&cli);
+    let again = trash_list();
+    assert_eq!(
+        stderr_of(&again),
+        err,
+        "a later listing must print the same stderr"
+    );
     let lines: Vec<&str> = err.lines().collect();
-    assert_eq!(lines.len(), 3, "{err}");
+    assert_eq!(lines.len(), 5, "{err}");
     assert!(lines[0].starts_with("[Errno 21] "), "{err}");
     assert!(
         lines[0].ends_with(&format!(": '{}'", dir.display())),
         "{err}"
     );
-    assert!(
-        !err.contains("dl.trashinfo"),
-        "a symlink is not opened: {err}"
-    );
     assert_eq!(
         lines[1],
+        format!("[Errno 21] Is a directory: '{}'", dir_link.display()),
+        "{err}"
+    );
+    assert_eq!(
+        lines[2],
+        format!(
+            "[Errno 2] No such file or directory: '{}'",
+            dangling.display()
+        ),
+        "{err}"
+    );
+    assert_eq!(
+        lines[3],
         format!("Parse Error: {}: Unable to parse Path.", nopath.display())
     );
     assert_hint(
-        lines[2],
+        lines[4],
         "trash-list",
         &t,
         "2 trash records could not be listed; `rtrash status --check` shows them",
@@ -5224,13 +5244,15 @@ fn trash_list_prints_trash_cli_lines_and_hints_the_rest() {
         &stderr_of(&out),
         "rtrash list",
         &t,
-        "4 trash records could not be listed, and 1 name in info/ is not a trash record; \
+        "4 trash records could not be listed, and 2 names in info/ are not trash records; \
          `rtrash status --check` shows them",
     );
     let check = sb.run(&["status", "--check", &pin]);
     let report = format!("{}{}", stdout_of(&check), stderr_of(&check));
     assert!(
-        report.contains("stray:") && report.contains("dl.trashinfo"),
+        report.contains("stray:")
+            && report.contains("dl.trashinfo")
+            && report.contains("dirlink.trashinfo"),
         "{report}"
     );
 }

@@ -1295,13 +1295,17 @@ and
 for one it cannot open (a directory, or a file it cannot read).
 A
 .I .trashinfo
-that is a symlink is not a record:
+that is a symlink is not a record, and its target is not read.
 .B trash\-list
-prints nothing for it,
+prints
+.RB \(oq "[Errno 2] No such file or directory: 'FILE'" \(cq
+for a dangling link, and
+.RB \(oq "[Errno 21] Is a directory: 'FILE'" \(cq
+when the link points at a directory.
+Any other stat error is printed as itself.
+A target that is not a directory gets no line.
 .B rtrash list
-counts it as a name in
-.I info/
-that is not a trash record, and
+counts the name as not a trash record, and
 .B "status \-\-check"
 reports it as
 .BR stray: .

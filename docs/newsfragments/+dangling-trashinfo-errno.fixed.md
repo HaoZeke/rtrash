@@ -1,0 +1,1 @@
+`trash-list` prints trash-cli's `[Errno 2] No such file or directory` line for a `.trashinfo` symlink whose target is missing, and `[Errno 21] Is a directory` when the link points at a directory. The link is not opened and the target is not parsed. A target that is not a directory stays out of the listing, and `rtrash list` still counts the name as not a trash record.
