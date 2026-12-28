@@ -138,6 +138,9 @@ pub fn gate_many(n: u64) -> io::Result<()> {
 #[cfg(unix)]
 pub fn remove(path: &Path) -> io::Result<()> {
     gate()?;
+    if let Some(done) = crate::drm::handled_remove(path) {
+        return done;
+    }
     crate::trashdir::remove_any_path(path)
 }
 

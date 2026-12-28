@@ -373,3 +373,94 @@ fn put_list_dir_rows_and_filter() {
     assert!(name.to_lowercase().contains('a'), "{name}");
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// The browser purge unlinks the record in `permanently_remove_entries`.
+/// A drm that swaps `info/` for a symlink must not delete the outside
+/// record, and the reason names that `.trashinfo`.
+#[test]
+fn permanently_remove_entries_does_not_unlink_through_a_swapped_info() {
+    use std::os::unix::fs::PermissionsExt;
+    let sb = TrashSandbox::new("empty-swap");
+    let _env = sb.catalog_env();
+    fs::create_dir_all(sb.work().join("box/sub")).unwrap();
+    fs::write(sb.work().join("box/sub/a"), b"a").unwrap();
+    let put = common::rtrash(&sb.root)
+        .args(["put", "-r", "box"])
+        .current_dir(sb.work())
+        .output()
+        .unwrap();
+    assert!(
+        put.status.success(),
+        "{}",
+        String::from_utf8_lossy(&put.stderr)
+    );
+    let victim = sb.root.join("victim");
+    fs::create_dir(&victim).unwrap();
+    fs::write(victim.join("box.trashinfo"), b"outside-record").unwrap();
+    fs::write(victim.join("other"), b"outside-other").unwrap();
+    let bin = sb.root.join("fakebin");
+    fs::create_dir(&bin).unwrap();
+    let drm = bin.join("drm");
+    fs::write(
+        &drm,
+        "#!/bin/sh\n\
+         case \"$1\" in --) ;; *) exit 91 ;; esac\n\
+         shift\n\
+         here=$(pwd -P) || exit 95\n\
+         case \"$1\" in\n\
+             */*) files=$(dirname -- \"$1\"); root=$(dirname -- \"$files\");;\n\
+             *) files=$here; root=$(dirname -- \"$here\");;\n\
+         esac\n\
+         mv -- \"$root/info\" \"$root/info.real\" || exit 92\n\
+         ln -s -- \"$RTRASH_FAKE_VICTIM\" \"$root/info\" || exit 93\n\
+         rm -rf -- \"$1\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&drm, fs::Permissions::from_mode(0o755)).unwrap();
+    let old_path = std::env::var_os("PATH");
+    let mut path = bin.into_os_string();
+    path.push(":");
+    if let Some(rest) = &old_path {
+        path.push(rest);
+    }
+    struct Restore {
+        path: Option<OsString>,
+    }
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            // SAFETY: catalog_env holds ENV_LOCK for this test.
+            unsafe {
+                match self.path.take() {
+                    Some(v) => std::env::set_var("PATH", v),
+                    None => std::env::remove_var("PATH"),
+                }
+                std::env::remove_var("RTRASH_FAKE_VICTIM");
+            }
+            rtrash::drm::disarm();
+        }
+    }
+    let _restore = Restore { path: old_path };
+    // SAFETY: the same lock covers these writes.
+    unsafe {
+        std::env::set_var("PATH", &path);
+        std::env::set_var("RTRASH_FAKE_VICTIM", &victim);
+        std::env::remove_var("RTRASH_DRM");
+    }
+    rtrash::drm::arm("rtrash", true);
+    let entries = sb.collect_entries();
+    let entry = entries
+        .iter()
+        .find(|e| e.original.ends_with("box"))
+        .unwrap_or_else(|| panic!("{} entries, none named box", entries.len()));
+    let result = empty_tui::permanently_remove_entries("rtrash", &[entry], false);
+    assert_eq!(result.succeeded, vec![false], "{:?}", result.reasons);
+    let why = result.reasons.join("\n");
+    assert!(why.contains("box.trashinfo"), "{why}");
+    assert_eq!(
+        fs::read(victim.join("box.trashinfo")).unwrap(),
+        b"outside-record"
+    );
+    assert_eq!(fs::read(victim.join("other")).unwrap(), b"outside-other");
+    assert!(!sb.trash().join("files/box").exists());
+    assert!(sb.trash().join("info.real/box.trashinfo").is_file());
+}

@@ -368,6 +368,24 @@ fn hold_fd2() {
     }
 }
 
+/// Whether the browser is holding the real stderr and that fd is a terminal.
+/// A message built while fd 2 is the capture file still has to be scrubbed
+/// when it will be replayed onto the terminal.
+#[cfg(unix)]
+pub fn held_stderr_is_tty() -> bool {
+    let held = HELD_STDERR.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((saved, _)) = held.as_ref() else {
+        return false;
+    };
+    // SAFETY: isatty only inspects the saved terminal fd.
+    unsafe { libc::isatty(*saved) == 1 }
+}
+
+#[cfg(not(unix))]
+pub fn held_stderr_is_tty() -> bool {
+    false
+}
+
 #[cfg(unix)]
 fn release_stderr() {
     use std::io::Write;

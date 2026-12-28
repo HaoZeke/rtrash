@@ -65,6 +65,34 @@ permanent delete). Use --plain to skip the TUI.
                      no DAYS or --max-size; the limits of status --fix
                      apply (RTRASH_NO_PERMANENT, RTRASH_MAX_PERMANENT
                      or --max-count, RTRASH_ALLOW_ROOTS)
+      --drm        hand each directory payload to the external drm
+                     program (also RTRASH_DRM=1). A plain file, a
+                     symbolic link and a btrfs subvolume stay on the
+                     native deleter. A dry run never runs drm. With
+                     --refuse-in-use the native deleter stays, so a
+                     file in use is still refused. drm is started in
+                     the held files/ directory, on the payload name.
+                     If the trash directory, files/ or info/ is
+                     replaced or becomes a symbolic link while drm
+                     runs, nothing further is deleted or written and
+                     the command exits 1. The payload name is checked
+                     again after drm returns. A different file is left
+                     in place and the command exits 1. If drm exits 0
+                     and the name is gone, that is the removal only
+                     when the pinned inode has no name left. A
+                     renamed inode stays, the record stays, and the
+                     command exits 1. If drm does not exit 0 and the
+                     name is gone, the record stays and the command
+                     exits 1. A name already gone
+                     when the delete is staged keeps its record and
+                     the command exits 1. When the quarantined name
+                     is unlinked, a link count that does not show
+                     this unlink removed the pinned inode is not
+                     success. The command exits 1, keeps the record,
+                     and prints no success line. The error names the
+                     quarantine path where the other entry was
+                     removed. The Finder Trash refuses
+                     this option and exits 2
       --json       emit a JSON summary on stdout ({dry_run, removed, bytes, days,
                      older_than_secs, max_size})
       --trash-dir=PATH  empty only this trash directory (repeatable);
@@ -347,6 +375,7 @@ fn run_inner(prog: &str, args: &[String]) -> i32 {
     };
     let mut no_more_opts = false;
     let mut refuse_in_use = false;
+    let mut drm = false;
     for arg in args {
         let text = arg.as_str();
         if no_more_opts || !text.starts_with('-') {
@@ -370,6 +399,7 @@ fn run_inner(prog: &str, args: &[String]) -> i32 {
             "--json" => opts.json = true,
             "--dangling" => opts.dangling = true,
             "--refuse-in-use" => refuse_in_use = true,
+            "--drm" => drm = true,
             "--home-only" => opts.home_only = true,
             "--help" => {
                 print!("{}", HELP.replace("{prog}", prog));
@@ -434,6 +464,16 @@ fn run_inner(prog: &str, args: &[String]) -> i32 {
     }
 
     let _refuse = crate::fastdelete::arm_refuse_in_use(refuse_in_use);
+    if crate::drm::asked(drm)
+        && crate::finder::is_default(!opts.trash_dirs.is_empty() || opts.all_users)
+    {
+        return usage_err(
+            prog,
+            "--drm does not apply to the Finder Trash; pin --trash-dir \
+             or set RTRASH_MACOS_TRASH=freedesktop",
+        );
+    }
+    crate::drm::arm(prog, drm);
     // These dry runs list what a budget would take without reading holders.
     // A real run still goes through the unlink hook and refuses a held file.
     #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
@@ -925,6 +965,20 @@ fn empty_one(
 
     report_late(prog, dir, late);
 
+    // Under the gate, before any spawn, pin every counted payload. The
+    // parallel pass below then does not stat a name before that lock.
+    let noted = if crate::drm::armed() && !crate::fastdelete::refuse_in_use() && !opts.dry_run {
+        let items: Vec<crate::drm::Counted> = victims
+            .iter()
+            .map(|(_, _, _, name)| crate::drm::Counted {
+                name: name.clone(),
+                id: seen.dev_ino(name),
+            })
+            .collect();
+        crate::drm::note_counted(&dir.root, &items).is_ok()
+    } else {
+        false
+    };
     let sizes = trashdir::DirSizes::load(dir);
     // A total current before this pass loses what the pass takes.
     let total = (!opts.dry_run)
@@ -970,7 +1024,7 @@ fn empty_one(
             if crate::interrupt::requested() {
                 return;
             }
-            if !seen.saw_item(name) {
+            if !noted && !seen.saw_item(name) {
                 let e = io::Error::other("item changed after it was selected; left as it is");
                 fail(failures, errors, display.clone(), &e);
                 return;
@@ -991,7 +1045,7 @@ fn empty_one(
                         // The payload is gone: its record goes too before a
                         // Ctrl-C acts.
                         let section = crate::interrupt::critical();
-                        match fs::remove_file(ip) {
+                        match crate::drm::drop_record(ip) {
                             Ok(()) => {}
                             // A concurrent empty may have won the race.
                             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -1183,7 +1237,7 @@ fn empty_exact(prog: &str, dirs: &[TrashDir], opts: &Opts) -> i32 {
         if !orphan {
             crate::trash_total::forget(&entry.dir);
         }
-        let info_gone = fs::remove_file(&info_path);
+        let info_gone = crate::drm::drop_record(&info_path);
         if let (Ok(()), Some((b, n))) = (&info_gone, carry) {
             crate::trash_total::store(&entry.dir, b, n);
         }
@@ -1397,7 +1451,65 @@ fn full_empty_wipe(
         errors.fetch_add(1, Ordering::Relaxed);
         return left;
     }
-    let (wf, wi) = crate::fastdelete::wipe_two_parallel(&files_dir, &info_dir, late, late_record);
+    if crate::drm::armed() && !crate::fastdelete::refuse_in_use() {
+        let purge = crate::drm::purge_directories(&files_dir, &info_dir, |name| !late(name));
+        let mut extra = purge.removed;
+        for (path, err) in purge.failed {
+            fail(failures, errors, path, &err);
+        }
+        // Names drm removed, plus pins the quarantine delete removed.
+        // Anything else stays, including a name a later drm planted and
+        // a payload renamed aside. There is no wipe by name after drm.
+        let mut gone_names: std::collections::HashSet<std::ffi::OsString> =
+            purge.gone.into_iter().collect();
+        if !purge.stopped {
+            let (more, pin_failed, removed_names) =
+                crate::drm::commit_pins(&files_dir, &info_dir, &purge.pins);
+            extra += more;
+            for (path, err) in pin_failed {
+                fail(failures, errors, path, &err);
+            }
+            // Only a name commit_pins removed is gone.
+            // An early return leaves the vector empty, so a pin it did
+            // not delete stays.
+            for name in removed_names {
+                gone_names.insert(name);
+            }
+        }
+        for name in &names {
+            if !gone_names.contains(name) {
+                kept.push(crate::util::str_from_os_ref(name));
+            }
+        }
+        kept.sort();
+        kept.dedup();
+        removed.fetch_add(extra, Ordering::Relaxed);
+        if opts.verbose {
+            for (name, shown) in &verbose_names {
+                if gone_names.contains(name) {
+                    crate::util::HumanOutput::new(opts.json, true)
+                        .line(&format!("removed {}", crate::util::term_path(shown)));
+                }
+            }
+        }
+        prune_directorysizes(dir, &kept);
+        report_late(prog, dir, late_count);
+        return kept.len() as u64;
+    }
+    let snapshot: std::collections::HashSet<&std::ffi::OsStr> =
+        names.iter().map(|n| n.as_os_str()).collect();
+    let wipe_keep = |name: &std::ffi::OsStr| late(name) || !snapshot.contains(name);
+    let wipe_record = |rec: &std::ffi::OsStr| late_record(rec);
+    let (wf, wi) = match crate::drm::wipe_held(
+        &files_dir,
+        &info_dir,
+        &(crate::interrupt::requested as fn() -> bool),
+        &wipe_keep,
+        &wipe_record,
+    ) {
+        Some(pair) => pair,
+        None => crate::fastdelete::wipe_two_parallel(&files_dir, &info_dir, wipe_keep, wipe_record),
+    };
     match wf {
         Ok(w) => {
             if opts.verbose {

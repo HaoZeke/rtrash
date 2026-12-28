@@ -24,6 +24,8 @@ pub mod budget;
 pub mod catalog_cache;
 pub mod compat;
 pub mod config;
+#[cfg(unix)]
+pub mod drm;
 pub mod ds_store;
 pub mod du;
 pub mod du_dev;

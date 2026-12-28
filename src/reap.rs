@@ -2125,6 +2125,8 @@ fn run_inner(prog: &str, args: &[String]) -> i32 {
 pub(crate) struct Purged {
     left: (u64, u64),
     removed: bool,
+    /// Record unlinks that failed after a payload was removed.
+    errors: u64,
 }
 
 // A test supplies this instead of deleting. Absent in ordinary runs.
@@ -2144,6 +2146,7 @@ fn forced_purge() -> Option<Purged> {
         c.take().map(|(removed, bytes, inodes)| Purged {
             left: (bytes, inodes),
             removed,
+            errors: 0,
         })
     })
 }
@@ -2176,6 +2179,7 @@ pub(crate) fn purge_oldest(
     // On macOS a put lands in the Finder Trash, so purge that first.
     let mut left = need;
     let mut removed = false;
+    let mut errors = 0u64;
     if crate::finder::is_default(false) {
         let before = left;
         left = crate::finder::purge_oldest(prog, dev, left, dry_run, human);
@@ -2215,6 +2219,7 @@ pub(crate) fn purge_oldest(
             },
         );
         purged(dry_run, done.removed);
+        errors += done.errors;
         if !dry_run && done.removed > 0 {
             removed = true;
         }
@@ -2241,7 +2246,11 @@ pub(crate) fn purge_oldest(
             crate::space::query(measured).map_or(left, |s| target.need(&s))
         };
     }
-    Purged { left, removed }
+    Purged {
+        left,
+        removed,
+        errors,
+    }
 }
 
 /// The Windows side: the oldest items in the Recycle Bin of the drive
@@ -2273,6 +2282,7 @@ pub(crate) fn purge_oldest(
         return Purged {
             left: need,
             removed: false,
+            errors: 0,
         };
     };
     let drive =
@@ -2281,6 +2291,7 @@ pub(crate) fn purge_oldest(
         return Purged {
             left: need,
             removed: false,
+            errors: 0,
         };
     };
     let (n, bytes, files) = crate::win_recycle::purge_oldest_on(prog, &at, need, dry_run, human);
@@ -2302,6 +2313,7 @@ pub(crate) fn purge_oldest(
     Purged {
         left,
         removed: !dry_run && n > 0,
+        errors: 0,
     }
 }
 
@@ -2406,6 +2418,7 @@ pub(crate) fn free_until(
     let mut seen: Vec<u64> = Vec::new();
     let mut rows: Vec<String> = Vec::new();
     let mut still = 0u64;
+    let mut failed = 0u64;
     for root in roots {
         #[cfg(unix)]
         let dev = {
@@ -2439,6 +2452,7 @@ pub(crate) fn free_until(
         );
         // The purge already chose its items from the immediate readings.
         // Only this last check waits, and only after a removal.
+        failed += purged.errors;
         let left = if !dry_run && purged.removed && purged.left != (0, 0) {
             settle_free(root, floor, purged.left, settle_read, settle_pause)
         } else {
@@ -2470,7 +2484,7 @@ pub(crate) fn free_until(
     } else if rows.is_empty() && (verbose || dry_run) {
         eprintln!("{prog}: every trash file system has {spec} free; nothing to do");
     }
-    i32::from(still > 0)
+    i32::from(still > 0 || failed > 0)
 }
 
 /// Bytes on disk only the tree at `path` uses: what deleting it frees

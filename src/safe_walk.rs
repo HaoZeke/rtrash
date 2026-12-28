@@ -159,7 +159,21 @@ pub fn unlink_in(
     err_at: &Path,
     hook: &mut dyn UnlinkHook,
 ) -> io::Result<()> {
-    unix::unlink_in(parent, name, err_at, hook)
+    unix::unlink_in(parent, name, err_at, hook, None)
+}
+
+/// [`unlink_in`] that deletes only when `name` is still device `dev` and
+/// inode `ino`. A different inode, or a missing name, deletes nothing.
+#[cfg(unix)]
+pub fn unlink_in_if(
+    parent: std::os::fd::RawFd,
+    name: &OsStr,
+    err_at: &Path,
+    hook: &mut dyn UnlinkHook,
+    dev: u64,
+    ino: u64,
+) -> io::Result<()> {
+    unix::unlink_in(parent, name, err_at, hook, Some((dev, ino)))
 }
 
 /// Classify `path` the way `unlink_tree` does and unlink nothing.
@@ -168,6 +182,13 @@ pub fn unlink_in(
 #[cfg(unix)]
 pub fn check_tree(path: &Path) -> io::Result<()> {
     unix::check_tree(path)
+}
+
+/// [`check_tree`] for a name in a directory that is already open.
+/// The walk starts at `parent` and does not look `name` up by path.
+#[cfg(unix)]
+pub fn check_tree_at(parent: std::os::fd::RawFd, name: &OsStr, err_at: &Path) -> io::Result<()> {
+    unix::check_at(parent, name, err_at).map_err(unix::as_check)
 }
 
 // `mode_t` is `u16` on macOS and `st_dev` is not `u64` on every Unix.
@@ -1644,13 +1665,22 @@ mod unix {
         name: &OsStr,
         err_at: &Path,
         hook: &mut dyn UnlinkHook,
+        expect: Option<(u64, u64)>,
     ) -> io::Result<()> {
         let name_c = cstring_name(name)?;
         let st = match fstat_name(parent, &name_c) {
             Ok(st) => st,
-            Err(e) if missing(&e) => return Ok(()),
+            Err(e) if missing(&e) && expect.is_none() => return Ok(()),
+            Err(e) if missing(&e) => {
+                return Err(tagged(err_at, io::Error::other("it is no longer there")));
+            }
             Err(e) => return Err(tagged(err_at, e)),
         };
+        if let Some((dev, ino)) = expect {
+            if st.st_dev as u64 != dev || st.st_ino as u64 != ino {
+                return Err(tagged(err_at, io::Error::other("it is a different file")));
+            }
+        }
         let mut look = mount_look();
         let parent_st = fstat_fd(parent).map_err(|e| tagged(err_at, e))?;
         let parent_dev = parent_st.st_dev as u64;
@@ -1702,7 +1732,7 @@ mod unix {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
         let parent_fd = open_parent(parent).map_err(|e| tagged(path, e))?;
-        unlink_in(parent_fd.as_raw_fd(), name, path, hook)
+        unlink_in(parent_fd.as_raw_fd(), name, path, hook, None)
     }
 
     pub(super) fn check_tree(path: &Path) -> io::Result<()> {
@@ -1710,7 +1740,7 @@ mod unix {
     }
 
     /// Word a shared error as a check: a mount, or a change during the check.
-    fn as_check(err: io::Error) -> io::Error {
+    pub(super) fn as_check(err: io::Error) -> io::Error {
         let shown = err.to_string();
         let next = shown
             .replace(&format!(": {MOUNT_MSG}"), " is on another device or mount")
@@ -1720,6 +1750,39 @@ mod unix {
         } else {
             io::Error::new(err.kind(), next)
         }
+    }
+
+    pub(super) fn check_at(parent: RawFd, name: &OsStr, err_at: &Path) -> io::Result<()> {
+        let name_c = cstring_name(name)?;
+        let st = match fstat_name(parent, &name_c) {
+            Ok(st) => st,
+            Err(e) if missing(&e) => return Ok(()),
+            Err(e) => return Err(tagged(err_at, e)),
+        };
+        let mut look = mount_look();
+        let parent_st = fstat_fd(parent).map_err(|e| tagged(err_at, e))?;
+        let parent_dev = parent_st.st_dev as u64;
+        let parent_mnt = fd_mount(parent, &mut look).map_err(|e| tagged(err_at, e))?;
+        reject_foreign(parent, parent_dev, parent_mnt, &name_c, &st, &mut look)
+            .map_err(|e| tagged(err_at, e))?;
+        if !is_dir(id_of(&st)) {
+            return Ok(());
+        }
+        let Some(opened) =
+            open_dir_at(parent, &name_c, &st, &mut look).map_err(|e| tagged(err_at, e))?
+        else {
+            return Ok(());
+        };
+        let live = fstat_fd(opened.as_raw_fd()).map_err(|e| tagged(err_at, e))?;
+        if !same(&live, id_of(&st)) {
+            return Err(tagged(err_at, changed_err()));
+        }
+        let mnt = fd_mount(opened.as_raw_fd(), &mut look).map_err(|e| tagged(err_at, e))?;
+        if mnt != parent_mnt {
+            return Err(tagged(err_at, mount_err()));
+        }
+        classify(opened, name_c, &st, err_at, &mut look)?;
+        Ok(())
     }
 
     fn check_in(path: &Path) -> io::Result<()> {
@@ -1734,36 +1797,7 @@ mod unix {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
         let parent_fd = open_parent(parent).map_err(|e| tagged(path, e))?;
-        let fd = parent_fd.as_raw_fd();
-        let name_c = cstring_name(name)?;
-        let st = match fstat_name(fd, &name_c) {
-            Ok(st) => st,
-            Err(e) if missing(&e) => return Ok(()),
-            Err(e) => return Err(tagged(path, e)),
-        };
-        let mut look = mount_look();
-        let parent_st = fstat_fd(fd).map_err(|e| tagged(path, e))?;
-        let parent_dev = parent_st.st_dev as u64;
-        let parent_mnt = fd_mount(fd, &mut look).map_err(|e| tagged(path, e))?;
-        reject_foreign(fd, parent_dev, parent_mnt, &name_c, &st, &mut look)
-            .map_err(|e| tagged(path, e))?;
-        if !is_dir(id_of(&st)) {
-            return Ok(());
-        }
-        let Some(opened) = open_dir_at(fd, &name_c, &st, &mut look).map_err(|e| tagged(path, e))?
-        else {
-            return Ok(());
-        };
-        let live = fstat_fd(opened.as_raw_fd()).map_err(|e| tagged(path, e))?;
-        if !same(&live, id_of(&st)) {
-            return Err(tagged(path, changed_err()));
-        }
-        let mnt = fd_mount(opened.as_raw_fd(), &mut look).map_err(|e| tagged(path, e))?;
-        if mnt != parent_mnt {
-            return Err(tagged(path, mount_err()));
-        }
-        classify(opened, name_c, &st, path, &mut look)?;
-        Ok(())
+        check_at(parent_fd.as_raw_fd(), name, path)
     }
 }
 

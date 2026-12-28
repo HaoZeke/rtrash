@@ -56,6 +56,7 @@ impl Box_ {
             .env("RTRASH_MACOS_TRASH", "finder")
             .env("RTRASH_OSASCRIPT", self.root.join("osascript"))
             .env("XDG_STATE_HOME", self.root.join("state"))
+            .env_remove("RTRASH_DRM")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -82,6 +83,7 @@ impl Box_ {
             .env("RTRASH_MACOS_TRASH", "finder")
             .env("RTRASH_OSASCRIPT", self.root.join("osascript"))
             .env("XDG_STATE_HOME", self.root.join("state"))
+            .env_remove("RTRASH_DRM")
             .env_remove("RTRASH_MAX_PERMANENT")
             .env_remove("RTRASH_ALLOW_ROOTS")
             .envs(envs.iter().copied())
@@ -103,6 +105,7 @@ impl Box_ {
             .env("RTRASH_MACOS_TRASH", "finder")
             .env("RTRASH_OSASCRIPT", self.root.join("osascript"))
             .env("XDG_STATE_HOME", self.root.join("state"))
+            .env_remove("RTRASH_DRM")
             .env("RTRASH_NO_PERMANENT", "1")
             .env_remove("RTRASH_PRUNE")
             .stdin(Stdio::null());
@@ -310,6 +313,7 @@ fn a_pin_or_the_setting_keeps_the_freedesktop_trash() {
     .unwrap();
     let mut c = common::rtrash_real(common::Real::Finder);
     let o = c
+        .env_remove("RTRASH_DRM")
         .args(["list"])
         .env("HOME", &b.root)
         .env("XDG_DATA_HOME", b.root.join("xdg"))
@@ -467,6 +471,7 @@ fn volume_trashes_join_list_restore_rm_and_status() {
     fs::write(vt.join(".DS_Store"), ds_store::write(&[rec])).unwrap();
     let run = |args: &[&str]| {
         common::rtrash_real(common::Real::Finder)
+            .env_remove("RTRASH_DRM")
             .args(args)
             .current_dir(b.work())
             .env("HOME", &b.root)
@@ -1050,6 +1055,7 @@ fn empty_until_free_takes_finder_items() {
     let fs_spec = format!("{}:{}", 1u64 << 40, b.root.display());
     let run = |args: &[&str], spec: &str| {
         common::rtrash_real(common::Real::Finder)
+            .env_remove("RTRASH_DRM")
             .args(args)
             .env("HOME", &b.root)
             .env("XDG_DATA_HOME", b.root.join("xdg"))
@@ -1106,7 +1112,8 @@ fn a_budget_trims_the_finder_trash_after_put_and_low_space_warns() {
         let p = b.work().join(name);
         fs::write(&p, "z".repeat(20_000)).unwrap();
         let mut c = common::rtrash_real(common::Real::Finder);
-        c.arg("put")
+        c.env_remove("RTRASH_DRM")
+            .arg("put")
             .arg(&p)
             .current_dir(b.work())
             .env("HOME", &b.root)
@@ -1157,6 +1164,7 @@ fn a_finder_put_warns_past_the_warn_size() {
         let p = b.work().join(name);
         fs::write(&p, "z".repeat(20_000)).unwrap();
         common::rtrash_real(common::Real::Finder)
+            .env_remove("RTRASH_DRM")
             .arg("put")
             .arg(&p)
             .current_dir(b.work())
@@ -1916,7 +1924,8 @@ fn finder_rm_keeps_an_item_that_took_the_name_while_it_asked() {
     let o = b.run(&["put", "a.o"], "");
     assert!(o.status.success(), "{}", err(&o));
     let mut cmd = common::rtrash_real(common::Real::Finder);
-    cmd.args(["rm", "-i", "a.o"])
+    cmd.env_remove("RTRASH_DRM")
+        .args(["rm", "-i", "a.o"])
         .current_dir(b.work())
         .env("HOME", &b.root)
         .env("XDG_DATA_HOME", b.root.join("xdg"))
@@ -1950,7 +1959,8 @@ fn finder_rm_keeps_a_repository_that_took_the_name_while_it_asked() {
     let o = b.run(&["put", "rr"], "");
     assert!(o.status.success(), "{}", err(&o));
     let mut cmd = common::rtrash_real(common::Real::Finder);
-    cmd.args(["rm", "-i", "rr"])
+    cmd.env_remove("RTRASH_DRM")
+        .args(["rm", "-i", "rr"])
         .current_dir(b.work())
         .env("HOME", &b.root)
         .env("XDG_DATA_HOME", b.root.join("xdg"))
@@ -2111,7 +2121,8 @@ fn a_low_space_finder_put_names_risky_work_already_in_the_trash() {
     let plain = b.work().join("plain.bin");
     fs::write(&plain, "z".repeat(20_000)).unwrap();
     let mut c = common::rtrash_real(common::Real::Finder);
-    c.arg("put")
+    c.env_remove("RTRASH_DRM")
+        .arg("put")
         .arg(&plain)
         .current_dir(b.work())
         .env("HOME", &b.root)

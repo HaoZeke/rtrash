@@ -48,6 +48,14 @@ pub fn read(path: &Path) -> Vec<Point> {
 /// to its newer half once it passes [`CAP`]. Best effort.
 pub fn append(path: &Path, event: &str, bytes: u64, items: u64) {
     use std::io::Write;
+    let line = format!("{} {event} {bytes} {items}\n", crate::util::now_epoch());
+    // A held trash root writes through the descriptor taken before drm.
+    // A stopped trash writes nothing, including not by path.
+    #[cfg(unix)]
+    match crate::drm::append_owned_file(path, &line) {
+        Ok(true) | Err(_) => return,
+        Ok(false) => {}
+    }
     if fs::metadata(path).is_ok_and(|m| m.len() > CAP) {
         if let Ok(body) = fs::read_to_string(path) {
             let lines: Vec<&str> = body.lines().collect();
@@ -58,7 +66,6 @@ pub fn append(path: &Path, event: &str, bytes: u64, items: u64) {
     if let Some(dir) = path.parent() {
         let _ = fs::create_dir_all(dir);
     }
-    let line = format!("{} {event} {bytes} {items}\n", crate::util::now_epoch());
     if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(path) {
         let _ = f.write_all(line.as_bytes());
     }

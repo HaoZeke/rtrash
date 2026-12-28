@@ -71,7 +71,7 @@ fn quiet_broken_pipe() {
             .iter()
             .any(|e| msg.contains(e));
         if msg.starts_with("failed printing to std") && broken {
-            std::process::exit(if cfg!(unix) { 141 } else { 1 });
+            finish(if cfg!(unix) { 141 } else { 1 });
         }
         default(info);
     }));
@@ -94,7 +94,7 @@ fn main() {
     let joined;
     if argv0.starts_with("trash-") {
         if let Some(code) = rtrash::compat::print_completion(&argv0, rest) {
-            std::process::exit(code);
+            finish(code);
         }
         joined = rtrash::compat::join_values(rest);
         rest = &joined;
@@ -103,7 +103,7 @@ fn main() {
     // RTRASH_NO_PERMANENT stops the commands that delete for good before
     // they start; under them every removal still passes its gate.
     if let Some(code) = rtrash::permanent_guard::refuse_command(&argv0, rest) {
-        std::process::exit(code);
+        finish(code);
     }
 
     // One name for every message of this invocation, including a hold
@@ -169,5 +169,13 @@ fn main() {
             Some(_) => put::run(&prog, rest),
         },
     };
+    finish(code);
+}
+
+/// Leave the process. On Unix the quarantine directory is dropped first:
+/// `process::exit` does not run destructors, so an empty one would stay.
+fn finish(code: i32) -> ! {
+    #[cfg(unix)]
+    rtrash::drm::release();
     std::process::exit(code);
 }

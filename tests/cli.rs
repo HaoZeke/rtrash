@@ -14872,3 +14872,3903 @@ fn prompts_take_only_y_or_yes_even_from_a_pipe() {
     assert!(out.status.success(), "{}", stderr_of(&out));
     assert!(!sb.trash().join("files/a.o").exists());
 }
+
+// ---- opt-in mpifileutils drm (a fake `drm` on PATH; no real MPI) ----
+
+fn install_drm(sb: &Sandbox) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = sb.root.join("fakebin");
+    fs::create_dir_all(&bin).unwrap();
+    let body = r#"#!/bin/sh
+printf '%s\n' "$@" >> "$RTRASH_FAKE_LOG"
+case "$1" in --) ;; *) exit 91 ;; esac
+shift
+here=$(pwd -P) || exit 95
+case "$1" in
+    */*)
+        files=$(dirname -- "$1")
+        root=$(dirname -- "$files")
+        ;;
+    *)
+        files=$here
+        root=$(dirname -- "$here")
+        ;;
+esac
+case "$RTRASH_FAKE_DRM" in
+    fail) exit 3 ;;
+    keep) exit 0 ;;
+    swap)
+        mv -- "$root/info" "$root/info.real" || exit 92
+        ln -s -- "$RTRASH_FAKE_VICTIM" "$root/info" || exit 93
+        ;;
+    fileswap)
+        mv -- "$root/files" "$root/files.real" || exit 92
+        ln -s -- "$RTRASH_FAKE_VICTIM" "$root/files" || exit 93
+        exit 3
+        ;;
+    filesdir)
+        mv -- "$root/files" "$root/files.real" || exit 92
+        mv -- "$RTRASH_FAKE_VICTIM" "$root/files" || exit 93
+        exit 3
+        ;;
+    infodir)
+        rm -rf -- "$1" || exit 94
+        mv -- "$root/info" "$root/info.real" || exit 92
+        mv -- "$RTRASH_FAKE_VICTIM" "$root/info" || exit 93
+        exit 0
+        ;;
+    rootswap)
+        mv -- "$root" "$root.real" || exit 92
+        ln -s -- "$RTRASH_FAKE_VICTIM" "$root" || exit 93
+        exit 3
+        ;;
+    roothit)
+        sleep 0.3
+        if [ ! -L "$root" ]; then
+            mv -- "$root" "$root.real" || exit 92
+            ln -s -- "$RTRASH_FAKE_VICTIM" "$root" || exit 93
+        fi
+        rm -rf -- "$1"
+        exit 0
+        ;;
+    filehit)
+        mv -- "$root/files" "$root/files.real" || exit 92
+        ln -s -- "$RTRASH_FAKE_VICTIM" "$root/files" || exit 93
+        rm -rf -- "$1"
+        exit 0
+        ;;
+    namehit)
+        mv -- "$1" "$1.real" || exit 92
+        mv -- "$RTRASH_FAKE_VICTIM" "$1" || exit 93
+        exit 3
+        ;;
+    nameok)
+        mv -- "$1" "$1.real" || exit 92
+        mv -- "$RTRASH_FAKE_VICTIM" "$1" || exit 93
+        exit 0
+        ;;
+    renameonly)
+        mv -- "$1" "$1.real" || exit 92
+        exit 3
+        ;;
+    later)
+        mark="$RTRASH_FAKE_LOG.once"
+        if [ ! -f "$mark" ]; then
+            : > "$mark"
+            exit 1
+        fi
+        for n in box next; do
+            if [ "$n" != "$1" ] && [ -d "$files/$n" ]; then
+                dest="$files/$n.real"
+                if [ -n "$RTRASH_FAKE_OUT" ]; then
+                    mkdir -p -- "$RTRASH_FAKE_OUT" || exit 94
+                    dest="$RTRASH_FAKE_OUT/$n"
+                fi
+                mv -- "$files/$n" "$dest" || exit 92
+                mv -- "$RTRASH_FAKE_VICTIM" "$files/$n" || exit 93
+            fi
+        done
+        exit 1
+        ;;
+    parswap)
+        if [ -L "$root/files" ]; then
+            printf 'SECOND\n' >> "$RTRASH_FAKE_LOG"
+            rm -rf -- "$1"
+            exit 0
+        fi
+        mv -- "$root/files" "$root/files.real" || exit 92
+        ln -s -- "$RTRASH_FAKE_VICTIM" "$root/files" || exit 93
+        sleep 0.5
+        exit 3
+        ;;
+    aside)
+        for n in *; do
+            [ -d "$n" ] || continue
+            [ "$n" = "$1" ] && continue
+            case "$n" in *.real) continue ;; esac
+            mv -- "$n" "$n.real" || exit 92
+        done
+        rm -rf -- "$1"
+        exit 0
+        ;;
+    replant)
+        mark="$RTRASH_FAKE_LOG.replant"
+        if [ ! -f "$mark" ]; then
+            : > "$mark"
+            for n in *; do
+                [ -d "$n" ] || continue
+                [ "$n" = "$1" ] && continue
+                case "$n" in *.real) continue ;; esac
+                mv -- "$n" "$n.real" || exit 92
+                break
+            done
+            rm -rf -- "$1"
+            exit 0
+        fi
+        for saved in *.real; do
+            [ -d "$saved" ] || continue
+            base=${saved%.real}
+            if [ ! -e "$base" ]; then
+                mkdir -p -- "$base/sub" || exit 94
+                printf 'SECRET' > "$base/sub/a" || exit 94
+            fi
+        done
+        rm -rf -- "$1"
+        exit 0
+        ;;
+    ageswap)
+        for n in *; do
+            [ -d "$n" ] || continue
+            [ "$n" = "$1" ] && continue
+            case "$n" in *.real) continue ;; esac
+            mv -- "$n" "$n.real" || exit 92
+            mv -- "$RTRASH_FAKE_VICTIM" "$n" || exit 93
+            exit 1
+        done
+        exit 1
+        ;;
+    plantkept)
+        if [ "$1" = bbb ]; then
+            q="$root/.rtrash-q-$PPID-1"
+            mv -- "$files/kept" "$q/i$PPID-3" || exit 91
+        fi
+        exit 3
+        ;;
+    onebad)
+        if [ "$1" = bad ]; then
+            mv -- "$1" "$1.real" || exit 92
+            mv -- "$RTRASH_FAKE_VICTIM" "$1" || exit 93
+            exit 0
+        fi
+        rm -rf -- "$1"
+        exit 0
+        ;;
+    renameok)
+        mv -- "$1" "$1.saved" || exit 92
+        if [ -n "$RTRASH_FAKE_VICTIM" ] && [ -e "$RTRASH_FAKE_VICTIM" ]; then
+            mv -- "$RTRASH_FAKE_VICTIM" "$1" || exit 93
+            rm -rf -- "$1" || exit 94
+        fi
+        exit 0
+        ;;
+esac
+rm -rf -- "$1"
+"#;
+    let path = bin.join("drm");
+    fs::write(&path, body).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    bin
+}
+
+fn run_drm_stdin(
+    sb: &Sandbox,
+    args: &[&str],
+    extra: &[(&str, &str)],
+    stdin: Option<&str>,
+) -> Output {
+    let fake = install_drm(sb);
+    let path = match std::env::var("PATH") {
+        Ok(p) if !p.is_empty() => format!("{}:{p}", fake.display()),
+        _ => fake.display().to_string(),
+    };
+    let mut cmd = common::rtrash(&sb.root);
+    cmd.args(args)
+        .current_dir(sb.work())
+        .env("PATH", &path)
+        .env("RTRASH_FAKE_LOG", sb.root.join("drm.log"))
+        .env_remove("RTRASH_DRM")
+        .env_remove("RTRASH_FAKE_DRM");
+    for (k, v) in extra {
+        cmd.env(k, v);
+    }
+    let Some(text) = stdin else {
+        return cmd.output().expect("failed to run rtrash");
+    };
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().expect("failed to spawn rtrash");
+    {
+        let mut w = child.stdin.take().expect("stdin");
+        w.write_all(text.as_bytes()).unwrap();
+    }
+    child.wait_with_output().expect("failed to wait rtrash")
+}
+
+fn run_drm(sb: &Sandbox, args: &[&str], extra: &[(&str, &str)]) -> Output {
+    run_drm_stdin(sb, args, extra, None)
+}
+
+fn drm_log(sb: &Sandbox) -> Option<Vec<String>> {
+    fs::read_to_string(sb.root.join("drm.log"))
+        .ok()
+        .map(|text| text.lines().map(str::to_string).collect())
+}
+
+fn clear_drm_log(sb: &Sandbox) {
+    let _ = fs::remove_file(sb.root.join("drm.log"));
+}
+
+fn put_dir(sb: &Sandbox, name: &str) {
+    let dir = sb.work().join(name);
+    fs::create_dir_all(dir.join("sub")).unwrap();
+    fs::write(dir.join("sub/a"), b"a").unwrap();
+    fs::write(dir.join("sub/b"), b"b").unwrap();
+    let out = sb.run(&["put", "-r", "--", name]);
+    assert!(out.status.success(), "{}", stderr_of(&out));
+}
+
+fn trash_pin(sb: &Sandbox) -> String {
+    format!("--trash-dir={}", sb.trash().display())
+}
+
+fn drm_child(_sb: &Sandbox, name: &str) -> String {
+    name.to_string()
+}
+
+/// `--drm` runs `drm -- PATH` on a real directory payload and not on a file.
+#[test]
+fn drm_rm_passes_the_directory_after_a_double_dash() {
+    let sb = Sandbox::new("drm-rm");
+    let help = sb.run(&["rm", "--help"]);
+    assert!(stdout_of(&help).contains("--drm"), "{}", stdout_of(&help));
+    let help = sb.run(&["empty", "--help"]);
+    assert!(stdout_of(&help).contains("--drm"), "{}", stdout_of(&help));
+    let man = sb.run(&["man"]);
+    assert!(
+        stdout_of(&man).contains("RTRASH_DRM"),
+        "{}",
+        stdout_of(&man)
+    );
+
+    sb.touch("plain");
+    assert!(sb.run(&["put", "plain"]).status.success());
+    let pin = trash_pin(&sb);
+    let plain = sb.work().join("plain");
+    let out = run_drm(
+        &sb,
+        &["rm", &pin, "--drm", &plain.display().to_string()],
+        &[],
+    );
+    assert!(out.status.success(), "{}", stderr_of(&out));
+    assert!(drm_log(&sb).is_none(), "a file stays on the native deleter");
+    assert!(!sb.trash().join("files/plain").exists());
+
+    put_dir(&sb, "-tree name");
+    let out = run_drm(&sb, &["rm", &pin, "--drm", "--id=-tree name"], &[]);
+    assert!(out.status.success(), "{}", stderr_of(&out));
+    assert_eq!(
+        drm_log(&sb).unwrap(),
+        vec!["--".to_string(), drm_child(&sb, "-tree name")]
+    );
+    assert!(trash_names(&sb).is_empty());
+    assert!(!sb.trash().join("info/-tree name.trashinfo").exists());
+}
+
+/// An age cut and a full wipe both hand only the directory to drm.
+#[test]
+fn drm_empty_hands_directories_to_the_script_and_files_to_native() {
+    let sb = Sandbox::new("drm-empty");
+    put_dir(&sb, "big");
+    sb.touch("small");
+    assert!(sb.run(&["put", "small"]).status.success());
+    let pin = trash_pin(&sb);
+    let out = run_drm(&sb, &["empty", "--plain", "--drm", "0", &pin], &[]);
+    assert!(out.status.success(), "{}", stderr_of(&out));
+    let log = drm_log(&sb).unwrap();
+    assert_eq!(log, vec!["--".to_string(), drm_child(&sb, "big")]);
+    assert!(trash_names(&sb).is_empty(), "{:?}", trash_names(&sb));
+    assert!(fs::read_dir(sb.trash().join("info"))
+        .unwrap()
+        .next()
+        .is_none());
+
+    clear_drm_log(&sb);
+    put_dir(&sb, "wide");
+    sb.touch("note");
+    assert!(sb.run(&["put", "note"]).status.success());
+    let out = run_drm(&sb, &["empty", "--plain", "--all", "--drm", &pin], &[]);
+    assert!(out.status.success(), "{}", stderr_of(&out));
+    assert_eq!(
+        drm_log(&sb).unwrap(),
+        vec!["--".to_string(), drm_child(&sb, "wide")]
+    );
+    let left = trash_names(&sb);
+    assert!(left.is_empty(), "files left {left:?}\n{}", stderr_of(&out));
+}
+
+#[test]
+fn drm_failure_and_a_path_left_behind_fall_back() {
+    let sb = Sandbox::new("drm-fall");
+    put_dir(&sb, "t");
+    let pin = trash_pin(&sb);
+    let orig = sb.work().join("t");
+    let out = run_drm(
+        &sb,
+        &["rm", &pin, "--drm", &orig.display().to_string()],
+        &[("RTRASH_FAKE_DRM", "fail")],
+    );
+    assert!(out.status.success(), "{}", stderr_of(&out));
+    let err = stderr_of(&out);
+    assert!(err.contains("exit status 3"), "{err}");
+    assert!(err.contains("falling back"), "{err}");
+    assert!(drm_log(&sb).is_some());
+    assert!(!sb.trash().join("files/t").exists());
+    assert!(!sb.trash().join("info/t.trashinfo").exists());
+
+    clear_drm_log(&sb);
+    put_dir(&sb, "u");
+    let orig = sb.work().join("u");
+    let out = run_drm(
+        &sb,
+        &["rm", &pin, "--drm", &orig.display().to_string()],
+        &[("RTRASH_FAKE_DRM", "keep")],
+    );
+    assert!(out.status.success(), "{}", stderr_of(&out));
+    assert!(
+        stderr_of(&out).contains("still exists"),
+        "{}",
+        stderr_of(&out)
+    );
+    assert!(!sb.trash().join("files/u").exists());
+    assert!(!sb.trash().join("info/u.trashinfo").exists());
+}
+
+#[test]
+fn drm_stays_off_until_the_flag_or_rtrash_drm_asks() {
+    let sb = Sandbox::new("drm-ask");
+    put_dir(&sb, "a");
+    let pin = trash_pin(&sb);
+    let orig = sb.work().join("a");
+    let out = run_drm(&sb, &["rm", &pin, &orig.display().to_string()], &[]);
+    assert!(out.status.success(), "{}", stderr_of(&out));
+    assert!(drm_log(&sb).is_none(), "unset does not ask");
+    assert!(trash_names(&sb).is_empty());
+
+    put_dir(&sb, "b");
+    let orig = sb.work().join("b");
+    let out = run_drm(
+        &sb,
+        &["rm", &pin, &orig.display().to_string()],
+        &[("RTRASH_DRM", "always")],
+    );
+    assert!(out.status.success(), "{}", stderr_of(&out));
+    assert_eq!(
+        drm_log(&sb).unwrap(),
+        vec!["--".to_string(), drm_child(&sb, "b")]
+    );
+
+    clear_drm_log(&sb);
+    put_dir(&sb, "c");
+    let orig = sb.work().join("c");
+    let out = run_drm(
+        &sb,
+        &["rm", &pin, &orig.display().to_string()],
+        &[("RTRASH_DRM", "never")],
+    );
+    assert!(out.status.success(), "{}", stderr_of(&out));
+    assert!(drm_log(&sb).is_none(), "never stays native");
+
+    put_dir(&sb, "d");
+    let orig = sb.work().join("d");
+    let out = run_drm(
+        &sb,
+        &["rm", &pin, "--drm", &orig.display().to_string()],
+        &[("RTRASH_DRM", "never")],
+    );
+    assert!(out.status.success(), "{}", stderr_of(&out));
+    assert_eq!(drm_log(&sb).unwrap()[0], "--");
+
+    clear_drm_log(&sb);
+    put_dir(&sb, "e");
+    let orig = sb.work().join("e");
+    let out = run_drm(
+        &sb,
+        &["rm", &pin, &orig.display().to_string()],
+        &[("RTRASH_DRM", "auto")],
+    );
+    assert!(out.status.success(), "{}", stderr_of(&out));
+    assert!(
+        stderr_of(&out).contains("ignoring RTRASH_DRM"),
+        "{}",
+        stderr_of(&out)
+    );
+    assert!(drm_log(&sb).is_none(), "auto is not the old default");
+    assert!(trash_names(&sb).is_empty());
+
+    put_dir(&sb, "f");
+    clear_drm_log(&sb);
+    let orig = sb.work().join("f");
+    let out = run_drm(
+        &sb,
+        &["rm", &pin, "--drm", &orig.display().to_string()],
+        &[("RTRASH_DRM", "auto")],
+    );
+    assert!(out.status.success(), "{}", stderr_of(&out));
+    assert!(
+        !stderr_of(&out).contains("ignoring RTRASH_DRM"),
+        "{}",
+        stderr_of(&out)
+    );
+    assert_eq!(drm_log(&sb).unwrap()[0], "--");
+}
+
+#[test]
+fn drm_does_not_run_when_the_answer_is_no_or_the_cap_refuses() {
+    let sb = Sandbox::new("drm-gate");
+    put_dir(&sb, "kept");
+    let pin = trash_pin(&sb);
+    let out = run_drm_stdin(&sb, &["empty", "-i", "--drm", &pin], &[], Some("n\n"));
+    assert!(
+        stderr_of(&out).contains("Proceed? (y/N) "),
+        "{}",
+        stderr_of(&out)
+    );
+    assert!(sb.trash().join("files/kept").exists());
+    assert!(drm_log(&sb).is_none(), "a no does not call drm");
+
+    let orig = sb.work().join("kept");
+    let out = run_drm_stdin(
+        &sb,
+        &["rm", &pin, "-i", "--drm", &orig.display().to_string()],
+        &[],
+        Some("n\n"),
+    );
+    assert!(
+        stderr_of(&out).contains("nothing removed"),
+        "{}",
+        stderr_of(&out)
+    );
+    assert!(sb.trash().join("files/kept").exists());
+    assert!(drm_log(&sb).is_none());
+
+    let out = run_drm(
+        &sb,
+        &[
+            "rm",
+            &pin,
+            "--drm",
+            "--max-count=0",
+            &orig.display().to_string(),
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(2), "{}", stderr_of(&out));
+    assert!(sb.trash().join("files/kept").exists());
+    assert!(drm_log(&sb).is_none(), "a refused cap deletes nothing");
+
+    let out = run_drm(
+        &sb,
+        &["rm", &pin, "--drm", &orig.display().to_string()],
+        &[("RTRASH_NO_PERMANENT", "1")],
+    );
+    assert_eq!(out.status.code(), Some(2), "{}", stderr_of(&out));
+    assert!(
+        stderr_of(&out).contains("RTRASH_NO_PERMANENT"),
+        "{}",
+        stderr_of(&out)
+    );
+    assert!(sb.trash().join("files/kept").exists());
+    assert!(drm_log(&sb).is_none());
+
+    let out = run_drm(&sb, &["empty", "--plain", "-n", "--drm", &pin], &[]);
+    assert!(out.status.success(), "{}", stderr_of(&out));
+    assert!(sb.trash().join("files/kept").exists());
+    assert!(drm_log(&sb).is_none(), "a dry run does not call drm");
+}
+
+#[test]
+fn drm_does_not_take_a_symlink_or_a_restore() {
+    let sb = Sandbox::new("drm-safe");
+    let outside = sb.root.join("precious");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("keep"), b"k").unwrap();
+    std::os::unix::fs::symlink(&outside, sb.work().join("ln")).unwrap();
+    assert!(sb.run(&["put", "ln"]).status.success());
+    let pin = trash_pin(&sb);
+    let orig = sb.work().join("ln");
+    let out = run_drm(
+        &sb,
+        &["rm", &pin, "--drm", &orig.display().to_string()],
+        &[],
+    );
+    assert!(out.status.success(), "{}", stderr_of(&out));
+    assert!(outside.join("keep").exists(), "the link target stays");
+    assert!(drm_log(&sb).is_none(), "a symlink is not given to drm");
+
+    sb.touch("x");
+    assert!(sb.run(&["put", "x"]).status.success());
+    fs::create_dir(sb.work().join("x")).unwrap();
+    fs::write(sb.work().join("x/inner"), b"blocker").unwrap();
+    let out = run_drm(
+        &sb,
+        &["restore", &pin, "-f", "x"],
+        &[("RTRASH_DRM", "always")],
+    );
+    assert!(out.status.success(), "{}", stderr_of(&out));
+    assert_eq!(fs::read(sb.work().join("x")).unwrap(), b"payload");
+    assert!(drm_log(&sb).is_none(), "restore does not ask drm");
+}
+
+/// A fifo must be removed.
+/// The held open is `O_PATH` on Linux, so it does not block.
+/// On macOS and FreeBSD the same open is non-blocking.
+#[test]
+fn drm_rm_removes_a_fifo() {
+    let sb = Sandbox::new("drm-fifo");
+    let fifo = sb.work().join("pipe");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .expect("mkfifo");
+    assert!(made.success(), "mkfifo");
+    assert!(sb.run(&["put", "pipe"]).status.success());
+    let pin = trash_pin(&sb);
+    let out = run_drm(&sb, &["rm", "-f", "--drm", &pin, "--id=pipe"], &[]);
+    let err = stderr_of(&out);
+    assert!(out.status.success(), "{err}");
+    assert!(drm_log(&sb).is_none(), "a fifo is not given to drm: {err}");
+    assert!(!sb.trash().join("files/pipe").exists(), "{err}");
+    assert!(!sb.trash().join("info/pipe.trashinfo").is_file(), "{err}");
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn put_in_use_refuse_does_not_call_drm() {
+    let sb = Sandbox::new("drm-in-use");
+    let held = sb.touch("held.log");
+    let child = Holder::open(&held);
+    let pin = trash_pin(&sb);
+    let out = run_drm(
+        &sb,
+        &["put", &pin, "--in-use=refuse", "held.log"],
+        &[("RTRASH_DRM", "always")],
+    );
+    assert_eq!(out.status.code(), Some(1), "{}", stderr_of(&out));
+    let err = stderr_of(&out);
+    assert!(
+        err.contains("in use by pid") && err.contains(&child.pid().to_string()),
+        "{err}"
+    );
+    assert!(held.exists());
+    assert!(drm_log(&sb).is_none(), "put --in-use does not call drm");
+}
+
+#[test]
+fn a_missing_drm_falls_back_to_the_native_deleter() {
+    let sb = Sandbox::new("drm-miss");
+    put_dir(&sb, "t");
+    let pin = trash_pin(&sb);
+    let out = run_drm(
+        &sb,
+        &[
+            "rm",
+            &pin,
+            "--drm",
+            &sb.work().join("t").display().to_string(),
+        ],
+        &[("PATH", "/usr/bin:/bin")],
+    );
+    assert!(out.status.success(), "{}", stderr_of(&out));
+    let err = stderr_of(&out);
+    assert!(err.contains("drm is not on PATH"), "{err}");
+    assert!(drm_log(&sb).is_none());
+    assert!(!sb.trash().join("files/t").exists());
+    assert!(!sb.trash().join("info/t.trashinfo").exists());
+}
+
+/// A directory payload that holds a bind mount is not passed to drm.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn drm_does_not_take_a_directory_that_holds_a_bind_mount() {
+    if !as_root(&["true"]) {
+        common::skip("sudo unavailable; skipping");
+        return;
+    }
+    let _global = global_state();
+    let sb = Sandbox::new("drm-bind");
+    put_dir(&sb, "crossed");
+    put_dir(&sb, "clean");
+    let src = sb.root.join("kept-bytes");
+    fs::write(&src, b"kept-bytes").unwrap();
+    let bound = sb.trash().join("files/crossed/sub/a");
+    let mounted = as_root(&[
+        "mount",
+        "--bind",
+        src.to_str().unwrap(),
+        bound.to_str().unwrap(),
+    ]);
+    if !mounted {
+        common::skip("bind mount unavailable");
+        return;
+    }
+    let _mount = Binds(vec![bound.clone()]);
+    let pin = trash_pin(&sb);
+    let out = run_drm(&sb, &["empty", "--plain", "--all", "--drm", &pin], &[]);
+    let err = stderr_of(&out);
+    assert!(err.contains("not handing"), "{err}");
+    assert!(err.contains("another device or mount"), "{err}");
+    assert!(
+        !out.status.success(),
+        "status {:?}; crossed exists {}; bound exists {}\n{err}",
+        out.status.code(),
+        sb.trash().join("files/crossed").exists(),
+        bound.exists()
+    );
+    assert_eq!(
+        drm_log(&sb).unwrap(),
+        vec!["--".to_string(), drm_child(&sb, "clean")]
+    );
+    assert_eq!(fs::read(&src).unwrap(), b"kept-bytes");
+    assert_eq!(fs::read(&bound).unwrap(), b"kept-bytes");
+    assert!(sb.trash().join("files/crossed").is_dir());
+    assert!(sb.trash().join("info/crossed.trashinfo").is_file());
+    assert!(!sb.trash().join("files/clean").exists());
+    assert!(!sb.trash().join("info/clean.trashinfo").exists());
+}
+
+/// A payload that holds a directory this user cannot list is not passed to drm.
+#[test]
+fn drm_does_not_take_a_payload_that_holds_an_unlistable_directory() {
+    if unsafe { libc::geteuid() } == 0 {
+        common::skip("root can list mode 0311");
+        return;
+    }
+    let sb = Sandbox::new("drm-unlist");
+    put_dir(&sb, "hid");
+    let inner = sb.trash().join("files/hid/sub");
+    struct OpenUp(PathBuf);
+    impl Drop for OpenUp {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+        }
+    }
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&inner, fs::Permissions::from_mode(0o311)).unwrap();
+    }
+    let _open = OpenUp(inner);
+    let pin = trash_pin(&sb);
+    let out = run_drm(&sb, &["rm", "-f", &pin, "--drm", "--id=hid"], &[]);
+    let err = stderr_of(&out);
+    assert!(out.status.success(), "{err}");
+    assert!(err.contains("not handing"), "{err}");
+    let log = drm_log(&sb).unwrap_or_default();
+    assert!(
+        log.iter().all(|line| !line.contains("hid")),
+        "unlistable payload was handed to drm: {log:?}\n{err}"
+    );
+    assert!(!sb.trash().join("files/hid").exists(), "{err}");
+    assert!(!sb.trash().join("info/hid.trashinfo").exists(), "{err}");
+}
+
+/// `-n` lists a directory and does not run drm.
+#[test]
+fn drm_dry_run_never_spawns() {
+    let sb = Sandbox::new("drm-dry");
+    put_dir(&sb, "dry");
+    let pin = trash_pin(&sb);
+    let orig = sb.work().join("dry");
+    let out = run_drm(
+        &sb,
+        &["rm", "-n", "--drm", &pin, &orig.display().to_string()],
+        &[],
+    );
+    assert!(out.status.success(), "{}", stderr_of(&out));
+    assert!(drm_log(&sb).is_none(), "{}", stderr_of(&out));
+    assert!(sb.trash().join("files/dry/sub/a").is_file());
+    assert!(sb.trash().join("info/dry.trashinfo").is_file());
+
+    let out = run_drm(
+        &sb,
+        &["empty", "-n", "--plain", "--all", "--drm", &pin],
+        &[],
+    );
+    assert!(out.status.success(), "{}", stderr_of(&out));
+    assert!(drm_log(&sb).is_none(), "{}", stderr_of(&out));
+    assert!(sb.trash().join("files/dry/sub/a").is_file());
+    assert!(sb.trash().join("info/dry.trashinfo").is_file());
+}
+
+/// `--refuse-in-use` keeps a held directory off drm.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn drm_refuse_in_use_does_not_hand_a_held_tree_to_drm() {
+    let sb = Sandbox::new("drm-held");
+    put_dir(&sb, "held");
+    let pin = trash_pin(&sb);
+    let orig = sb.work().join("held");
+    let file = sb.trash().join("files/held/sub/a");
+    let sibling = sb.trash().join("files/held/sub/b");
+    let _hold = Holder::open(&file);
+    let shown = orig.display().to_string();
+    let rm_n = [
+        "rm",
+        "-n",
+        "--refuse-in-use",
+        "--drm",
+        pin.as_str(),
+        shown.as_str(),
+    ];
+    let rm = [
+        "rm",
+        "--refuse-in-use",
+        "--drm",
+        pin.as_str(),
+        shown.as_str(),
+    ];
+    let empty_n = [
+        "empty",
+        "-n",
+        "--plain",
+        "--all",
+        "--refuse-in-use",
+        "--drm",
+        pin.as_str(),
+    ];
+    let empty = [
+        "empty",
+        "--plain",
+        "--all",
+        "--refuse-in-use",
+        "--drm",
+        pin.as_str(),
+    ];
+    let runs = [&rm_n[..], &rm[..], &empty_n[..], &empty[..]];
+    for args in runs {
+        clear_drm_log(&sb);
+        let out = run_drm(&sb, args, &[]);
+        let err = stderr_of(&out);
+        assert!(!out.status.success(), "{args:?}\n{err}");
+        assert!(drm_log(&sb).is_none(), "{args:?}\n{err}");
+        assert!(err.contains("in use"), "{args:?}\n{err}");
+        assert_eq!(fs::read(&file).unwrap(), b"a", "{args:?}\n{err}");
+        assert_eq!(fs::read(&sibling).unwrap(), b"b", "{args:?}\n{err}");
+        assert!(sb.trash().join("info/held.trashinfo").is_file(), "{args:?}");
+    }
+}
+
+fn swapped_box(tag: &str) -> (Sandbox, PathBuf) {
+    let sb = Sandbox::new(tag);
+    put_dir(&sb, "box");
+    let victim = sb.root.join("victim");
+    fs::create_dir(&victim).unwrap();
+    fs::write(victim.join("box.trashinfo"), b"outside-record").unwrap();
+    fs::write(victim.join("other"), b"outside-other").unwrap();
+    (sb, victim)
+}
+
+fn assert_swap_refused(sb: &Sandbox, victim: &Path, out: &Output) {
+    let err = stderr_of(out);
+    match fs::read(victim.join("box.trashinfo")) {
+        Ok(bytes) => assert_eq!(bytes.as_slice(), b"outside-record", "{err}"),
+        Err(e) => panic!("status {:?}: {e}\n{err}", out.status.code()),
+    }
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(!err.contains("cannot lock trash"), "{err}");
+    assert_eq!(
+        fs::read(victim.join("other")).unwrap(),
+        b"outside-other",
+        "{err}"
+    );
+    assert!(!sb.trash().join("files/box").exists(), "{err}");
+    assert!(
+        sb.trash().join("info.real/box.trashinfo").is_file(),
+        "{err}"
+    );
+    let log = drm_log(sb).unwrap();
+    assert!(
+        log.iter().any(|line| line.contains("box")),
+        "{log:?}\n{err}"
+    );
+}
+
+fn run_swap(sb: &Sandbox, victim: &Path, args: &[&str]) -> Output {
+    run_drm(
+        sb,
+        args,
+        &[
+            ("RTRASH_FAKE_DRM", "swap"),
+            ("RTRASH_FAKE_VICTIM", victim.to_str().unwrap()),
+        ],
+    )
+}
+
+#[test]
+fn drm_does_not_unlink_a_record_through_a_swapped_info_directory() {
+    let (sb, victim) = swapped_box("drm-swap");
+    let pin = trash_pin(&sb);
+    let out = run_swap(&sb, &victim, &["empty", "--plain", "--all", "--drm", &pin]);
+    assert_swap_refused(&sb, &victim, &out);
+}
+
+#[test]
+fn drm_rm_does_not_unlink_a_record_through_a_swapped_info_directory() {
+    let (sb, victim) = swapped_box("drm-swap-rm");
+    let pin = trash_pin(&sb);
+    let out = run_swap(&sb, &victim, &["rm", "--drm", &pin, "--id=box"]);
+    assert_swap_refused(&sb, &victim, &out);
+}
+
+#[test]
+fn drm_age_empty_does_not_unlink_a_record_through_a_swapped_info_directory() {
+    let (sb, victim) = swapped_box("drm-swap-age");
+    let pin = trash_pin(&sb);
+    let out = run_swap(&sb, &victim, &["empty", "--plain", "--drm", "0", &pin]);
+    assert_swap_refused(&sb, &victim, &out);
+}
+
+#[test]
+fn drm_path_empty_does_not_unlink_a_record_through_a_swapped_info_directory() {
+    let (sb, victim) = swapped_box("drm-swap-path");
+    let pin = trash_pin(&sb);
+    let orig = sb.work().join("box");
+    let out = run_swap(
+        &sb,
+        &victim,
+        &[
+            "empty",
+            "--plain",
+            "--drm",
+            &pin,
+            "--",
+            &orig.display().to_string(),
+        ],
+    );
+    assert_swap_refused(&sb, &victim, &out);
+}
+
+#[test]
+fn drm_max_size_empty_does_not_unlink_a_record_through_a_swapped_info_directory() {
+    let (sb, victim) = swapped_box("drm-swap-size");
+    let pin = trash_pin(&sb);
+    let out = run_swap(
+        &sb,
+        &victim,
+        &["empty", "--plain", "--drm", "--max-size=1", &pin],
+    );
+    assert_swap_refused(&sb, &victim, &out);
+    let err = stderr_of(&out);
+    let line = err
+        .lines()
+        .find(|l| l.contains("cannot remove"))
+        .unwrap_or_else(|| panic!("no cannot-remove line\n{err}"));
+    assert!(line.contains("box.trashinfo"), "{line}");
+}
+
+fn assert_files_swap_refused(sb: &Sandbox, victim: &Path, out: &Output) {
+    let err = stderr_of(out);
+    match fs::read(victim.join("box/sub/a")) {
+        Ok(bytes) => assert_eq!(bytes.as_slice(), b"outside-payload", "{err}"),
+        Err(e) => panic!("status {:?}: {e}\n{err}", out.status.code()),
+    }
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("changed while drm ran"), "{err}");
+    assert_eq!(
+        fs::read(victim.join("other")).unwrap(),
+        b"outside-other",
+        "{err}"
+    );
+    assert_eq!(
+        fs::read(sb.trash().join("files.real/box/sub/a")).unwrap(),
+        b"a",
+        "{err}"
+    );
+    assert!(sb.trash().join("info/box.trashinfo").is_file(), "{err}");
+    let log = drm_log(sb).unwrap();
+    assert!(
+        log.iter().any(|line| line.contains("box")),
+        "{log:?}\n{err}"
+    );
+}
+
+fn planted_files(tag: &str) -> (Sandbox, PathBuf) {
+    let sb = Sandbox::new(tag);
+    put_dir(&sb, "box");
+    let victim = sb.root.join("victim");
+    fs::create_dir_all(victim.join("box/sub")).unwrap();
+    fs::write(victim.join("box/sub/a"), b"outside-payload").unwrap();
+    fs::write(victim.join("other"), b"outside-other").unwrap();
+    (sb, victim)
+}
+
+fn run_fileswap(sb: &Sandbox, victim: &Path, args: &[&str]) -> Output {
+    run_drm(
+        sb,
+        args,
+        &[
+            ("RTRASH_FAKE_DRM", "fileswap"),
+            ("RTRASH_FAKE_VICTIM", victim.to_str().unwrap()),
+        ],
+    )
+}
+
+#[test]
+fn drm_rm_does_not_delete_through_a_swapped_files_directory() {
+    let (sb, victim) = planted_files("drm-files-rm");
+    let pin = trash_pin(&sb);
+    let out = run_fileswap(&sb, &victim, &["rm", "--drm", &pin, "--id=box"]);
+    assert_files_swap_refused(&sb, &victim, &out);
+}
+
+#[test]
+fn drm_age_empty_does_not_delete_through_a_swapped_files_directory() {
+    let (sb, victim) = planted_files("drm-files-age");
+    let pin = trash_pin(&sb);
+    let out = run_fileswap(&sb, &victim, &["empty", "--plain", "--drm", "0", &pin]);
+    assert_files_swap_refused(&sb, &victim, &out);
+}
+
+#[test]
+fn drm_path_empty_does_not_delete_through_a_swapped_files_directory() {
+    let (sb, victim) = planted_files("drm-files-path");
+    let pin = trash_pin(&sb);
+    let orig = sb.work().join("box");
+    let out = run_fileswap(
+        &sb,
+        &victim,
+        &[
+            "empty",
+            "--plain",
+            "--drm",
+            &pin,
+            "--",
+            &orig.display().to_string(),
+        ],
+    );
+    assert_files_swap_refused(&sb, &victim, &out);
+}
+
+#[test]
+fn drm_max_size_empty_does_not_delete_through_a_swapped_files_directory() {
+    let (sb, victim) = planted_files("drm-files-size");
+    let pin = trash_pin(&sb);
+    let out = run_fileswap(
+        &sb,
+        &victim,
+        &["empty", "--plain", "--drm", "--max-size=1", &pin],
+    );
+    assert_files_swap_refused(&sb, &victim, &out);
+}
+
+/// `files/` replaced by a real directory is not wiped, on a full empty,
+/// on rm, or on an age empty.
+fn assert_files_dir_refused(sb: &Sandbox, out: &Output) {
+    let err = stderr_of(out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("changed while drm ran"), "{err}");
+    assert!(err.contains("different directory"), "{err}");
+    assert_eq!(
+        fs::read(sb.trash().join("files/box/sub/a")).unwrap(),
+        b"outside-payload",
+        "{err}"
+    );
+    assert_eq!(
+        fs::read(sb.trash().join("files/other")).unwrap(),
+        b"outside-other",
+        "{err}"
+    );
+    assert_eq!(
+        fs::read(sb.trash().join("files.real/box/sub/a")).unwrap(),
+        b"a",
+        "{err}"
+    );
+    assert!(sb.trash().join("info/box.trashinfo").is_file(), "{err}");
+}
+
+fn run_mode(sb: &Sandbox, victim: &Path, mode: &str, args: &[&str]) -> Output {
+    run_drm(
+        sb,
+        args,
+        &[
+            ("RTRASH_FAKE_DRM", mode),
+            ("RTRASH_FAKE_VICTIM", victim.to_str().unwrap()),
+        ],
+    )
+}
+
+#[test]
+fn drm_full_empty_does_not_wipe_a_real_directory_swapped_onto_files() {
+    let (sb, victim) = planted_files("drm-filesdir-all");
+    let pin = trash_pin(&sb);
+    let out = run_mode(
+        &sb,
+        &victim,
+        "filesdir",
+        &["empty", "--plain", "--all", "--drm", &pin],
+    );
+    assert_files_dir_refused(&sb, &out);
+}
+
+#[test]
+fn drm_rm_does_not_delete_through_a_real_directory_swapped_onto_files() {
+    let (sb, victim) = planted_files("drm-filesdir-rm");
+    let pin = trash_pin(&sb);
+    let out = run_mode(&sb, &victim, "filesdir", &["rm", "--drm", &pin, "--id=box"]);
+    assert_files_dir_refused(&sb, &out);
+}
+
+#[test]
+fn drm_age_empty_does_not_delete_through_a_real_directory_swapped_onto_files() {
+    let (sb, victim) = planted_files("drm-filesdir-age");
+    let pin = trash_pin(&sb);
+    let out = run_mode(
+        &sb,
+        &victim,
+        "filesdir",
+        &["empty", "--plain", "--drm", "0", &pin],
+    );
+    assert_files_dir_refused(&sb, &out);
+}
+
+/// `info/` replaced by a real directory is not unlinked through, and the
+/// real record stays beside it.
+fn assert_info_dir_refused(sb: &Sandbox, out: &Output) {
+    let err = stderr_of(out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("changed while drm ran"), "{err}");
+    assert!(err.contains("box.trashinfo"), "{err}");
+    assert_eq!(
+        fs::read(sb.trash().join("info/box.trashinfo")).unwrap(),
+        b"outside-record",
+        "{err}"
+    );
+    assert_eq!(
+        fs::read(sb.trash().join("info/other")).unwrap(),
+        b"outside-other",
+        "{err}"
+    );
+    let real = fs::read(sb.trash().join("info.real/box.trashinfo")).unwrap();
+    let text = String::from_utf8_lossy(&real);
+    assert!(text.contains("Trash Info"), "{err}\n{text}");
+    assert!(!sb.trash().join("files/box").exists(), "{err}");
+}
+
+fn planted_info(tag: &str) -> (Sandbox, PathBuf) {
+    let sb = Sandbox::new(tag);
+    put_dir(&sb, "box");
+    let victim = sb.root.join("victim");
+    fs::create_dir(&victim).unwrap();
+    fs::write(victim.join("box.trashinfo"), b"outside-record").unwrap();
+    fs::write(victim.join("other"), b"outside-other").unwrap();
+    (sb, victim)
+}
+
+#[test]
+fn drm_rm_does_not_unlink_through_a_real_directory_swapped_onto_info() {
+    let (sb, victim) = planted_info("drm-infodir-rm");
+    let pin = trash_pin(&sb);
+    let out = run_mode(&sb, &victim, "infodir", &["rm", "--drm", &pin, "--id=box"]);
+    assert_info_dir_refused(&sb, &out);
+}
+
+#[test]
+fn drm_age_empty_does_not_unlink_through_a_real_directory_swapped_onto_info() {
+    let (sb, victim) = planted_info("drm-infodir-age");
+    let pin = trash_pin(&sb);
+    let out = run_mode(
+        &sb,
+        &victim,
+        "infodir",
+        &["empty", "--plain", "--drm", "0", &pin],
+    );
+    assert_info_dir_refused(&sb, &out);
+}
+
+#[test]
+fn drm_full_empty_does_not_unlink_through_a_real_directory_swapped_onto_info() {
+    let (sb, victim) = planted_info("drm-infodir-all");
+    let pin = trash_pin(&sb);
+    let out = run_mode(
+        &sb,
+        &victim,
+        "infodir",
+        &["empty", "--plain", "--all", "--drm", &pin],
+    );
+    assert_info_dir_refused(&sb, &out);
+}
+
+/// The trash directory itself renamed, with the old path pointed at a
+/// victim, stops the command. The original payload stays in the renamed
+/// directory and the victim is left alone.
+#[test]
+fn drm_follows_the_held_trash_when_the_root_is_renamed_over_a_victim() {
+    let sb = Sandbox::new("drm-rootswap");
+    put_dir(&sb, "box");
+    let victim = sb.root.join("victim");
+    fs::create_dir_all(victim.join("files/box/sub")).unwrap();
+    fs::create_dir_all(victim.join("info")).unwrap();
+    fs::write(victim.join("files/box/sub/a"), b"outside-payload").unwrap();
+    fs::write(victim.join("files/other"), b"outside-other").unwrap();
+    fs::write(victim.join("info/box.trashinfo"), b"outside-record").unwrap();
+    let pin = trash_pin(&sb);
+    let out = run_mode(
+        &sb,
+        &victim,
+        "rootswap",
+        &["empty", "--plain", "--all", "--drm", &pin],
+    );
+    let err = stderr_of(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("changed while drm ran"), "{err}");
+    assert_eq!(
+        fs::read(victim.join("files/box/sub/a")).unwrap(),
+        b"outside-payload",
+        "{err}"
+    );
+    assert_eq!(
+        fs::read(victim.join("info/box.trashinfo")).unwrap(),
+        b"outside-record",
+        "{err}"
+    );
+    for name in [
+        "rtrash-history",
+        "rtrash-total",
+        ".rtrash.lock",
+        "directorysizes",
+    ] {
+        assert!(
+            !victim.join(name).exists(),
+            "{name} landed on the victim\n{err}"
+        );
+    }
+    let real = sb.trash().with_extension("real");
+    let box_path = real.join("files/box/sub/a");
+    assert_eq!(fs::read(&box_path).unwrap(), b"a", "{err}");
+}
+
+/// Two directory payloads emptied by age cannot both pass a check and
+/// then have the second drm follow a `files/` the first swapped.
+#[test]
+fn drm_parallel_age_empty_does_not_spawn_on_a_swapped_files_directory() {
+    let sb = Sandbox::new("drm-parswap");
+    put_dir(&sb, "box");
+    put_dir(&sb, "next");
+    let victim = sb.root.join("victim");
+    fs::create_dir_all(victim.join("box/sub")).unwrap();
+    fs::create_dir_all(victim.join("next/sub")).unwrap();
+    fs::write(victim.join("box/sub/a"), b"outside-box").unwrap();
+    fs::write(victim.join("next/sub/a"), b"outside-next").unwrap();
+    fs::write(victim.join("marker"), b"stay").unwrap();
+    let pin = trash_pin(&sb);
+    let out = run_drm(
+        &sb,
+        &["empty", "--plain", "--drm", "0", &pin],
+        &[
+            ("RTRASH_FAKE_DRM", "parswap"),
+            ("RTRASH_FAKE_VICTIM", victim.to_str().unwrap()),
+            ("RAYON_NUM_THREADS", "4"),
+        ],
+    );
+    let err = stderr_of(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("changed while drm ran"), "{err}");
+    let log = drm_log(&sb).unwrap_or_default();
+    assert_eq!(
+        log.iter().filter(|line| line.as_str() == "--").count(),
+        1,
+        "drm was spawned more than once: {log:?}\n{err}"
+    );
+    assert!(
+        log.iter().all(|line| line != "SECOND"),
+        "a second drm ran after files/ was swapped: {log:?}\n{err}"
+    );
+    assert_eq!(
+        fs::read(victim.join("box/sub/a")).unwrap(),
+        b"outside-box",
+        "{err}"
+    );
+    assert_eq!(
+        fs::read(victim.join("next/sub/a")).unwrap(),
+        b"outside-next",
+        "{err}"
+    );
+    assert_eq!(fs::read(victim.join("marker")).unwrap(), b"stay", "{err}");
+    assert_eq!(
+        fs::read(sb.trash().join("files.real/box/sub/a")).unwrap(),
+        b"a",
+        "{err}"
+    );
+    assert_eq!(
+        fs::read(sb.trash().join("files.real/next/sub/a")).unwrap(),
+        b"a",
+        "{err}"
+    );
+}
+
+fn planted_two(tag: &str) -> (Sandbox, PathBuf) {
+    let sb = Sandbox::new(tag);
+    put_dir(&sb, "box");
+    put_dir(&sb, "next");
+    let victim = sb.root.join("victim");
+    fs::create_dir_all(victim.join("files/box/sub")).unwrap();
+    fs::create_dir_all(victim.join("files/next/sub")).unwrap();
+    fs::write(victim.join("files/box/sub/a"), b"outside-box").unwrap();
+    fs::write(victim.join("files/next/sub/a"), b"outside-next").unwrap();
+    fs::write(victim.join("marker"), b"stay").unwrap();
+    for name in ["rtrash-history", "rtrash-total", "directorysizes"] {
+        fs::write(victim.join(name), b"CANARY").unwrap();
+    }
+    (sb, victim)
+}
+
+fn assert_root_hit_stopped(sb: &Sandbox, victim: &Path, out: &Output) {
+    let err = stderr_of(out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("changed while drm ran"), "{err}");
+    assert!(!err.contains("cannot lock trash"), "{err}");
+    assert_eq!(
+        fs::read(victim.join("files/box/sub/a")).unwrap(),
+        b"outside-box",
+        "{err}"
+    );
+    assert_eq!(
+        fs::read(victim.join("files/next/sub/a")).unwrap(),
+        b"outside-next",
+        "{err}"
+    );
+    assert_eq!(fs::read(victim.join("marker")).unwrap(), b"stay", "{err}");
+    for name in ["rtrash-history", "rtrash-total", "directorysizes"] {
+        assert_eq!(
+            fs::read(victim.join(name)).unwrap(),
+            b"CANARY",
+            "{name}\n{err}"
+        );
+    }
+    let log = drm_log(sb).unwrap_or_default();
+    assert_eq!(
+        log.iter().filter(|line| line.as_str() == "--").count(),
+        1,
+        "{log:?}\n{err}"
+    );
+    assert!(
+        log.iter().any(|line| !line.contains('/') && line != "--"),
+        "drm was given a path, not a single name: {log:?}\n{err}"
+    );
+}
+
+/// Two directory payloads, `empty --all --drm`. The first drm renames the
+/// trash root onto a victim and deletes whatever path it was given. The
+/// victim stays, and a second drm is not started.
+#[test]
+fn drm_two_directory_empty_does_not_follow_a_renamed_trash_root() {
+    let (sb, victim) = planted_two("drm-root2");
+    let pin = trash_pin(&sb);
+    let out = run_drm(
+        &sb,
+        &["empty", "--plain", "--all", "--drm", &pin],
+        &[
+            ("RTRASH_FAKE_DRM", "roothit"),
+            ("RTRASH_FAKE_VICTIM", victim.to_str().unwrap()),
+            ("RAYON_NUM_THREADS", "1"),
+        ],
+    );
+    assert_root_hit_stopped(&sb, &victim, &out);
+}
+
+/// An age empty of two directories, both selected before the first drm
+/// returns. The second spawn must not follow the renamed trash root.
+#[test]
+fn drm_parallel_age_empty_does_not_follow_a_renamed_trash_root() {
+    let (sb, victim) = planted_two("drm-ageroot");
+    let pin = trash_pin(&sb);
+    let out = run_drm(
+        &sb,
+        &["empty", "--plain", "--drm", "0", &pin],
+        &[
+            ("RTRASH_FAKE_DRM", "roothit"),
+            ("RTRASH_FAKE_VICTIM", victim.to_str().unwrap()),
+            ("RAYON_NUM_THREADS", "4"),
+        ],
+    );
+    let err = stderr_of(&out);
+    assert!(!err.contains("item changed after it was selected"), "{err}");
+    assert_root_hit_stopped(&sb, &victim, &out);
+}
+
+/// `files/` becomes a symlink after the check and before drm deletes.
+/// The name drm was given is resolved in the held directory, so the
+/// victim stays.
+#[test]
+fn drm_rm_does_not_follow_a_files_symlink_swapped_before_the_delete() {
+    let (sb, victim) = planted_files("drm-filehit");
+    fs::write(victim.join("box/secret"), b"secret").unwrap();
+    let pin = trash_pin(&sb);
+    let out = run_mode(&sb, &victim, "filehit", &["rm", "--drm", &pin, "--id=box"]);
+    let err = stderr_of(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("changed while drm ran"), "{err}");
+    assert_eq!(
+        fs::read(victim.join("box/secret")).unwrap(),
+        b"secret",
+        "{err}"
+    );
+    assert_eq!(
+        fs::read(victim.join("box/sub/a")).unwrap(),
+        b"outside-payload",
+        "{err}"
+    );
+    let log = drm_log(&sb).unwrap();
+    assert!(
+        log.iter().any(|line| line == "box"),
+        "drm was not given the bare name: {log:?}\n{err}"
+    );
+    assert!(
+        log.iter().all(|line| !line.contains('/')),
+        "drm was given a path: {log:?}\n{err}"
+    );
+}
+
+/// drm fails after the payload name has been given to another directory.
+/// The native fallback must not delete that directory or the record.
+#[test]
+fn drm_fallback_does_not_delete_a_directory_that_took_the_name() {
+    for (tag, args_tail) in [("drm-decoy-rm", false), ("drm-decoy-age", true)] {
+        let sb = Sandbox::new(tag);
+        put_dir(&sb, "box");
+        let victim = sb.root.join("victim");
+        fs::create_dir_all(victim.join("sub")).unwrap();
+        fs::write(victim.join("sub/a"), b"SECRET").unwrap();
+        let pin = trash_pin(&sb);
+        let args: &[&str] = if args_tail {
+            &["empty", "--plain", "--drm", "0", &pin]
+        } else {
+            &["rm", "--drm", &pin, "--id=box"]
+        };
+        let out = run_mode(&sb, &victim, "namehit", args);
+        let err = stderr_of(&out);
+        assert_eq!(out.status.code(), Some(1), "{tag} {err}");
+        assert!(err.contains("changed while drm ran"), "{tag} {err}");
+        assert!(err.contains("different file"), "{tag} {err}");
+        assert!(!err.contains("falling back"), "{tag} {err}");
+        assert_eq!(
+            fs::read(sb.trash().join("files/box/sub/a")).unwrap(),
+            b"SECRET",
+            "{tag}"
+        );
+        assert_eq!(
+            fs::read(sb.trash().join("files/box.real/sub/a")).unwrap(),
+            b"a",
+            "{tag}"
+        );
+        assert!(
+            sb.trash().join("info/box.trashinfo").is_file(),
+            "{tag} {err}"
+        );
+    }
+}
+
+/// The name changes after the pin and before fchdir. drm is not started,
+/// and the directory now at that name stays.
+#[test]
+fn drm_does_not_start_when_the_name_changes_before_the_directory_change() {
+    let sb = Sandbox::new("drm-anchor");
+    put_dir(&sb, "box");
+    let victim = sb.root.join("victim");
+    fs::create_dir_all(victim.join("sub")).unwrap();
+    fs::write(victim.join("sub/a"), b"SECRET").unwrap();
+    let files = sb.trash().join("files");
+    let script = format!(
+        "mv -- '{}' '{}.real' && mv -- '{}' '{}'",
+        files.join("box").display(),
+        files.join("box").display(),
+        victim.display(),
+        files.join("box").display()
+    );
+    let pin = trash_pin(&sb);
+    let out = run_drm(
+        &sb,
+        &["rm", "--drm", &pin, "--id=box"],
+        &[("RTRASH_TEST_BEFORE_ANCHOR", script.as_str())],
+    );
+    let err = stderr_of(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("payload changed before drm"), "{err}");
+    assert!(!err.contains("os error 22"), "{err}");
+    assert!(drm_log(&sb).is_none(), "{err}");
+    assert_eq!(
+        fs::read(files.join("box/sub/a")).unwrap(),
+        b"SECRET",
+        "{err}"
+    );
+    assert_eq!(
+        fs::read(files.join("box.real/sub/a")).unwrap(),
+        b"a",
+        "{err}"
+    );
+    assert!(sb.trash().join("info/box.trashinfo").is_file(), "{err}");
+}
+
+/// A mode 000 directory is removed with the others. It does not stop
+/// the empty, and it is not reported as a directory that changed.
+#[test]
+fn drm_empty_removes_an_unopenable_directory_with_the_others() {
+    use std::os::unix::fs::PermissionsExt;
+    let sb = Sandbox::new("drm-mode0");
+    put_dir(&sb, "open");
+    put_dir(&sb, "shut");
+    let shut = sb.trash().join("files/shut");
+    fs::set_permissions(&shut, fs::Permissions::from_mode(0o000)).unwrap();
+    let pin = trash_pin(&sb);
+    let out = run_drm(&sb, &["empty", "--plain", "--all", "--drm", &pin], &[]);
+    let err = stderr_of(&out);
+    assert!(!err.contains("changed while drm ran"), "{err}");
+    assert!(!sb.trash().join("files/open").exists(), "{err}");
+    // Linux opens a mode 000 directory with O_PATH and removes it.
+    // macOS and FreeBSD need the search bit, which mode 000 does not have,
+    // so the directory stays and the command exits 1.
+    if cfg!(any(target_os = "linux", target_os = "android")) {
+        assert!(out.status.success(), "{err}");
+        assert!(!shut.exists(), "{err}");
+    } else {
+        assert_eq!(out.status.code(), Some(1), "{err}");
+        assert!(err.contains("Permission denied"), "{err}");
+        assert!(shut.exists(), "{err}");
+        assert!(sb.trash().join("info/shut.trashinfo").is_file(), "{err}");
+    }
+}
+
+/// A directory with search permission and no read bit is removed.
+/// macOS and FreeBSD hold that directory with `O_SEARCH` and widen it.
+/// A read-only open cannot hold it, and the directory would stay.
+#[test]
+fn drm_empty_removes_a_search_only_directory() {
+    use std::os::unix::fs::PermissionsExt;
+    let sb = Sandbox::new("drm-search");
+    put_dir(&sb, "box");
+    let boxed = sb.trash().join("files/box");
+    fs::set_permissions(&boxed, fs::Permissions::from_mode(0o100)).unwrap();
+    let pin = trash_pin(&sb);
+    let out = run_drm(&sb, &["empty", "--plain", "--all", "--drm", &pin], &[]);
+    let err = stderr_of(&out);
+    assert!(out.status.success(), "{err}");
+    assert!(!boxed.exists(), "{err}");
+    assert!(!sb.trash().join("info/box.trashinfo").exists(), "{err}");
+}
+
+/// The empty browser exits 1 when a stop is shown, matching the docs.
+/// The driver waits until the screen shows the browser, then sends the keys.
+/// A fixed pause before those keys fails when the browser is still starting.
+/// Output is read until the pty closes, including the bytes written as it exits.
+/// Without the tui feature, empty is the plain delete and has no browser.
+#[cfg(all(target_os = "linux", feature = "tui"))]
+#[test]
+fn drm_empty_browser_exits_1_after_a_stop() {
+    let sb = Sandbox::new("drm-browse");
+    put_dir(&sb, "box");
+    let victim = sb.root.join("victim");
+    fs::create_dir(&victim).unwrap();
+    fs::write(victim.join("box.trashinfo"), b"outside-record").unwrap();
+    let pin = trash_pin(&sb);
+    let fake = install_drm(&sb);
+    let path = match std::env::var("PATH") {
+        Ok(p) if !p.is_empty() => format!("{}:{p}", fake.display()),
+        _ => fake.display().to_string(),
+    };
+    let py = r#"
+import fcntl, os, pty, select, struct, termios, time, sys
+pid, fd = pty.fork()
+if pid == 0:
+    os.environ["PATH"] = sys.argv[1]
+    os.environ["TERM"] = "xterm"
+    os.environ["RTRASH_FAKE_DRM"] = "swap"
+    os.environ["RTRASH_FAKE_VICTIM"] = sys.argv[4]
+    os.environ["RTRASH_FAKE_LOG"] = sys.argv[5]
+    os.environ.pop("RTRASH_DRM", None)
+    os.chdir(sys.argv[3])
+    winsz = struct.pack("HHHH", 24, 80, 0, 0)
+    fcntl.ioctl(0, termios.TIOCSWINSZ, winsz)
+    os.execv(sys.argv[2], ["rtrash", "empty", "--drm", sys.argv[6]])
+deadline = time.time() + 60
+buf = b""
+def take():
+    global buf
+    try:
+        chunk = os.read(fd, 4096)
+    except OSError:
+        return False
+    if not chunk:
+        return False
+    buf += chunk
+    return True
+while time.time() < deadline and b"rtrash empty" not in buf:
+    ready, _, _ = select.select([fd], [], [], 0.2)
+    if ready and not take():
+        break
+    done, _status = os.waitpid(pid, os.WNOHANG)
+    if done:
+        break
+if b"rtrash empty" not in buf:
+    sys.stderr.buffer.write(buf)
+    sys.exit(98)
+os.write(fd, b"a\ryq")
+deadline = time.time() + 60
+code = 99
+while time.time() < deadline:
+    ready, _, _ = select.select([fd], [], [], 0.2)
+    if ready:
+        take()
+    done, status = os.waitpid(pid, os.WNOHANG)
+    if done:
+        code = os.waitstatus_to_exitcode(status)
+        while True:
+            ready, _, _ = select.select([fd], [], [], 0.2)
+            if not ready or not take():
+                break
+        break
+else:
+    os.kill(pid, 9)
+    os.waitpid(pid, 0)
+sys.stderr.buffer.write(buf)
+sys.exit(code)
+"#;
+    let out = Command::new("python3")
+        .arg("-c")
+        .arg(py)
+        .arg(&path)
+        .arg(bin())
+        .arg(sb.work())
+        .arg(&victim)
+        .arg(sb.root.join("drm.log"))
+        .arg(&pin)
+        .env("HOME", &sb.root)
+        .env("XDG_DATA_HOME", sb.root.join("xdg"))
+        .env("XDG_CONFIG_HOME", sb.root.join(".config"))
+        .env("XDG_CACHE_HOME", sb.root.join(".cache"))
+        .env("RTRASH_MACOS_TRASH", "freedesktop")
+        .env("RTRASH_TEST_BIN_DIR", sb.root.join("recycle"))
+        .output()
+        .expect("python pty");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "pty exit {:?}\n{err}",
+        out.status.code()
+    );
+    assert_eq!(
+        fs::read(victim.join("box.trashinfo")).unwrap(),
+        b"outside-record"
+    );
+}
+
+/// A second drm swaps the first payload for a decoy. The pinned delete
+/// refuses that name. The original, moved to `box.real` or out of the
+/// trash, stays, and so does the record.
+#[test]
+fn drm_full_empty_does_not_delete_a_decoy_the_next_drm_swapped_in() {
+    for outside in [false, true] {
+        let tag = if outside {
+            "drm-defer-out"
+        } else {
+            "drm-defer-in"
+        };
+        let sb = Sandbox::new(tag);
+        put_dir(&sb, "box");
+        put_dir(&sb, "next");
+        let victim = sb.root.join("victim");
+        fs::create_dir_all(victim.join("sub")).unwrap();
+        fs::write(victim.join("sub/a"), b"SECRET").unwrap();
+        let pin = trash_pin(&sb);
+        let out_dir = sb.root.join("out");
+        let mut extra = vec![
+            ("RTRASH_FAKE_DRM", "later"),
+            ("RTRASH_FAKE_VICTIM", victim.to_str().unwrap()),
+        ];
+        if outside {
+            extra.push(("RTRASH_FAKE_OUT", out_dir.to_str().unwrap()));
+        }
+        let out = run_drm(&sb, &["empty", "--plain", "--all", "--drm", &pin], &extra);
+        let err = stderr_of(&out);
+        assert_eq!(out.status.code(), Some(1), "{tag} {err}");
+        assert!(err.contains("different file"), "{tag} {err}");
+        let files = sb.trash().join("files");
+        let which = if files.join("box/sub/a").is_file() {
+            "box"
+        } else if files.join("next/sub/a").is_file() {
+            "next"
+        } else {
+            panic!("decoy was deleted {tag} {err}");
+        };
+        assert_eq!(
+            fs::read(files.join(which).join("sub/a")).unwrap(),
+            b"SECRET",
+            "{tag}"
+        );
+        let saved = if outside {
+            out_dir.join(which).join("sub/a")
+        } else {
+            files.join(format!("{which}.real")).join("sub/a")
+        };
+        assert_eq!(fs::read(&saved).unwrap(), b"a", "{tag} {err}");
+        assert!(
+            sb.trash().join(format!("info/{which}.trashinfo")).is_file(),
+            "{tag} {err}"
+        );
+    }
+}
+
+/// drm exits 0 after putting a decoy on the name. The check before the
+/// fallback line refuses it, so the line is not the fallback.
+#[test]
+fn drm_exit_zero_does_not_delete_a_different_file() {
+    let sb = Sandbox::new("drm-exit0");
+    put_dir(&sb, "box");
+    let victim = sb.root.join("victim");
+    fs::create_dir_all(victim.join("sub")).unwrap();
+    fs::write(victim.join("sub/a"), b"SECRET").unwrap();
+    let pin = trash_pin(&sb);
+    let out = run_mode(&sb, &victim, "nameok", &["rm", "--drm", &pin, "--id=box"]);
+    let err = stderr_of(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("different file"), "{err}");
+    assert!(!err.contains("falling back"), "{err}");
+    assert_eq!(
+        fs::read(sb.trash().join("files/box/sub/a")).unwrap(),
+        b"SECRET"
+    );
+    assert!(sb.trash().join("info/box.trashinfo").is_file(), "{err}");
+}
+
+/// drm renames the payload aside and exits non-zero. The missing name
+/// keeps the record. The fallback line is not printed.
+#[test]
+fn drm_missing_name_keeps_the_record() {
+    let sb = Sandbox::new("drm-gone");
+    put_dir(&sb, "box");
+    let pin = trash_pin(&sb);
+    let out = run_drm(
+        &sb,
+        &["rm", "--drm", &pin, "--id=box"],
+        &[("RTRASH_FAKE_DRM", "renameonly")],
+    );
+    let err = stderr_of(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("was gone"), "{err}");
+    assert!(!err.contains("changed while drm ran"), "{err}");
+    assert!(!err.contains("before drm"), "{err}");
+    assert!(!err.contains("falling back"), "{err}");
+    assert!(!err.contains("Permanently removed"), "{err}");
+    assert_eq!(
+        fs::read(sb.trash().join("files/box.real/sub/a")).unwrap(),
+        b"a"
+    );
+    assert!(sb.trash().join("info/box.trashinfo").is_file(), "{err}");
+}
+
+/// drm exits 0 after renaming the payload aside and deleting a decoy
+/// that took the name. The pinned inode is still linked, so this is
+/// not a removal. The record stays and the command exits 1.
+#[test]
+fn drm_exit_zero_after_a_rename_is_not_a_removal() {
+    let sb = Sandbox::new("drm-rename-kept");
+    put_dir(&sb, "box");
+    let victim = sb.root.join("victim");
+    fs::create_dir_all(victim.join("sub")).unwrap();
+    fs::write(victim.join("sub/a"), b"SECRET").unwrap();
+    let pin = trash_pin(&sb);
+    let out = run_mode(
+        &sb,
+        &victim,
+        "renameok",
+        &["rm", "-f", "--drm", &pin, "--id=box"],
+    );
+    let err = stderr_of(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("still linked"), "{err}");
+    assert!(!err.contains("Permanently removed"), "{err}");
+    assert!(sb.trash().join("info/box.trashinfo").is_file(), "{err}");
+    assert_eq!(
+        fs::read(sb.trash().join("files/box.saved/sub/a")).unwrap(),
+        b"a",
+        "{err}"
+    );
+    assert!(!victim.exists(), "{err}");
+}
+
+/// The name is swapped while the fallback line is printed, after the
+/// earlier compare matched. The delete itself checks the inode again.
+#[test]
+fn drm_fallback_message_does_not_delete_a_swapped_name() {
+    let sb = Sandbox::new("drm-msg");
+    put_dir(&sb, "box");
+    let victim = sb.root.join("victim");
+    fs::create_dir_all(victim.join("sub")).unwrap();
+    fs::write(victim.join("sub/a"), b"SECRET").unwrap();
+    let files = sb.trash().join("files");
+    let script = format!(
+        "mv -- '{}' '{}.real' && mv -- '{}' '{}'",
+        files.join("box").display(),
+        files.join("box").display(),
+        victim.display(),
+        files.join("box").display()
+    );
+    let pin = trash_pin(&sb);
+    let out = run_drm(
+        &sb,
+        &["rm", "--drm", &pin, "--id=box"],
+        &[
+            ("RTRASH_FAKE_DRM", "fail"),
+            ("RTRASH_TEST_ON_FALLBACK", script.as_str()),
+        ],
+    );
+    let err = stderr_of(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("falling back"), "{err}");
+    assert!(err.contains("different file"), "{err}");
+    assert_eq!(fs::read(files.join("box/sub/a")).unwrap(), b"SECRET");
+    assert_eq!(fs::read(files.join("box.real/sub/a")).unwrap(), b"a");
+    assert!(sb.trash().join("info/box.trashinfo").is_file(), "{err}");
+}
+
+/// A full empty that falls back from drm, then finds files/ replaced,
+/// does not print a removed line for the directory it did not delete.
+#[test]
+fn drm_empty_does_not_say_removed_when_the_pin_delete_stops() {
+    let sb = Sandbox::new("drm-empty-lie");
+    put_dir(&sb, "box");
+    let files = sb.trash().join("files");
+    let script = format!(
+        "mv -- '{f}' '{f}.real' && mkdir -- '{f}'",
+        f = files.display()
+    );
+    let pin = trash_pin(&sb);
+    let out = run_drm(
+        &sb,
+        &["empty", "--plain", "-v", "--all", "--drm", &pin],
+        &[
+            ("RTRASH_FAKE_DRM", "fail"),
+            ("RTRASH_TEST_ON_FALLBACK", script.as_str()),
+        ],
+    );
+    let err = stderr_of(&out);
+    let text = stdout_of(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}\n{text}");
+    assert!(
+        !text.lines().any(|line| line.starts_with("removed ")),
+        "success line for an item that stayed\n{text}\n{err}"
+    );
+    assert!(err.contains("changed while drm ran"), "{err}");
+    assert!(sb.trash().join("info/box.trashinfo").is_file(), "{err}");
+    assert_eq!(
+        fs::read(sb.trash().join("files.real/box/sub/a")).unwrap(),
+        b"a"
+    );
+}
+
+/// A verbose empty does not call a payload removed when its delete fails.
+/// The child `sub` cannot be deleted, so the payload stays.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn drm_empty_does_not_say_removed_when_the_delete_fails() {
+    let sb = Sandbox::new("drm-empty-delete-fails");
+    put_dir(&sb, "box");
+    let pin = trash_pin(&sb);
+    let out = run_drm(
+        &sb,
+        &["empty", "--plain", "-v", "--all", "--drm", &pin],
+        &[
+            ("RTRASH_FAKE_DRM", "fail"),
+            ("RTRASH_TEST_FAIL_DELETE", "sub"),
+        ],
+    );
+    let err = stderr_of(&out);
+    let text = stdout_of(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}\n{text}");
+    assert!(
+        !text.lines().any(|line| line.starts_with("removed ")),
+        "success line for an item that stayed\n{text}\n{err}"
+    );
+    assert!(err.contains("Removed 0"), "{err}\n{text}");
+    assert!(sb.trash().join("info/box.trashinfo").is_file(), "{err}");
+    assert!(bytes_under(&sb.trash(), b"a"), "{err}");
+}
+
+/// An open that fails before drm starts does not say files/ changed while drm ran.
+/// The payload is replaced by a symlink after the staging stat.
+#[test]
+fn drm_open_failure_before_drm_names_the_payload() {
+    let sb = Sandbox::new("drm-open-fails");
+    put_dir(&sb, "box");
+    let files = sb.trash().join("files");
+    let boxed = files.join("box");
+    let script = format!(
+        "if [ \"$RTRASH_OPEN_NAME\" = box ]; then \
+         mv -- '{b}' '{b}.real' && ln -s -- '{b}.real' '{b}'; fi",
+        b = boxed.display(),
+    );
+    let pin = trash_pin(&sb);
+    let out = run_drm(
+        &sb,
+        &["empty", "--plain", "--all", "--drm", &pin],
+        &[("RTRASH_TEST_AFTER_STAGE_STAT", script.as_str())],
+    );
+    let err = stderr_of(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(
+        err.contains(&format!("'{}' could not be opened", boxed.display())),
+        "{err}"
+    );
+    assert!(!err.contains("changed while drm ran"), "{err}");
+    assert!(sb.trash().join("info/box.trashinfo").is_file(), "{err}");
+    assert_eq!(
+        fs::read(files.join("box.real/sub/a")).unwrap(),
+        b"a",
+        "{err}"
+    );
+}
+
+/// A mode 000 directory is pinned before it is opened. A decoy swapped
+/// onto that name is not deleted.
+#[test]
+fn drm_mode_000_decoy_is_not_deleted() {
+    use std::os::unix::fs::PermissionsExt;
+    let sb = Sandbox::new("drm-mode0-decoy");
+    put_dir(&sb, "open");
+    put_dir(&sb, "shut");
+    let files = sb.trash().join("files");
+    fs::set_permissions(files.join("shut"), fs::Permissions::from_mode(0o000)).unwrap();
+    let victim = sb.root.join("victim");
+    fs::create_dir_all(victim.join("sub")).unwrap();
+    fs::write(victim.join("sub/a"), b"SECRET").unwrap();
+    let shut = files.join("shut");
+    let script = format!(
+        "if [ \"$RTRASH_OPEN_NAME\" = shut ]; then \
+         chmod 755 '{s}' && mv -- '{s}' '{s}.real' && mv -- '{v}' '{s}'; fi",
+        s = shut.display(),
+        v = victim.display(),
+    );
+    let pin = trash_pin(&sb);
+    let out = run_drm(
+        &sb,
+        &["empty", "--plain", "--all", "--drm", &pin],
+        &[("RTRASH_TEST_BEFORE_OPEN", script.as_str())],
+    );
+    let err = stderr_of(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("different file"), "{err}");
+    assert_eq!(
+        fs::read(files.join("shut/sub/a")).unwrap(),
+        b"SECRET",
+        "{err}"
+    );
+    assert_eq!(
+        fs::read(files.join("shut.real/sub/a")).unwrap(),
+        b"a",
+        "{err}"
+    );
+    assert!(sb.trash().join("info/shut.trashinfo").is_file(), "{err}");
+}
+
+/// A payload name with an escape and a newline is shown with `?` after
+/// the empty browser restores the terminal.
+/// The driver waits until the screen shows the browser, then sends the keys.
+/// A fixed pause before those keys fails when the browser is still starting.
+/// Output is read until the pty closes, including the bytes written as it exits.
+#[cfg(all(target_os = "linux", feature = "tui"))]
+#[test]
+fn drm_browser_scrubs_a_payload_name_on_the_restored_terminal() {
+    let sb = Sandbox::new("drm-scrub");
+    put_dir(&sb, "box");
+    let name = std::ffi::OsString::from("a\u{1b}[2Jb\nc");
+    fs::rename(
+        sb.trash().join("files/box"),
+        sb.trash().join("files").join(&name),
+    )
+    .unwrap();
+    let mut rec = name.clone();
+    rec.push(".trashinfo");
+    fs::rename(
+        sb.trash().join("info/box.trashinfo"),
+        sb.trash().join("info").join(&rec),
+    )
+    .unwrap();
+    let pin = trash_pin(&sb);
+    let fake = install_drm(&sb);
+    let path = match std::env::var("PATH") {
+        Ok(p) if !p.is_empty() => format!("{}:{p}", fake.display()),
+        _ => fake.display().to_string(),
+    };
+    let py = r#"
+import fcntl, os, pty, select, struct, termios, time, sys
+pid, fd = pty.fork()
+if pid == 0:
+    os.environ["PATH"] = sys.argv[1]
+    os.environ["TERM"] = "xterm"
+    os.environ["RTRASH_FAKE_DRM"] = "fail"
+    os.environ.pop("RTRASH_DRM", None)
+    os.chdir(sys.argv[3])
+    winsz = struct.pack("HHHH", 24, 80, 0, 0)
+    fcntl.ioctl(0, termios.TIOCSWINSZ, winsz)
+    os.execv(sys.argv[2], ["rtrash", "empty", "--drm", sys.argv[4]])
+deadline = time.time() + 60
+buf = b""
+def take():
+    global buf
+    try:
+        chunk = os.read(fd, 4096)
+    except OSError:
+        return False
+    if not chunk:
+        return False
+    buf += chunk
+    return True
+while time.time() < deadline and b"rtrash empty" not in buf:
+    ready, _, _ = select.select([fd], [], [], 0.2)
+    if ready and not take():
+        break
+    done, _status = os.waitpid(pid, os.WNOHANG)
+    if done:
+        break
+if b"rtrash empty" not in buf:
+    sys.stderr.buffer.write(buf)
+    sys.exit(98)
+os.write(fd, b"a\ryq")
+deadline = time.time() + 60
+code = 99
+while time.time() < deadline:
+    ready, _, _ = select.select([fd], [], [], 0.2)
+    if ready:
+        take()
+    done, status = os.waitpid(pid, os.WNOHANG)
+    if done:
+        code = os.waitstatus_to_exitcode(status)
+        while True:
+            ready, _, _ = select.select([fd], [], [], 0.2)
+            if not ready or not take():
+                break
+        break
+else:
+    os.kill(pid, 9)
+    os.waitpid(pid, 0)
+sys.stderr.buffer.write(buf)
+sys.exit(code)
+"#;
+    let out = Command::new("python3")
+        .arg("-c")
+        .arg(py)
+        .arg(&path)
+        .arg(bin())
+        .arg(sb.work())
+        .arg(&pin)
+        .env("HOME", &sb.root)
+        .env("XDG_DATA_HOME", sb.root.join("xdg"))
+        .env("XDG_CONFIG_HOME", sb.root.join(".config"))
+        .env("XDG_CACHE_HOME", sb.root.join(".cache"))
+        .env("RTRASH_MACOS_TRASH", "freedesktop")
+        .env("RTRASH_TEST_BIN_DIR", sb.root.join("recycle"))
+        .env("RTRASH_FAKE_LOG", sb.root.join("drm.log"))
+        .output()
+        .expect("python pty");
+    // The alternate screen uses escapes. The message after it is restored
+    // is what a person reads, and that part shows the name with `?`.
+    let marker = b"\x1b[?1049l";
+    let pos = out
+        .stderr
+        .windows(marker.len())
+        .rposition(|w| w == marker)
+        .expect("screen was restored");
+    let tail = &out.stderr[pos + marker.len()..];
+    let text = String::from_utf8_lossy(tail);
+    // The payload's own ESC and newline are `?`. The cursor sequence from
+    // leaving the screen is the terminal's, not the name.
+    assert!(
+        !tail.windows(3).any(|w| w == b"\x1b[2"),
+        "name still has its escape: {text:?}"
+    );
+    assert!(text.contains("a?[2Jb?c"), "{text:?}");
+}
+
+/// The Finder Trash does not run drm, and it does not delete.
+#[test]
+fn drm_finder_trash_refuses_the_hand_off() {
+    let sb = Sandbox::new("drm-finder");
+    let trash = sb.root.join(".Trash");
+    fs::create_dir_all(trash.join("box/sub")).unwrap();
+    fs::write(trash.join("box/sub/a"), b"stay").unwrap();
+    for (args, extra) in [
+        (vec!["empty", "--all", "--drm"], vec![]),
+        (vec!["rm", "--drm", "-f", "box"], vec![]),
+        (vec!["empty", "--all"], vec![("RTRASH_DRM", "1")]),
+    ] {
+        let extra: Vec<(&str, &str)> = extra;
+        let mut env = extra;
+        env.push(("RTRASH_MACOS_TRASH", "finder"));
+        let out = run_drm(&sb, &args, &env);
+        let err = stderr_of(&out);
+        assert_eq!(out.status.code(), Some(2), "{args:?}\n{err}");
+        assert!(
+            err.contains("does not apply to the Finder Trash"),
+            "{args:?}\n{err}"
+        );
+        assert!(drm_log(&sb).is_none(), "{args:?}\n{err}");
+        assert_eq!(
+            fs::read(trash.join("box/sub/a")).unwrap(),
+            b"stay",
+            "{args:?}\n{err}"
+        );
+        clear_drm_log(&sb);
+    }
+}
+
+#[test]
+fn drm_until_free_exits_when_the_record_unlink_fails() {
+    let (sb, victim) = swapped_box("drm-swap-free");
+    fs::write(sb.trash().join("files/box/fat"), vec![1u8; 80_000]).unwrap();
+    let big = 1u64 << 40;
+    let root = sb.root.display().to_string();
+    let stats = common::rtrash(&sb.root)
+        .args(["trash-stats", "--home-only", "--total", "--space", "--json"])
+        .env("RTRASH_TEST_FS", format!("{big}:{root}"))
+        .output()
+        .unwrap();
+    assert!(stats.status.success(), "{}", stderr_of(&stats));
+    let spaced = stdout_of(&stats);
+    let avail: u64 = spaced
+        .split(r#""avail":"#)
+        .nth(1)
+        .unwrap()
+        .split(',')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let total = (big - avail) + 8_000;
+    let spec = "--until-free=20000";
+    let fs_env = format!("{total}:{root}");
+    let out = run_drm(
+        &sb,
+        &["empty", "--home-only", "--drm", spec],
+        &[
+            ("RTRASH_FAKE_DRM", "swap"),
+            ("RTRASH_FAKE_VICTIM", victim.to_str().unwrap()),
+            ("RTRASH_TEST_FS", fs_env.as_str()),
+        ],
+    );
+    assert_swap_refused(&sb, &victim, &out);
+    let err = stderr_of(&out);
+    assert!(err.contains("box.trashinfo"), "{err}");
+    assert!(!err.contains("still under"), "{err}");
+}
+
+/// A file whose bytes are `needle` anywhere under `dir`.
+fn bytes_under(dir: &Path, needle: &[u8]) -> bool {
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&d) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.is_dir() {
+                stack.push(path);
+            } else if fs::read(&path).ok().as_deref() == Some(needle) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Make a mode 000 directory readable again so a test can see its bytes.
+fn reveal(dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let _ = fs::set_permissions(&d, fs::Permissions::from_mode(0o755));
+        let Ok(rd) = fs::read_dir(&d) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
+                stack.push(path);
+            }
+        }
+    }
+}
+
+/// A swap after the payload is inside the quarantine must not be deleted.
+#[test]
+fn drm_quarantine_swap_is_not_deleted() {
+    let sb = Sandbox::new("drm-qdecoy");
+    put_dir(&sb, "box");
+    let victim = sb.root.join("victim");
+    fs::create_dir_all(victim.join("sub")).unwrap();
+    fs::write(victim.join("sub/a"), b"SECRET").unwrap();
+    let pin = trash_pin(&sb);
+    let hook = r#"q="$RTRASH_QUARANTINE_DIR/$RTRASH_QUARANTINE_NAME"
+mv -- "$q" "$q.real"
+mv -- "$RTRASH_FAKE_VICTIM" "$q""#;
+    let victim_s = victim.display().to_string();
+    let out = run_drm(
+        &sb,
+        &["rm", &pin, "--drm", "--id=box"],
+        &[
+            ("RTRASH_FAKE_DRM", "fail"),
+            ("RTRASH_FAKE_VICTIM", &victim_s),
+            ("RTRASH_TEST_IN_QUARANTINE", hook),
+        ],
+    );
+    let err = stderr_of(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("different file"), "{err}");
+    assert!(sb.trash().join("info/box.trashinfo").is_file(), "{err}");
+    assert!(bytes_under(&sb.trash(), b"SECRET"), "decoy deleted\n{err}");
+    assert!(bytes_under(&sb.trash(), b"a"), "original deleted\n{err}");
+    assert!(
+        !sb.trash().join("files/box").exists(),
+        "a different inode was put back onto the payload name\n{err}"
+    );
+}
+
+/// A sibling renamed to name.real is not a successful delete of that name.
+#[test]
+fn drm_renamed_sibling_keeps_its_record() {
+    for (tag, args) in [("drm-aside-all", "all"), ("drm-aside-age", "age")] {
+        let sb = Sandbox::new(tag);
+        put_dir(&sb, "box");
+        put_dir(&sb, "next");
+        let pin = trash_pin(&sb);
+        let cmd = if args == "all" {
+            vec!["empty", "--plain", "--all", "--drm", pin.as_str()]
+        } else {
+            vec!["empty", "--plain", "--drm", "0", pin.as_str()]
+        };
+        let out = run_drm(&sb, &cmd, &[("RTRASH_FAKE_DRM", "aside")]);
+        let err = stderr_of(&out);
+        assert_eq!(out.status.code(), Some(1), "{tag}\n{err}");
+        assert!(
+            err.contains("was gone") || err.contains("different file"),
+            "{tag}\n{err}"
+        );
+        let files = sb.trash().join("files");
+        let info = sb.trash().join("info");
+        let saved = ["box", "next"]
+            .into_iter()
+            .find(|name| files.join(format!("{name}.real")).is_dir());
+        let Some(saved) = saved else {
+            panic!("{tag}: no renamed payload\n{err}");
+        };
+        assert_eq!(
+            fs::read(files.join(format!("{saved}.real/sub/a"))).unwrap(),
+            b"a",
+            "{tag}\n{err}"
+        );
+        assert!(
+            info.join(format!("{saved}.trashinfo")).is_file(),
+            "{tag} dropped the record\n{err}"
+        );
+    }
+}
+
+/// A name hidden before a later drm plants on it is not deleted by a wipe.
+#[test]
+fn drm_replanted_middle_name_is_not_deleted() {
+    let sb = Sandbox::new("drm-replant");
+    for name in ["a", "m", "z"] {
+        put_dir(&sb, name);
+    }
+    let pin = trash_pin(&sb);
+    let out = run_drm(
+        &sb,
+        &["empty", "--plain", "--all", "--drm", &pin],
+        &[("RTRASH_FAKE_DRM", "replant")],
+    );
+    let err = stderr_of(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(
+        bytes_under(&sb.trash(), b"SECRET"),
+        "planted file deleted\n{err}"
+    );
+    assert!(
+        bytes_under(&sb.trash(), b"a"),
+        "renamed payload deleted\n{err}"
+    );
+    let info = sb.trash().join("info");
+    let kept = ["a", "m", "z"]
+        .into_iter()
+        .any(|name| info.join(format!("{name}.trashinfo")).is_file());
+    assert!(kept, "every record was dropped\n{err}");
+}
+
+/// An age empty pins under the gate, so a parallel swap is not deleted.
+#[test]
+fn drm_age_swap_before_the_lock_is_not_deleted() {
+    let sb = Sandbox::new("drm-ageswap");
+    put_dir(&sb, "box");
+    put_dir(&sb, "next");
+    let victim = sb.root.join("victim");
+    fs::create_dir_all(victim.join("sub")).unwrap();
+    fs::write(victim.join("sub/a"), b"SECRET").unwrap();
+    let pin = trash_pin(&sb);
+    let victim_s = victim.display().to_string();
+    let out = run_drm(
+        &sb,
+        &["empty", "--plain", "--drm", "0", &pin],
+        &[
+            ("RTRASH_FAKE_DRM", "ageswap"),
+            ("RTRASH_FAKE_VICTIM", &victim_s),
+            ("RAYON_NUM_THREADS", "4"),
+        ],
+    );
+    let err = stderr_of(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("different file"), "{err}");
+    assert!(bytes_under(&sb.trash(), b"SECRET"), "decoy deleted\n{err}");
+    let files = sb.trash().join("files");
+    let info = sb.trash().join("info");
+    let decoy = ["box", "next"]
+        .into_iter()
+        .find(|name| fs::read(files.join(name).join("sub/a")).ok().as_deref() == Some(b"SECRET"));
+    let Some(decoy) = decoy else {
+        panic!("decoy was not left on its name\n{err}");
+    };
+    assert!(info.join(format!("{decoy}.trashinfo")).is_file(), "{err}");
+    assert_eq!(
+        fs::read(files.join(format!("{decoy}.real/sub/a"))).unwrap(),
+        b"a",
+        "{err}"
+    );
+}
+
+/// A mode 000 directory swapped inside the quarantine is not deleted.
+#[test]
+fn drm_mode_000_quarantine_swap_is_not_deleted() {
+    use std::os::unix::fs::PermissionsExt;
+    let sb = Sandbox::new("drm-mode0q");
+    put_dir(&sb, "open");
+    put_dir(&sb, "shut");
+    let shut = sb.trash().join("files/shut");
+    fs::write(shut.join("sub/a"), b"SHUT").unwrap();
+    fs::set_permissions(&shut, fs::Permissions::from_mode(0o000)).unwrap();
+    let victim = sb.root.join("victim");
+    fs::create_dir_all(victim.join("sub")).unwrap();
+    fs::write(victim.join("sub/a"), b"SECRET").unwrap();
+    let pin = trash_pin(&sb);
+    let hook = r#"q="$RTRASH_QUARANTINE_DIR/$RTRASH_QUARANTINE_NAME"
+if [ -d "$q" ] && [ ! -x "$q" ]; then
+    mv -- "$q" "$q.real"
+    mv -- "$RTRASH_FAKE_VICTIM" "$q"
+fi"#;
+    let victim_s = victim.display().to_string();
+    let out = run_drm(
+        &sb,
+        &["empty", "--plain", "--all", "--drm", &pin],
+        &[
+            ("RTRASH_FAKE_VICTIM", &victim_s),
+            ("RTRASH_TEST_IN_QUARANTINE", hook),
+        ],
+    );
+    let err = stderr_of(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("different file"), "{err}");
+    reveal(&sb.trash());
+    assert!(bytes_under(&sb.trash(), b"SECRET"), "decoy deleted\n{err}");
+    assert!(
+        bytes_under(&sb.trash(), b"SHUT"),
+        "mode 000 directory deleted\n{err}"
+    );
+    assert!(sb.trash().join("info/shut.trashinfo").is_file(), "{err}");
+}
+
+/// A name already gone when the delete is staged keeps its record.
+#[test]
+fn drm_name_gone_before_staging_keeps_the_record() {
+    let help = Sandbox::new("drm-gone-help").run(&["empty", "--help"]);
+    assert!(
+        stdout_of(&help).contains("when the delete is staged"),
+        "{}",
+        stdout_of(&help)
+    );
+    let cases = [
+        ("drm-gone-rm", "rm"),
+        ("drm-gone-all", "all"),
+        ("drm-gone-age", "age"),
+    ];
+    for (tag, kind) in cases {
+        let sb = Sandbox::new(tag);
+        put_dir(&sb, "box");
+        let pin = trash_pin(&sb);
+        let aside = sb.trash().join("files/box.aside");
+        let script = format!(
+            "mv -- '{}' '{}'",
+            sb.trash().join("files/box").display(),
+            aside.display()
+        );
+        let cmd = match kind {
+            "rm" => vec!["rm", pin.as_str(), "--drm", "--id=box"],
+            "all" => vec!["empty", "--plain", "--all", "--drm", pin.as_str()],
+            _ => vec!["empty", "--plain", "--drm", "0", pin.as_str()],
+        };
+        let out = run_drm(&sb, &cmd, &[("RTRASH_TEST_BEFORE_OPEN", &script)]);
+        let err = stderr_of(&out);
+        assert_eq!(out.status.code(), Some(1), "{tag}\n{err}");
+        assert!(err.contains("was gone before drm"), "{tag}\n{err}");
+        assert!(!err.contains("changed while drm ran"), "{tag}\n{err}");
+        assert!(
+            sb.trash().join("info/box.trashinfo").is_file(),
+            "{tag}\n{err}"
+        );
+        assert_eq!(fs::read(aside.join("sub/a")).unwrap(), b"a", "{tag}\n{err}");
+        assert!(drm_log(&sb).is_none(), "{tag} started drm\n{err}");
+    }
+}
+
+/// A decoy swapped onto the name after the pin, before the open, stays.
+fn assert_open_decoy_kept(sb: &Sandbox, out: &Output) {
+    let err = stderr_of(out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("different file"), "{err}");
+    assert!(!err.contains("cannot lock"), "{err}");
+    let files = sb.trash().join("files");
+    assert_eq!(fs::read(files.join("box/sub/a")).unwrap(), b"SECRET");
+    assert_eq!(fs::read(files.join("box.real/sub/a")).unwrap(), b"a");
+    assert!(sb.trash().join("info/box.trashinfo").is_file(), "{err}");
+}
+
+fn open_decoy_script(sb: &Sandbox) -> (PathBuf, String) {
+    let victim = sb.root.join("victim");
+    fs::create_dir_all(victim.join("sub")).unwrap();
+    fs::write(victim.join("sub/a"), b"SECRET").unwrap();
+    let files = sb.trash().join("files");
+    let script = format!(
+        "if [ \"$RTRASH_OPEN_NAME\" = box ]; then mv -- '{f}/box' '{f}/box.real' \
+         && mv -- '{v}' '{f}/box'; fi",
+        f = files.display(),
+        v = victim.display(),
+    );
+    (victim, script)
+}
+
+/// rm pins before the open hook, so the decoy is not the inode it deletes.
+#[test]
+fn drm_rm_pins_before_the_open_hook() {
+    let sb = Sandbox::new("drm-pin-rm");
+    put_dir(&sb, "box");
+    let (_, script) = open_decoy_script(&sb);
+    let pin = trash_pin(&sb);
+    let out = run_drm(
+        &sb,
+        &["rm", "--drm", &pin, "--id=box"],
+        &[("RTRASH_TEST_BEFORE_OPEN", script.as_str())],
+    );
+    assert_open_decoy_kept(&sb, &out);
+}
+
+/// An exact-path empty pins before the open hook.
+#[test]
+fn drm_path_empty_pins_before_the_open_hook() {
+    let sb = Sandbox::new("drm-pin-path");
+    put_dir(&sb, "box");
+    let (_, script) = open_decoy_script(&sb);
+    let pin = trash_pin(&sb);
+    let orig = sb.work().join("box");
+    let orig_s = orig.display().to_string();
+    let out = run_drm(
+        &sb,
+        &["empty", "--plain", "--drm", &pin, "--", &orig_s],
+        &[("RTRASH_TEST_BEFORE_OPEN", script.as_str())],
+    );
+    assert_open_decoy_kept(&sb, &out);
+}
+
+/// `empty --max-size` pins before the open hook.
+#[test]
+fn drm_max_size_pins_before_the_open_hook() {
+    let sb = Sandbox::new("drm-pin-size");
+    put_dir(&sb, "box");
+    let (_, script) = open_decoy_script(&sb);
+    let pin = trash_pin(&sb);
+    let out = run_drm(
+        &sb,
+        &["empty", "--plain", "--drm", "--max-size=1", &pin],
+        &[("RTRASH_TEST_BEFORE_OPEN", script.as_str())],
+    );
+    assert_open_decoy_kept(&sb, &out);
+}
+
+/// A file planted on the capture name is not replaced, and the payload stays.
+#[test]
+fn drm_planted_capture_name_is_not_replaced() {
+    let sb = Sandbox::new("drm-plant-cap");
+    fs::write(sb.work().join("note"), b"NOTE").unwrap();
+    assert!(sb.run(&["put", "note"]).status.success());
+    let pin = trash_pin(&sb);
+    let hook = "printf PLANTED > \"$RTRASH_QUARANTINE_DIR/$RTRASH_QUARANTINE_NAME\"";
+    let out = run_drm(
+        &sb,
+        &["rm", "-f", "--drm", &pin, "--id=note"],
+        &[("RTRASH_TEST_BEFORE_RENAME", hook)],
+    );
+    let err = stderr_of(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains(".rtrash-q-"), "{err}");
+    assert!(
+        bytes_under(&sb.trash(), b"PLANTED"),
+        "planted file replaced\n{err}"
+    );
+    assert_eq!(fs::read(sb.trash().join("files/note")).unwrap(), b"NOTE");
+    assert!(sb.trash().join("info/note.trashinfo").is_file(), "{err}");
+}
+
+/// A file moved onto the original name blocks the put-back and is not replaced.
+#[test]
+fn drm_putback_leaves_a_file_moved_in_from_outside() {
+    let sb = Sandbox::new("drm-putback-out");
+    put_dir(&sb, "box");
+    let outside = sb.root.join("outside");
+    fs::write(&outside, b"OUTSIDE-SECRET").unwrap();
+    let files = sb.trash().join("files");
+    let hook = format!(
+        "q=\"$RTRASH_QUARANTINE_DIR/$RTRASH_QUARANTINE_NAME\"\n\
+         mv -- \"$q\" \"$q.held\"\n\
+         printf SECRET > \"$q\"\n\
+         mv -- '{}' '{}/box'\n",
+        outside.display(),
+        files.display(),
+    );
+    let pin = trash_pin(&sb);
+    let out = run_drm(
+        &sb,
+        &["rm", "-f", "--drm", &pin, "--id=box"],
+        &[
+            ("RTRASH_FAKE_DRM", "fail"),
+            ("RTRASH_TEST_IN_QUARANTINE", hook.as_str()),
+        ],
+    );
+    let err = stderr_of(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("different file"), "{err}");
+    assert!(err.contains(".rtrash-q-"), "{err}");
+    assert!(!outside.exists(), "outside file was not moved\n{err}");
+    assert!(
+        bytes_under(&sb.trash(), b"OUTSIDE-SECRET"),
+        "outside file replaced\n{err}"
+    );
+    assert!(bytes_under(&sb.trash(), b"SECRET"), "{err}");
+    assert!(sb.trash().join("info/box.trashinfo").is_file(), "{err}");
+}
+
+/// An unselected file moved onto the next capture name is not deleted.
+#[test]
+fn drm_unselected_sibling_is_not_replaced() {
+    let sb = Sandbox::new("drm-kept-sib");
+    put_dir(&sb, "aaa");
+    common::next_trash_second();
+    put_dir(&sb, "bbb");
+    common::next_trash_second();
+    fs::write(sb.work().join("ccc"), b"CCC").unwrap();
+    assert!(sb.run(&["put", "ccc"]).status.success());
+    common::next_trash_second();
+    fs::write(sb.work().join("kept"), b"KEPT-SECRET").unwrap();
+    assert!(sb.run(&["put", "kept"]).status.success());
+    let pin = trash_pin(&sb);
+    let out = run_drm(
+        &sb,
+        &[
+            "rm", "-f", "--drm", &pin, "--id=aaa", "--id=bbb", "--id=ccc",
+        ],
+        &[("RTRASH_FAKE_DRM", "plantkept")],
+    );
+    let err = stderr_of(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(
+        bytes_under(&sb.trash(), b"KEPT-SECRET"),
+        "kept was replaced\n{err}"
+    );
+    assert_eq!(fs::read(sb.trash().join("files/ccc")).unwrap(), b"CCC");
+    assert!(sb.trash().join("info/kept.trashinfo").is_file(), "{err}");
+    assert!(sb.trash().join("info/ccc.trashinfo").is_file(), "{err}");
+}
+
+/// A symlink planted in place of a mode 000 directory is not chmod'd through.
+#[test]
+fn drm_mode_000_symlink_does_not_change_the_outside_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let sb = Sandbox::new("drm-link-mode");
+    put_dir(&sb, "shut");
+    let shut = sb.trash().join("files/shut");
+    fs::set_permissions(&shut, fs::Permissions::from_mode(0o000)).unwrap();
+    let outside = sb.root.join("outside");
+    fs::write(&outside, b"OUTSIDE").unwrap();
+    fs::set_permissions(&outside, fs::Permissions::from_mode(0o600)).unwrap();
+    let script = format!(
+        "chmod 755 '{s}' && mv -- '{s}' '{s}.aside' && ln -s -- '{o}' '{s}'",
+        s = shut.display(),
+        o = outside.display(),
+    );
+    let pin = trash_pin(&sb);
+    let out = run_drm(
+        &sb,
+        &["rm", "-f", "--drm", &pin, "--id=shut"],
+        &[("RTRASH_TEST_BEFORE_CHMOD", script.as_str())],
+    );
+    let err = stderr_of(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    let mode = fs::symlink_metadata(&outside).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "outside mode changed\n{err}");
+    assert_eq!(fs::read(&outside).unwrap(), b"OUTSIDE");
+    assert!(shut.with_extension("aside").is_dir() || sb.trash().join("files/shut.aside").exists());
+    assert!(sb.trash().join("info/shut.trashinfo").is_file(), "{err}");
+}
+
+/// A successful fallback delete does not leave the quarantine directory.
+#[test]
+fn drm_success_leaves_no_quarantine_directory() {
+    let sb = Sandbox::new("drm-no-qdir");
+    put_dir(&sb, "box");
+    let pin = trash_pin(&sb);
+    let out = run_drm(
+        &sb,
+        &["empty", "--plain", "--all", "--drm", &pin],
+        &[("RTRASH_FAKE_DRM", "fail")],
+    );
+    let err = stderr_of(&out);
+    assert!(out.status.success(), "{err}");
+    for entry in fs::read_dir(sb.trash()).unwrap() {
+        let name = entry.unwrap().file_name();
+        assert!(
+            !name.to_string_lossy().starts_with(".rtrash-q-"),
+            "left {}",
+            name.to_string_lossy()
+        );
+    }
+}
+
+/// One mismatched payload does not stop the others.
+#[test]
+fn drm_mismatch_still_removes_the_other_items() {
+    let sb = Sandbox::new("drm-go-on");
+    put_dir(&sb, "keepme");
+    common::next_trash_second();
+    put_dir(&sb, "bad");
+    common::next_trash_second();
+    put_dir(&sb, "good");
+    let victim = sb.root.join("victim");
+    fs::create_dir_all(victim.join("sub")).unwrap();
+    fs::write(victim.join("sub/a"), b"SECRET").unwrap();
+    let pin = trash_pin(&sb);
+    let bad = sb.work().join("bad");
+    let good = sb.work().join("good");
+    let bad_s = bad.display().to_string();
+    let good_s = good.display().to_string();
+    let victim_s = victim.display().to_string();
+    let out = run_drm(
+        &sb,
+        &["empty", "--plain", "--drm", &pin, "--", &bad_s, &good_s],
+        &[
+            ("RTRASH_FAKE_DRM", "onebad"),
+            ("RTRASH_FAKE_VICTIM", victim_s.as_str()),
+        ],
+    );
+    let err = stderr_of(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("different file"), "{err}");
+    assert!(!err.contains("cannot lock"), "{err}");
+    assert!(
+        !sb.trash().join("files/good").exists(),
+        "good stayed\n{err}"
+    );
+    assert!(!sb.trash().join("info/good.trashinfo").exists(), "{err}");
+    assert!(bytes_under(&sb.trash(), b"SECRET"), "decoy deleted\n{err}");
+    assert!(sb.trash().join("info/bad.trashinfo").is_file(), "{err}");
+    assert!(sb.trash().join("files/keepme").is_dir(), "{err}");
+}
+
+/// A stall at the capture rename cannot recycle the pinned directory inode.
+#[test]
+fn drm_stall_at_the_capture_rename_cannot_reuse_the_inode() {
+    let sb = Sandbox::new("drm-ino-stall");
+    put_dir(&sb, "box");
+    let files = sb.trash().join("files");
+    let script = format!(
+        "sleep 0.05\n\
+         mv -- '{f}/box' '{f}/box.aside'\n\
+         rm -rf -- '{f}/box.aside'\n\
+         mkdir -p -- '{f}/box/sub'\n\
+         printf SECRET > '{f}/box/sub/a'\n",
+        f = files.display(),
+    );
+    let pin = trash_pin(&sb);
+    let out = run_drm(
+        &sb,
+        &["rm", "-f", "--drm", &pin, "--id=box"],
+        &[
+            ("RTRASH_FAKE_DRM", "fail"),
+            ("RTRASH_TEST_BEFORE_RENAME", script.as_str()),
+        ],
+    );
+    let err = stderr_of(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(
+        bytes_under(&sb.trash(), b"SECRET"),
+        "recycled inode deleted\n{err}"
+    );
+    assert!(sb.trash().join("info/box.trashinfo").is_file(), "{err}");
+    assert!(!err.contains("Permanently removed 1 item"), "{err}");
+}
+
+/// A recycle after the capture rename, at the post-rename stat or at the
+/// unlink's own stat, cannot reuse the pinned directory. Dropping the pin
+/// before either hook lets the new directory take that inode, and this
+/// exits 0. The retry is what makes the reuse reliable when other tests
+/// are allocating inodes at the same time. While the pin is open the
+/// inode cannot come back, so every retry still misses.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn drm_stall_after_the_capture_rename_cannot_reuse_the_inode() {
+    // `filled` is the post-rename window: a match deletes the tree by name.
+    // `empty` is the unlink window: a match rmdirs the directory.
+    let filled = "\
+q=\"$RTRASH_QUARANTINE_DIR/$RTRASH_QUARANTINE_NAME\"
+ino=$(stat -c %i -- \"$q\")
+mv -- \"$q\" \"$q.aside\"
+rm -rf -- \"$q.aside\"
+n=0
+while [ \"$n\" -lt 50 ]; do
+    mkdir -p -- \"$q/sub\"
+    if [ \"$(stat -c %i -- \"$q\")\" = \"$ino\" ]; then
+        break
+    fi
+    rm -rf -- \"$q\"
+    n=$((n + 1))
+done
+mkdir -p -- \"$q/sub\"
+printf SECRET > \"$q/sub/a\"
+";
+    let empty = "\
+q=\"$RTRASH_QUARANTINE_DIR/$RTRASH_QUARANTINE_NAME\"
+ino=$(stat -c %i -- \"$q\")
+mv -- \"$q\" \"$q.aside\"
+rm -rf -- \"$q.aside\"
+n=0
+while [ \"$n\" -lt 50 ]; do
+    mkdir -- \"$q\"
+    if [ \"$(stat -c %i -- \"$q\")\" = \"$ino\" ]; then
+        break
+    fi
+    rm -rf -- \"$q\"
+    n=$((n + 1))
+done
+mkdir -p -- \"$q\"
+printf SECRET > \"$q.mark\"
+";
+    for (tag, key, script) in [
+        ("drm-ino-post", "RTRASH_TEST_IN_QUARANTINE", filled),
+        ("drm-ino-unlink", "RTRASH_TEST_BEFORE_UNLINK", empty),
+    ] {
+        let sb = Sandbox::new(tag);
+        put_dir(&sb, "box");
+        let pin = trash_pin(&sb);
+        let out = run_drm(
+            &sb,
+            &["rm", "-f", "--drm", &pin, "--id=box"],
+            &[("RTRASH_FAKE_DRM", "fail"), (key, script)],
+        );
+        let err = stderr_of(&out);
+        assert_eq!(out.status.code(), Some(1), "{tag}\n{err}");
+        assert!(
+            bytes_under(&sb.trash(), b"SECRET"),
+            "{tag}: recycled inode deleted\n{err}"
+        );
+        assert!(
+            sb.trash().join("info/box.trashinfo").is_file(),
+            "{tag}\n{err}"
+        );
+        assert!(!err.contains("Permanently removed"), "{tag}\n{err}");
+    }
+}
+
+/// A name that disappears inside the pinned delete is not a removal.
+/// Returning success from that NotFound drops the record and prints
+/// "Permanently removed" while the bytes sit beside the name.
+#[test]
+fn drm_name_gone_at_the_pinned_delete_is_not_success() {
+    let sb = Sandbox::new("drm-gone-pin");
+    put_dir(&sb, "box");
+    let files = sb.trash().join("files");
+    let script = format!("mv -- '{b}' '{b}.real'", b = files.join("box").display());
+    let pin = trash_pin(&sb);
+    let out = run_drm(
+        &sb,
+        &["rm", "-f", "--drm", &pin, "--id=box"],
+        &[
+            ("RTRASH_FAKE_DRM", "fail"),
+            ("RTRASH_TEST_ON_FALLBACK", script.as_str()),
+        ],
+    );
+    let err = stderr_of(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("was gone"), "{err}");
+    assert!(!err.contains("changed while drm ran"), "{err}");
+    assert!(!err.contains("before drm"), "{err}");
+    assert!(!err.contains("Permanently removed"), "{err}");
+    assert!(sb.trash().join("info/box.trashinfo").is_file(), "{err}");
+    assert_eq!(
+        fs::read(files.join("box.real/sub/a")).unwrap(),
+        b"a",
+        "{err}"
+    );
+}
+
+/// A name that vanishes after the staging stat, before drm starts, was
+/// gone before drm. A file is never handed to drm. A directory is not
+/// either when drm is not on PATH.
+#[test]
+fn drm_name_gone_after_the_stat_says_it_was_gone_before_drm() {
+    let sb = Sandbox::new("drm-gone-file");
+    fs::write(sb.work().join("note"), b"NOTE").unwrap();
+    assert!(sb.run(&["put", "note"]).status.success());
+    let files = sb.trash().join("files");
+    let script = format!("mv -- '{n}' '{n}.aside'", n = files.join("note").display());
+    let pin = trash_pin(&sb);
+    let out = run_drm(
+        &sb,
+        &["rm", "-f", "--drm", &pin, "--id=note"],
+        &[("RTRASH_TEST_BEFORE_RENAME", script.as_str())],
+    );
+    let err = stderr_of(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("was gone before drm"), "{err}");
+    assert!(!err.contains("changed while drm ran"), "{err}");
+    assert!(sb.trash().join("info/note.trashinfo").is_file(), "{err}");
+    assert_eq!(fs::read(files.join("note.aside")).unwrap(), b"NOTE");
+    assert!(drm_log(&sb).is_none(), "{err}");
+
+    let sb = Sandbox::new("drm-gone-nodrm");
+    put_dir(&sb, "box");
+    let files = sb.trash().join("files");
+    let script = format!("mv -- '{b}' '{b}.aside'", b = files.join("box").display());
+    let pin = trash_pin(&sb);
+    let out = run_drm(
+        &sb,
+        &["rm", "-f", "--drm", &pin, "--id=box"],
+        &[
+            ("PATH", "/usr/bin:/bin"),
+            ("RTRASH_TEST_BEFORE_RENAME", script.as_str()),
+        ],
+    );
+    let err = stderr_of(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("was gone before drm"), "{err}");
+    assert!(!err.contains("changed while drm ran"), "{err}");
+    assert!(err.contains("not on PATH"), "{err}");
+    assert!(sb.trash().join("info/box.trashinfo").is_file(), "{err}");
+    assert_eq!(fs::read(files.join("box.aside/sub/a")).unwrap(), b"a");
+}
+
+/// A mode 000 directory that is not deleted gets its original mode back,
+/// including when the capture name is taken and when a later stat fails.
+/// The error names the original path after a put-back, and the path the
+/// inode still occupies when the put-back does not move it.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn drm_mode_000_is_restored_when_the_directory_stays() {
+    use std::os::unix::fs::PermissionsExt;
+    let sb = Sandbox::new("drm-mode-eexist");
+    put_dir(&sb, "shut");
+    let shut = sb.trash().join("files/shut");
+    fs::set_permissions(&shut, fs::Permissions::from_mode(0o000)).unwrap();
+    let pin = trash_pin(&sb);
+    let hook = "printf TAKEN > \"$RTRASH_QUARANTINE_DIR/$RTRASH_QUARANTINE_NAME\"";
+    let out = run_drm(
+        &sb,
+        &["rm", "-f", "--drm", &pin, "--id=shut"],
+        &[
+            ("RTRASH_FAKE_DRM", "fail"),
+            ("RTRASH_TEST_BEFORE_RENAME", hook),
+        ],
+    );
+    let err = stderr_of(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    let mode = fs::symlink_metadata(&shut).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o000, "mode left widened\n{err}");
+    assert!(bytes_under(&sb.trash(), b"TAKEN"), "{err}");
+    assert!(sb.trash().join("info/shut.trashinfo").is_file(), "{err}");
+
+    let sb = Sandbox::new("drm-mode-later");
+    put_dir(&sb, "shut");
+    let shut = sb.trash().join("files/shut");
+    fs::write(shut.join("sub/a"), b"SHUT").unwrap();
+    fs::set_permissions(&shut, fs::Permissions::from_mode(0o000)).unwrap();
+    let pin = trash_pin(&sb);
+    let out = run_drm(
+        &sb,
+        &["rm", "-f", "--drm", &pin, "--id=shut"],
+        &[
+            ("RTRASH_FAKE_DRM", "fail"),
+            ("RTRASH_TEST_FAIL_DELETE", "sub"),
+        ],
+    );
+    let err = stderr_of(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    let mode = fs::symlink_metadata(&shut).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o000, "mode left widened\n{err}");
+    assert!(err.contains("files/shut"), "{err}");
+    assert!(!err.contains(".rtrash-q-"), "{err}");
+    assert!(sb.trash().join("info/shut.trashinfo").is_file(), "{err}");
+    reveal(&sb.trash());
+    assert_eq!(fs::read(shut.join("sub/a")).unwrap(), b"SHUT", "{err}");
+
+    let sb = Sandbox::new("drm-mode-held");
+    put_dir(&sb, "shut");
+    let shut = sb.trash().join("files/shut");
+    fs::set_permissions(&shut, fs::Permissions::from_mode(0o000)).unwrap();
+    let pin = trash_pin(&sb);
+    let hook = "\
+q=\"$RTRASH_QUARANTINE_DIR/$RTRASH_QUARANTINE_NAME\"
+mv -- \"$q\" \"$q.held\"
+mkdir -p -- \"$q/sub\"
+printf SECRET > \"$q/sub/a\"
+";
+    let out = run_drm(
+        &sb,
+        &["rm", "-f", "--drm", &pin, "--id=shut"],
+        &[
+            ("RTRASH_FAKE_DRM", "fail"),
+            ("RTRASH_TEST_BEFORE_UNLINK", hook),
+        ],
+    );
+    let err = stderr_of(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    let held = path_ending(&sb.trash(), ".held").expect(&err);
+    let mode = fs::symlink_metadata(&held).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o000, "mode left widened\n{err}");
+    assert!(err.contains(".held"), "{err}");
+    assert!(bytes_under(&sb.trash(), b"SECRET"), "{err}");
+    assert!(sb.trash().join("info/shut.trashinfo").is_file(), "{err}");
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn path_ending(dir: &Path, suffix: &str) -> Option<PathBuf> {
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&d) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let name = entry.file_name();
+            let path = entry.path();
+            if name.to_string_lossy().ends_with(suffix) {
+                return Some(path);
+            }
+            if path.is_dir() {
+                stack.push(path);
+            }
+        }
+    }
+    None
+}
+
+/// The file fallback checks the source, then unlinks that name. A plant
+/// after that check and before the link count is the entry removed.
+/// The later stat is false, and the pin's link count does not drop.
+/// Removing only the count check leaves this test passing.
+/// `drm_link_fallback_count_must_drop_after_the_later_stat` fails when
+/// that check is removed.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn drm_link_fallback_does_not_unlink_a_replaced_file() {
+    let sb = Sandbox::new("drm-fb-link");
+    fs::write(sb.work().join("note"), b"NOTE").unwrap();
+    assert!(sb.run(&["put", "note"]).status.success());
+    let files = sb.trash().join("files");
+    let note = files.join("note");
+    let real = files.join("note.real");
+    let script = format!(
+        "mv -- '{n}' '{r}'\nprintf SECRET > '{n}'\n",
+        n = note.display(),
+        r = real.display()
+    );
+    let pin = trash_pin(&sb);
+    let out = run_drm(
+        &sb,
+        &["rm", "-f", "--drm", &pin, "--id=note"],
+        &[
+            ("RTRASH_TEST_LINK_FALLBACK", "1"),
+            ("RTRASH_TEST_AFTER_LINK", script.as_str()),
+        ],
+    );
+    let err = stderr_of(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(!err.contains("Permanently removed"), "{err}");
+    assert!(err.contains("different entry was removed"), "{err}");
+    assert!(err.contains("still at"), "{err}");
+    assert!(!note.exists(), "planted name was left\n{err}");
+    assert_eq!(fs::read(&real).unwrap(), b"NOTE", "{err}");
+    assert!(sb.trash().join("info/note.trashinfo").is_file(), "{err}");
+}
+
+/// Without a no-replace rename, a directory is moved with renameat. A file
+/// or a non-empty directory planted on the capture name is left untouched.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn drm_link_fallback_renames_a_directory_and_leaves_a_blocker() {
+    let sb = Sandbox::new("drm-fb-dir");
+    put_dir(&sb, "box");
+    let pin = trash_pin(&sb);
+    let out = run_drm(
+        &sb,
+        &["rm", "-f", "--drm", &pin, "--id=box"],
+        &[
+            ("RTRASH_FAKE_DRM", "fail"),
+            ("RTRASH_TEST_LINK_FALLBACK", "1"),
+        ],
+    );
+    let err = stderr_of(&out);
+    assert!(out.status.success(), "{err}");
+    assert!(!sb.trash().join("files/box").exists(), "{err}");
+    assert!(!sb.trash().join("info/box.trashinfo").exists(), "{err}");
+    for entry in fs::read_dir(sb.trash()).unwrap() {
+        let name = entry.unwrap().file_name();
+        assert!(
+            !name.to_string_lossy().starts_with(".rtrash-q-"),
+            "left {}",
+            name.to_string_lossy()
+        );
+    }
+
+    let sb = Sandbox::new("drm-fb-file");
+    put_dir(&sb, "box");
+    let pin = trash_pin(&sb);
+    let hook = "printf PLANTED > \"$RTRASH_QUARANTINE_DIR/$RTRASH_QUARANTINE_NAME\"";
+    let out = run_drm(
+        &sb,
+        &["rm", "-f", "--drm", &pin, "--id=box"],
+        &[
+            ("RTRASH_FAKE_DRM", "fail"),
+            ("RTRASH_TEST_LINK_FALLBACK", "1"),
+            ("RTRASH_TEST_BEFORE_RENAME", hook),
+        ],
+    );
+    let err = stderr_of(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(
+        bytes_under(&sb.trash(), b"PLANTED"),
+        "planted file replaced\n{err}"
+    );
+    assert!(sb.trash().join("files/box").is_dir(), "{err}");
+    assert_eq!(fs::read(sb.trash().join("files/box/sub/a")).unwrap(), b"a");
+    assert!(sb.trash().join("info/box.trashinfo").is_file(), "{err}");
+
+    let sb = Sandbox::new("drm-fb-full");
+    put_dir(&sb, "box");
+    let pin = trash_pin(&sb);
+    let hook = "\
+mkdir -p -- \"$RTRASH_QUARANTINE_DIR/$RTRASH_QUARANTINE_NAME/sub\"
+printf KEEP > \"$RTRASH_QUARANTINE_DIR/$RTRASH_QUARANTINE_NAME/sub/a\"
+";
+    let out = run_drm(
+        &sb,
+        &["rm", "-f", "--drm", &pin, "--id=box"],
+        &[
+            ("RTRASH_FAKE_DRM", "fail"),
+            ("RTRASH_TEST_LINK_FALLBACK", "1"),
+            ("RTRASH_TEST_BEFORE_RENAME", hook),
+        ],
+    );
+    let err = stderr_of(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(
+        bytes_under(&sb.trash(), b"KEEP"),
+        "planted directory replaced\n{err}"
+    );
+    assert!(sb.trash().join("files/box").is_dir(), "{err}");
+    assert_eq!(fs::read(sb.trash().join("files/box/sub/a")).unwrap(), b"a");
+    assert!(sb.trash().join("info/box.trashinfo").is_file(), "{err}");
+}
+
+/// An empty directory swapped onto the quarantine name is not removed
+/// when the hold drops. The name is no longer the directory we created.
+#[test]
+fn drm_swapped_quarantine_directory_is_left() {
+    let sb = Sandbox::new("drm-q-swap");
+    put_dir(&sb, "box");
+    let pin = trash_pin(&sb);
+    let hook = "\
+parent=$(dirname -- \"$RTRASH_QUARANTINE_DIR\")
+base=$(basename -- \"$RTRASH_QUARANTINE_DIR\")
+mv -- \"$RTRASH_QUARANTINE_DIR\" \"$parent/$base.real\"
+mkdir -- \"$parent/$base\"
+";
+    let out = run_drm(
+        &sb,
+        &["rm", "-f", "--drm", &pin, "--id=box"],
+        &[
+            ("RTRASH_FAKE_DRM", "fail"),
+            ("RTRASH_TEST_BEFORE_UNLINK", hook),
+        ],
+    );
+    let err = stderr_of(&out);
+    let mut planted = false;
+    let mut real = false;
+    for entry in fs::read_dir(sb.trash()).unwrap() {
+        let name = entry.unwrap().file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with(".rtrash-q-") {
+            continue;
+        }
+        if name.ends_with(".real") {
+            real = true;
+        } else {
+            planted = true;
+        }
+    }
+    assert!(planted, "empty quarantine name was removed\n{err}");
+    assert!(real, "renamed quarantine is gone\n{err}");
+    assert!(err.contains("not the quarantine directory"), "{err}");
+}
+
+/// Moving the open quarantine directory out of the trash must not take the payload with it.
+/// The rename follows that directory descriptor.
+/// On Linux a watcher records every name that enters the moved directory.
+/// The check after the rename would put the payload back.
+/// An empty directory at the end does not show that the payload stayed out.
+#[test]
+fn drm_moved_quarantine_does_not_take_the_payload() {
+    let sb = Sandbox::new("drm-q-moved");
+    put_dir(&sb, "box");
+    let outside = sb.root.join("outside");
+    fs::create_dir(&outside).unwrap();
+    let escaped = outside.join("escaped");
+    let events = outside.join("events");
+    let ready = outside.join("ready");
+    let hook = move_quarantine_hook(&escaped, &events, &ready);
+    let pin = trash_pin(&sb);
+    let out = run_drm(
+        &sb,
+        &["rm", "-f", "--drm", &pin, "--id=box"],
+        &[
+            ("RTRASH_FAKE_DRM", "fail"),
+            ("RTRASH_TEST_BEFORE_RENAME", hook.as_str()),
+        ],
+    );
+    let err = stderr_of(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("no longer inside the trash"), "{err}");
+    assert!(!err.contains("Permanently removed"), "{err}");
+    assert_eq!(fs::read(sb.trash().join("files/box/sub/a")).unwrap(), b"a");
+    assert!(sb.trash().join("info/box.trashinfo").is_file(), "{err}");
+    assert!(escaped.is_dir(), "{err}");
+    assert!(
+        fs::read_dir(&escaped).unwrap().next().is_none(),
+        "payload left the trash\n{err}"
+    );
+    #[cfg(target_os = "linux")]
+    {
+        fs::write(escaped.join("done"), b"").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let text = loop {
+            let text = fs::read_to_string(&events).unwrap_or_default();
+            if text.lines().any(|line| line == "done") {
+                break text;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the quarantine watcher did not finish\n{text}\n{err}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        let entered: Vec<_> = text
+            .lines()
+            .filter(|line| !line.is_empty() && *line != "done")
+            .collect();
+        assert!(
+            entered.is_empty(),
+            "payload entered the quarantine directory after it left the trash: {entered:?}\n{err}"
+        );
+    }
+}
+
+/// Shell run from the pre-rename hook.
+/// On Linux it also arms an inotify watch on the moved directory.
+fn move_quarantine_hook(escaped: &Path, events: &Path, ready: &Path) -> String {
+    let mv = format!("mv -- \"$RTRASH_QUARANTINE_DIR\" '{}'\n", escaped.display());
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (events, ready);
+        mv
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let watcher = escaped.parent().unwrap().join("watch-quarantine.py");
+        fs::write(&watcher, QUARANTINE_WATCH).unwrap();
+        format!(
+            "{mv}\
+             rm -f -- '{events}' '{ready}'\n\
+             python3 -u '{watcher}' '{esc}' '{events}' '{ready}' &\n\
+             i=0\n\
+             while [ ! -f '{ready}' ]; do\n\
+               i=$((i + 1))\n\
+               [ \"$i\" -le 50 ] || exit 1\n\
+               sleep 0.05\n\
+             done\n",
+            events = events.display(),
+            ready = ready.display(),
+            watcher = watcher.display(),
+            esc = escaped.display(),
+        )
+    }
+}
+
+/// Records each name created or renamed into the directory, then exits on `done`.
+#[cfg(target_os = "linux")]
+const QUARANTINE_WATCH: &str = r#"
+import ctypes, os, select, sys
+if os.fork() > 0:
+    os._exit(0)
+os.setsid()
+null = os.open("/dev/null", os.O_RDWR)
+os.dup2(null, 0)
+os.dup2(null, 1)
+os.dup2(null, 2)
+libc = ctypes.CDLL(None, use_errno=True)
+libc.inotify_init1.argtypes = [ctypes.c_int]
+libc.inotify_init1.restype = ctypes.c_int
+libc.inotify_add_watch.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32]
+libc.inotify_add_watch.restype = ctypes.c_int
+fd = libc.inotify_init1(0x80000)
+if fd < 0:
+    sys.exit(1)
+mask = 0x100 | 0x80 | 0x40
+wd = libc.inotify_add_watch(fd, os.fsencode(sys.argv[1]), mask)
+if wd < 0:
+    sys.exit(1)
+open(sys.argv[3], "w").close()
+out = open(sys.argv[2], "w")
+while True:
+    ready, _, _ = select.select([fd], [], [], 60)
+    if not ready:
+        sys.exit(0)
+    data = os.read(fd, 4096)
+    i = 0
+    order = sys.byteorder
+    while i + 16 <= len(data):
+        ln = int.from_bytes(data[i + 12:i + 16], order)
+        raw = data[i + 16:i + 16 + ln].split(b"\0", 1)[0]
+        i += 16 + ln
+        if not raw:
+            continue
+        name = raw.decode("utf-8", "replace")
+        out.write(name + "\n")
+        out.flush()
+        if name == "done":
+            sys.exit(0)
+"#;
+
+/// Moving the quarantine directory out of the trash after the payload
+/// was renamed into it must not delete the payload there.
+#[test]
+fn drm_quarantine_moved_after_the_rename_keeps_the_payload() {
+    let sb = Sandbox::new("drm-q-moved-later");
+    put_dir(&sb, "box");
+    let outside = sb.root.join("outside");
+    fs::create_dir(&outside).unwrap();
+    let hook = format!(
+        "mv -- \"$RTRASH_QUARANTINE_DIR\" '{}/escaped'\n",
+        outside.display()
+    );
+    let pin = trash_pin(&sb);
+    let out = run_drm(
+        &sb,
+        &["rm", "-f", "--drm", &pin, "--id=box"],
+        &[
+            ("RTRASH_FAKE_DRM", "fail"),
+            ("RTRASH_TEST_IN_QUARANTINE", hook.as_str()),
+        ],
+    );
+    let err = stderr_of(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("no longer inside the trash"), "{err}");
+    assert!(!err.contains("Permanently removed"), "{err}");
+    assert_eq!(
+        fs::read(sb.trash().join("files/box/sub/a")).unwrap(),
+        b"a",
+        "{err}"
+    );
+    assert!(sb.trash().join("info/box.trashinfo").is_file(), "{err}");
+    let escaped = outside.join("escaped");
+    assert!(escaped.is_dir(), "{err}");
+    assert!(
+        fs::read_dir(&escaped).unwrap().next().is_none(),
+        "payload left the trash\n{err}"
+    );
+}
+
+/// The put-back after the quarantine directory leaves the trash moves
+/// the capture name only when that name is still the pin.
+/// A decoy at the name stays outside, with the payload.
+/// Dropping the pin comparison brings the decoy back into files/.
+#[test]
+fn drm_putback_after_escape_leaves_a_different_inode() {
+    let sb = Sandbox::new("drm-q-escape-decoy");
+    put_dir(&sb, "box");
+    let outside = sb.root.join("outside");
+    fs::create_dir(&outside).unwrap();
+    let escaped = outside.join("escaped");
+    let hook = format!(
+        "q=\"$RTRASH_QUARANTINE_DIR/$RTRASH_QUARANTINE_NAME\"\n\
+         mv -- \"$q\" \"$q.payload\"\n\
+         mkdir -p -- \"$q/sub\"\n\
+         printf DECOY > \"$q/sub/a\"\n\
+         mv -- \"$RTRASH_QUARANTINE_DIR\" '{esc}'\n",
+        esc = escaped.display(),
+    );
+    let pin = trash_pin(&sb);
+    let out = run_drm(
+        &sb,
+        &["rm", "-f", "--drm", &pin, "--id=box"],
+        &[
+            ("RTRASH_FAKE_DRM", "fail"),
+            ("RTRASH_TEST_IN_QUARANTINE", hook.as_str()),
+        ],
+    );
+    let err = stderr_of(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("no longer inside the trash"), "{err}");
+    assert!(!err.contains("Permanently removed"), "{err}");
+    assert!(sb.trash().join("info/box.trashinfo").is_file(), "{err}");
+    assert!(
+        !sb.trash().join("files/box").exists(),
+        "a different inode was put back into the trash\n{err}"
+    );
+    assert!(
+        bytes_under(&escaped, b"DECOY"),
+        "decoy left the escaped quarantine\n{err}"
+    );
+    assert!(
+        bytes_under(&escaped, b"a"),
+        "payload left the escaped quarantine\n{err}"
+    );
+    assert!(
+        !bytes_under(&sb.trash(), b"DECOY"),
+        "decoy entered the trash\n{err}"
+    );
+}
+
+/// A directory that already has the write bit is widened so its children
+/// can be listed. When a child stays, that original mode comes back.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn drm_mode_0600_is_restored_when_a_child_stays() {
+    use std::os::unix::fs::PermissionsExt;
+    let sb = Sandbox::new("drm-mode-0600");
+    put_dir(&sb, "box");
+    let box_dir = sb.trash().join("files/box");
+    fs::set_permissions(&box_dir, fs::Permissions::from_mode(0o600)).unwrap();
+    let pin = trash_pin(&sb);
+    let out = run_drm(
+        &sb,
+        &["rm", "-f", "--drm", &pin, "--id=box"],
+        &[
+            ("RTRASH_FAKE_DRM", "fail"),
+            ("RTRASH_TEST_FAIL_DELETE", "sub"),
+        ],
+    );
+    let err = stderr_of(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    let mode = fs::symlink_metadata(&box_dir).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "mode left widened\n{err}");
+    assert!(sb.trash().join("info/box.trashinfo").is_file(), "{err}");
+    assert!(!err.contains("Permanently removed"), "{err}");
+}
+
+/// Children are unlinked from a second descriptor opened on the pin.
+/// A directory swapped onto the quarantine name keeps its own child.
+/// Opening that name instead deletes the planted child.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn drm_children_are_unlinked_from_the_pin_not_the_name() {
+    let sb = Sandbox::new("drm-child-pin");
+    put_dir(&sb, "box");
+    let script = "\
+q=\"$RTRASH_QUARANTINE_DIR/$RTRASH_QUARANTINE_NAME\"
+mv -- \"$q\" \"$q.real\"
+mkdir -p -- \"$q/sub\"
+printf DECOY > \"$q/sub/a\"
+";
+    let pin = trash_pin(&sb);
+    let out = run_drm(
+        &sb,
+        &["rm", "-f", "--drm", &pin, "--id=box"],
+        &[
+            ("RTRASH_FAKE_DRM", "fail"),
+            ("RTRASH_TEST_BEFORE_CHILD_OPEN", script),
+        ],
+    );
+    let err = stderr_of(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(!err.contains("Permanently removed"), "{err}");
+    assert!(
+        bytes_under(&sb.trash(), b"DECOY"),
+        "opened the swapped name\n{err}"
+    );
+    assert!(sb.trash().join("info/box.trashinfo").is_file(), "{err}");
+}
+
+/// A swap after the first authorizing stat and before the link count
+/// removes the file then at the capture name.
+/// The later stat is false, and the pin's link count does not drop.
+/// Removing only the count check leaves this test passing.
+/// `drm_file_count_must_drop_after_the_later_stat` fails when that check
+/// is removed.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn drm_swap_after_the_unlink_stat_is_not_success() {
+    let sb = Sandbox::new("drm-unlink-swap");
+    fs::write(sb.work().join("note"), b"NOTE").unwrap();
+    fs::write(sb.work().join("keep"), b"KEEP").unwrap();
+    assert!(sb.run(&["put", "note"]).status.success());
+    assert!(sb.run(&["put", "keep"]).status.success());
+    let keep = sb.trash().join("files/keep");
+    let script = format!(
+        "q=\"$RTRASH_QUARANTINE_DIR/$RTRASH_QUARANTINE_NAME\"\n\
+         mv -- \"$q\" \"$q.aside\"\n\
+         mv -- '{k}' \"$q\"\n",
+        k = keep.display()
+    );
+    let pin = trash_pin(&sb);
+    let out = run_drm(
+        &sb,
+        &["rm", "-f", "--drm", &pin, "--id=note"],
+        &[
+            ("RTRASH_FAKE_DRM", "fail"),
+            ("RTRASH_TEST_AT_UNLINK", script.as_str()),
+        ],
+    );
+    let err = stderr_of(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(!err.contains("Permanently removed"), "{err}");
+    assert!(err.contains("different entry was removed"), "{err}");
+    assert!(err.contains("still at"), "{err}");
+    assert!(sb.trash().join("info/note.trashinfo").is_file(), "{err}");
+    assert!(bytes_under(&sb.trash(), b"NOTE"), "payload deleted\n{err}");
+    assert!(
+        !bytes_under(&sb.trash(), b"KEEP"),
+        "the swapped file was not the entry removed\n{err}"
+    );
+}
+
+/// The pin is removed before the link count is read, and an empty
+/// directory is put at the name. The count does not drop, so this is not
+/// success. Treating a count of 0 as a removal exits 0 and prints
+/// `Permanently removed 1 item`.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn drm_directory_count_must_drop() {
+    let sb = Sandbox::new("drm-dir-arm");
+    put_dir(&sb, "box");
+    let notes = sb.trash().join("dir-arm-notes");
+    let script = "\
+q=\"$RTRASH_QUARANTINE_DIR/$RTRASH_QUARANTINE_NAME\"
+notes=\"$RTRASH_QUARANTINE_DIR/../dir-arm-notes\"
+mkdir -p -- \"$notes\"
+printf '%s\n' \"$RTRASH_QUARANTINE_DIR\" > \"$notes/qdir\"
+printf '%s\n' \"$q\" > \"$notes/planted\"
+rm -rf -- \"$q\"
+mkdir -- \"$q\"
+";
+    let pin = trash_pin(&sb);
+    let out = run_drm(
+        &sb,
+        &["rm", "-f", "--drm", &pin, "--id=box"],
+        &[
+            ("RTRASH_FAKE_DRM", "fail"),
+            ("RTRASH_TEST_AT_UNLINK", script),
+        ],
+    );
+    let err = stderr_of(&out);
+    let qdir = fs::read_to_string(notes.join("qdir")).unwrap_or_default();
+    let planted = fs::read_to_string(notes.join("planted")).unwrap_or_default();
+    let qdir = qdir.trim();
+    let planted = planted.trim();
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(!err.contains("Permanently removed"), "{err}");
+    assert!(err.contains("different entry was removed"), "{err}");
+    // The pin was removed before the count, so it has no name left.
+    // The error names the quarantine directory and does not call it the payload.
+    assert!(err.contains("has no name left"), "{err}");
+    assert!(!err.contains("still at"), "{err}");
+    assert!(
+        !qdir.is_empty()
+            && err.contains(&format!(
+                "the payload has no name left; the quarantine directory is '{qdir}'"
+            )),
+        "{err}"
+    );
+    assert!(
+        !planted.is_empty() && err.contains(&format!("removed at '{planted}'")),
+        "{err}"
+    );
+    assert!(sb.trash().join("info/box.trashinfo").is_file(), "{err}");
+}
+
+/// The directory is renamed aside before the link count, and an empty
+/// directory is put at the name. The pin's count does not drop, and it
+/// is not zero. Reporting that unlink as a removal exits 0 and prints
+/// `Permanently removed 1 item`.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn drm_directory_whose_count_does_not_drop_is_kept() {
+    let sb = Sandbox::new("drm-dir-steady");
+    put_dir(&sb, "box");
+    let notes = sb.trash().join("dir-steady-notes");
+    let script = "\
+q=\"$RTRASH_QUARANTINE_DIR/$RTRASH_QUARANTINE_NAME\"
+notes=\"$RTRASH_QUARANTINE_DIR/../dir-steady-notes\"
+mkdir -p -- \"$notes\"
+printf '%s\n' \"$q\" > \"$notes/planted\"
+mv -- \"$q\" \"$q.aside\"
+mkdir -- \"$q\"
+printf KEPT > \"$q.aside/kept\"
+printf '%s\n' \"$q.aside\" > \"$notes/aside\"
+";
+    let pin = trash_pin(&sb);
+    let out = run_drm(
+        &sb,
+        &["rm", "-f", "--drm", &pin, "--id=box"],
+        &[
+            ("RTRASH_FAKE_DRM", "fail"),
+            ("RTRASH_TEST_AT_UNLINK", script),
+        ],
+    );
+    let err = stderr_of(&out);
+    let planted = fs::read_to_string(notes.join("planted")).unwrap_or_default();
+    let aside = fs::read_to_string(notes.join("aside")).unwrap_or_default();
+    let planted = planted.trim();
+    let aside = aside.trim();
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(!err.contains("Permanently removed"), "{err}");
+    assert!(err.contains("different entry was removed"), "{err}");
+    assert!(err.contains("still at"), "{err}");
+    assert!(err.contains(planted), "{err}");
+    assert!(sb.trash().join("info/box.trashinfo").is_file(), "{err}");
+    assert!(!planted.is_empty() && !Path::new(planted).exists(), "{err}");
+    assert_eq!(fs::read(Path::new(aside).join("kept")).unwrap(), b"KEPT");
+}
+
+/// A directory planted after the link count can also drop that count.
+/// The name is no longer the pin, so the drop does not show the removed
+/// entry was ours. Taking any drop as a removal exits 0.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn drm_directory_replaced_after_the_count_is_not_success() {
+    let sb = Sandbox::new("drm-dir-count-swap");
+    put_dir(&sb, "box");
+    let notes = sb.trash().join("dir-later-notes");
+    let script = "\
+q=\"$RTRASH_QUARANTINE_DIR/$RTRASH_QUARANTINE_NAME\"
+notes=\"$RTRASH_QUARANTINE_DIR/../dir-later-notes\"
+mkdir -p -- \"$notes\"
+printf '%s\n' \"$q\" > \"$notes/planted\"
+printf '%s\n' \"$RTRASH_QUARANTINE_DIR\" > \"$notes/qdir\"
+rm -rf -- \"$q\"
+mkdir -- \"$q\"
+";
+    let pin = trash_pin(&sb);
+    let out = run_drm(
+        &sb,
+        &["rm", "-f", "--drm", &pin, "--id=box"],
+        &[
+            ("RTRASH_FAKE_DRM", "fail"),
+            ("RTRASH_TEST_AFTER_COUNT", script),
+        ],
+    );
+    let err = stderr_of(&out);
+    let planted = fs::read_to_string(notes.join("planted")).unwrap_or_default();
+    let qdir = fs::read_to_string(notes.join("qdir")).unwrap_or_default();
+    let planted = planted.trim();
+    let qdir = qdir.trim();
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(!err.contains("Permanently removed"), "{err}");
+    assert!(err.contains("different entry was removed"), "{err}");
+    assert!(err.contains("has no name left"), "{err}");
+    assert!(!err.contains("still at"), "{err}");
+    assert!(!planted.is_empty() && err.contains(planted), "{err}");
+    assert!(!qdir.is_empty() && err.contains(qdir), "{err}");
+    assert!(sb.trash().join("info/box.trashinfo").is_file(), "{err}");
+}
+
+/// A file planted after the link count can also drop that count. The
+/// name is no longer the pin, so the drop does not show the removed
+/// entry was ours. Taking any drop as a removal exits 0.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn drm_file_replaced_after_the_count_is_not_success() {
+    let sb = Sandbox::new("drm-count-swap");
+    fs::write(sb.work().join("note"), b"NOTE").unwrap();
+    assert!(sb.run(&["put", "note"]).status.success());
+    let script = "\
+q=\"$RTRASH_QUARANTINE_DIR/$RTRASH_QUARANTINE_NAME\"
+rm -f -- \"$q\"
+printf SECRET > \"$q\"
+";
+    let pin = trash_pin(&sb);
+    let out = run_drm(
+        &sb,
+        &["rm", "-f", "--drm", &pin, "--id=note"],
+        &[("RTRASH_TEST_AFTER_COUNT", script)],
+    );
+    let err = stderr_of(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(!err.contains("Permanently removed"), "{err}");
+    assert!(err.contains("different entry was removed"), "{err}");
+    assert!(err.contains("has no name left"), "{err}");
+    assert!(!err.contains("still at"), "{err}");
+    assert!(sb.trash().join("info/note.trashinfo").is_file(), "{err}");
+}
+
+/// The link fallback has the same gap. A file planted after its link
+/// count, which also drops that count, is not a successful removal.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn drm_link_fallback_replaced_after_the_count_is_not_success() {
+    let sb = Sandbox::new("drm-link-count");
+    fs::write(sb.work().join("note"), b"NOTE").unwrap();
+    assert!(sb.run(&["put", "note"]).status.success());
+    let note = sb.trash().join("files/note");
+    let script = format!(
+        "rm -f -- '{n}'\nprintf SECRET > '{n}'\n",
+        n = note.display()
+    );
+    let pin = trash_pin(&sb);
+    let out = run_drm(
+        &sb,
+        &["rm", "-f", "--drm", &pin, "--id=note"],
+        &[
+            ("RTRASH_TEST_LINK_FALLBACK", "1"),
+            ("RTRASH_TEST_AFTER_LINK_COUNT", script.as_str()),
+        ],
+    );
+    let err = stderr_of(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(!err.contains("Permanently removed"), "{err}");
+    assert!(err.contains("different entry was removed"), "{err}");
+    // The pin was unlinked before the count, so its path cannot be read.
+    // The error names the source and no path.
+    assert!(!err.contains("still at"), "{err}");
+    assert!(!note.exists(), "planted name was left\n{err}");
+    assert!(bytes_under(&sb.trash(), b"NOTE"), "payload deleted\n{err}");
+    assert!(sb.trash().join("info/note.trashinfo").is_file(), "{err}");
+}
+
+/// Every name of the pin is removed before the file fallback reads the
+/// link count, and a new file is put at the source.
+/// The count is already 0, so it did not drop.
+/// Treating 0 as success makes the rename look done.
+/// The missing quarantine name is then reported as gone.
+/// The check in place says a different entry was removed at the source name.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn drm_link_fallback_already_zero_count_is_not_success() {
+    let sb = Sandbox::new("drm-link-zero");
+    fs::write(sb.work().join("note"), b"NOTE").unwrap();
+    assert!(sb.run(&["put", "note"]).status.success());
+    let note = sb.trash().join("files/note");
+    let trash = sb.trash();
+    let script = format!(
+        "q=$(find '{t}' -mindepth 1 -maxdepth 1 -type d -name '.rtrash-q-*')\n\
+         rm -f -- '{n}' \"$q\"/*\n\
+         printf SECRET > '{n}'\n",
+        t = trash.display(),
+        n = note.display()
+    );
+    let pin = trash_pin(&sb);
+    let out = run_drm(
+        &sb,
+        &["rm", "-f", "--drm", &pin, "--id=note"],
+        &[
+            ("RTRASH_TEST_LINK_FALLBACK", "1"),
+            ("RTRASH_TEST_AFTER_LINK", script.as_str()),
+        ],
+    );
+    let err = stderr_of(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(!err.contains("Permanently removed"), "{err}");
+    assert!(err.contains("different entry was removed"), "{err}");
+    assert!(err.contains("at the source name"), "{err}");
+    assert!(!err.contains("still at"), "{err}");
+    assert!(!note.exists(), "planted name was left\n{err}");
+    assert!(sb.trash().join("info/note.trashinfo").is_file(), "{err}");
+}
+
+/// The pin keeps another link, so the opened path is "(deleted)" and the
+/// count is not zero. The error names the quarantine directory. It does
+/// not say the payload has no name left, and it does not say the payload
+/// is still there.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn drm_unreadable_pin_with_a_link_names_the_quarantine_directory() {
+    let sb = Sandbox::new("drm-pin-link");
+    fs::write(sb.work().join("note"), b"NOTE").unwrap();
+    assert!(sb.run(&["put", "note"]).status.success());
+    let notes = sb.trash().join("pin-link-notes");
+    let script = "\
+q=\"$RTRASH_QUARANTINE_DIR/$RTRASH_QUARANTINE_NAME\"
+notes=\"$RTRASH_QUARANTINE_DIR/../pin-link-notes\"
+mkdir -p -- \"$notes\"
+ln -- \"$q\" \"$q.kept\"
+printf '%s\n' \"$q.kept\" > \"$notes/kept\"
+printf '%s\n' \"$RTRASH_QUARANTINE_DIR\" > \"$notes/qdir\"
+rm -f -- \"$q\"
+printf SECRET > \"$q\"
+";
+    let pin = trash_pin(&sb);
+    let out = run_drm(
+        &sb,
+        &["rm", "-f", "--drm", &pin, "--id=note"],
+        &[("RTRASH_TEST_AT_UNLINK", script)],
+    );
+    let err = stderr_of(&out);
+    let kept = fs::read_to_string(notes.join("kept")).unwrap_or_default();
+    let qdir = fs::read_to_string(notes.join("qdir")).unwrap_or_default();
+    let kept = kept.trim();
+    let qdir = qdir.trim();
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(!err.contains("Permanently removed"), "{err}");
+    assert!(err.contains("different entry was removed"), "{err}");
+    assert!(err.contains("payload's path could not be read"), "{err}");
+    assert!(!err.contains("has no name left"), "{err}");
+    assert!(!err.contains("still at"), "{err}");
+    assert!(
+        !qdir.is_empty()
+            && err.contains(&format!(
+                "the payload's path could not be read; the quarantine directory is '{qdir}'"
+            )),
+        "{err}"
+    );
+    assert!(sb.trash().join("info/note.trashinfo").is_file(), "{err}");
+    assert!(
+        !kept.is_empty() && fs::read(kept).unwrap() == b"NOTE",
+        "{err}"
+    );
+}
+
+/// The later stat sees the directory, then it is moved aside and an empty
+/// directory is put at the name. The unlink removes that empty directory.
+/// The pin's link count does not drop, so this is not success.
+/// Removing the count check exits 0 and prints `Permanently removed 1 item`.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn drm_directory_count_must_drop_after_the_later_stat() {
+    let sb = Sandbox::new("drm-dir-still-count");
+    put_dir(&sb, "box");
+    let notes = sb.trash().join("dir-still-notes");
+    let script = "\
+q=\"$RTRASH_QUARANTINE_DIR/$RTRASH_QUARANTINE_NAME\"
+notes=\"$RTRASH_QUARANTINE_DIR/../dir-still-notes\"
+mkdir -p -- \"$notes\"
+mv -- \"$q\" \"$q.aside\"
+mkdir -- \"$q\"
+printf KEPT > \"$q.aside/kept\"
+printf '%s\n' \"$q\" > \"$notes/planted\"
+printf '%s\n' \"$q.aside\" > \"$notes/aside\"
+";
+    let pin = trash_pin(&sb);
+    let out = run_drm(
+        &sb,
+        &["rm", "-f", "--drm", &pin, "--id=box"],
+        &[
+            ("RTRASH_FAKE_DRM", "fail"),
+            ("RTRASH_TEST_AFTER_STILL", script),
+        ],
+    );
+    let err = stderr_of(&out);
+    let planted = fs::read_to_string(notes.join("planted")).unwrap_or_default();
+    let aside = fs::read_to_string(notes.join("aside")).unwrap_or_default();
+    let planted = planted.trim();
+    let aside = aside.trim();
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(!err.contains("Permanently removed"), "{err}");
+    assert!(err.contains("different entry was removed"), "{err}");
+    assert!(err.contains(&format!("still at '{aside}'")), "{err}");
+    assert!(err.contains(planted), "{err}");
+    assert!(sb.trash().join("info/box.trashinfo").is_file(), "{err}");
+    assert!(!planted.is_empty() && !Path::new(planted).exists(), "{err}");
+    assert_eq!(fs::read(Path::new(aside).join("kept")).unwrap(), b"KEPT");
+}
+
+/// The later stat sees the file, then it is moved aside and another file
+/// is put at the name. The unlink removes that planted file.
+/// The pin's link count does not drop, so this is not success.
+/// Removing the count check exits 0 and prints `Permanently removed 1 item`.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn drm_file_count_must_drop_after_the_later_stat() {
+    let sb = Sandbox::new("drm-file-still-count");
+    fs::write(sb.work().join("note"), b"NOTE").unwrap();
+    assert!(sb.run(&["put", "note"]).status.success());
+    let notes = sb.trash().join("file-still-notes");
+    let script = "\
+q=\"$RTRASH_QUARANTINE_DIR/$RTRASH_QUARANTINE_NAME\"
+notes=\"$RTRASH_QUARANTINE_DIR/../file-still-notes\"
+mkdir -p -- \"$notes\"
+mv -- \"$q\" \"$q.aside\"
+printf SECRET > \"$q\"
+printf '%s\n' \"$q.aside\" > \"$notes/aside\"
+";
+    let pin = trash_pin(&sb);
+    let out = run_drm(
+        &sb,
+        &["rm", "-f", "--drm", &pin, "--id=note"],
+        &[("RTRASH_TEST_AFTER_STILL", script)],
+    );
+    let err = stderr_of(&out);
+    let aside = fs::read_to_string(notes.join("aside")).unwrap_or_default();
+    let aside = aside.trim();
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(!err.contains("Permanently removed"), "{err}");
+    assert!(err.contains("different entry was removed"), "{err}");
+    assert!(err.contains(&format!("still at '{aside}'")), "{err}");
+    assert!(sb.trash().join("info/note.trashinfo").is_file(), "{err}");
+    assert!(
+        !aside.is_empty() && fs::read(aside).unwrap() == b"NOTE",
+        "{err}"
+    );
+}
+
+/// The link fallback's later stat sees the source, then that name is
+/// moved aside and another file is put there. The unlink removes the
+/// planted file. The pin's link count does not drop, so this is not
+/// success. Removing the count check exits 0 and prints
+/// `Permanently removed 1 item`.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn drm_link_fallback_count_must_drop_after_the_later_stat() {
+    let sb = Sandbox::new("drm-link-still-count");
+    fs::write(sb.work().join("note"), b"NOTE").unwrap();
+    assert!(sb.run(&["put", "note"]).status.success());
+    let note = sb.trash().join("files/note");
+    let aside = sb.trash().join("files/note.aside");
+    let script = format!(
+        "mv -- '{n}' '{a}'\nprintf SECRET > '{n}'\n",
+        n = note.display(),
+        a = aside.display()
+    );
+    let pin = trash_pin(&sb);
+    let out = run_drm(
+        &sb,
+        &["rm", "-f", "--drm", &pin, "--id=note"],
+        &[
+            ("RTRASH_TEST_LINK_FALLBACK", "1"),
+            ("RTRASH_TEST_AFTER_LINK_STILL", script.as_str()),
+        ],
+    );
+    let err = stderr_of(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(!err.contains("Permanently removed"), "{err}");
+    assert!(err.contains("different entry was removed"), "{err}");
+    assert!(
+        err.contains(&format!("still at '{}'", aside.display())),
+        "{err}"
+    );
+    assert!(!note.exists(), "planted name was left\n{err}");
+    assert_eq!(fs::read(&aside).unwrap(), b"NOTE", "{err}");
+    assert!(sb.trash().join("info/note.trashinfo").is_file(), "{err}");
+}
+
+/// The source can be replaced after `linkat` and before the source check.
+/// The new name can be the pin's last one, so it stays.
+/// The planted file stays, and the payload stays in the trash.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn drm_link_fallback_leaves_the_pin_when_the_source_changes_first() {
+    let sb = Sandbox::new("drm-link-before");
+    fs::write(sb.work().join("note"), b"NOTE").unwrap();
+    assert!(sb.run(&["put", "note"]).status.success());
+    let note = sb.trash().join("files/note");
+    let script = format!(
+        "rm -f -- '{n}'\nprintf SECRET > '{n}'\n",
+        n = note.display()
+    );
+    let pin = trash_pin(&sb);
+    let out = run_drm(
+        &sb,
+        &["rm", "-f", "--drm", &pin, "--id=note"],
+        &[
+            ("RTRASH_TEST_LINK_FALLBACK", "1"),
+            ("RTRASH_TEST_AFTER_LINKAT", script.as_str()),
+        ],
+    );
+    let err = stderr_of(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(!err.contains("Permanently removed"), "{err}");
+    assert!(bytes_under(&sb.trash(), b"NOTE"), "payload deleted\n{err}");
+    assert_eq!(fs::read(&note).unwrap(), b"SECRET", "{err}");
+    assert!(err.contains("the new link was left"), "{err}");
+    assert!(err.contains("the payload is at"), "{err}");
+    assert!(sb.trash().join("info/note.trashinfo").is_file(), "{err}");
+}
+
+/// The source unlink can fail after the source stops being the pin.
+/// The new link stays, because it can be the pin's last name.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn drm_link_fallback_keeps_the_pin_when_the_source_unlink_fails() {
+    let sb = Sandbox::new("drm-link-unlink-fail");
+    fs::write(sb.work().join("note"), b"NOTE").unwrap();
+    assert!(sb.run(&["put", "note"]).status.success());
+    let note = sb.trash().join("files/note");
+    let script = format!(
+        "rm -f -- '{n}'\nmkdir -p -- '{n}/sub'\nprintf KEEP > '{n}/sub/a'\n",
+        n = note.display()
+    );
+    let pin = trash_pin(&sb);
+    let out = run_drm(
+        &sb,
+        &["rm", "-f", "--drm", &pin, "--id=note"],
+        &[
+            ("RTRASH_TEST_LINK_FALLBACK", "1"),
+            ("RTRASH_TEST_AFTER_LINK_STILL", script.as_str()),
+        ],
+    );
+    let err = stderr_of(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(!err.contains("Permanently removed"), "{err}");
+    assert!(bytes_under(&sb.trash(), b"NOTE"), "payload deleted\n{err}");
+    assert_eq!(fs::read(note.join("sub/a")).unwrap(), b"KEEP", "{err}");
+    assert!(err.contains("the new link was left"), "{err}");
+    assert!(err.contains("the payload is at"), "{err}");
+    assert!(sb.trash().join("info/note.trashinfo").is_file(), "{err}");
+}
+
+/// `info/` swapped after the fallback recheck and before `commit_pins`.
+/// The payload stays, and verbose does not call it removed.
+#[test]
+fn drm_info_swap_before_commit_does_not_say_removed() {
+    let sb = Sandbox::new("drm-commit-stop");
+    put_dir(&sb, "box");
+    let trash = sb.trash();
+    let hook = format!(
+        "mv -- '{t}/info' '{t}/info.real'\nmkdir -- '{t}/info'\n",
+        t = trash.display()
+    );
+    let pin = trash_pin(&sb);
+    let out = run_drm(
+        &sb,
+        &["empty", "--plain", "-v", "--all", "--drm", &pin],
+        &[
+            ("RTRASH_FAKE_DRM", "fail"),
+            ("RTRASH_TEST_ON_FALLBACK", hook.as_str()),
+        ],
+    );
+    let err = stderr_of(&out);
+    let stdout = stdout_of(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(
+        !stdout.contains("removed "),
+        "verbose called a staying payload removed\n{stdout}\n{err}"
+    );
+    assert!(err.contains("Removed 0"), "{err}");
+    assert!(err.contains("different directory"), "{err}");
+    assert!(sb.trash().join("files/box").exists(), "{err}");
+    assert!(
+        sb.trash().join("info.real/box.trashinfo").is_file(),
+        "{err}"
+    );
+}

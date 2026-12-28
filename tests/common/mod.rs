@@ -341,6 +341,7 @@ pub fn rtrash(home: &Path) -> Command {
         .env("XDG_CONFIG_HOME", home.join(".config"))
         .env("RTRASH_MACOS_TRASH", "freedesktop")
         .env("RTRASH_TEST_BIN_DIR", test_bin(home))
+        .env_remove("RTRASH_DRM")
         .env_remove("RTRASH_NO_PERMANENT")
         .env_remove("RTRASH_MAX_PERMANENT")
         .env_remove("RTRASH_ALLOW_ROOTS")
@@ -427,10 +428,14 @@ pub enum Real {
 /// trash, and the suite must leave the real cache untouched. A later
 /// `.env` wins.
 pub fn rtrash_real(why: Real) -> Command {
-    let _ = why;
     install_catalog_guard();
     let mut c = Command::new(bin());
     c.env("XDG_CACHE_HOME", real_run_cache());
+    // Finder builders must not inherit RTRASH_DRM. The flag refuses the
+    // Finder Trash, and a later `.env` still wins.
+    if matches!(why, Real::Finder) {
+        c.env_remove("RTRASH_DRM");
+    }
     c
 }
 
