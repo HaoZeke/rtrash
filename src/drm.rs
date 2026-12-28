@@ -1688,7 +1688,7 @@ fn link_file_checked(
 /// readable pin path, the error names the source name and no path.
 #[cfg(not(target_os = "macos"))]
 fn replaced_source(pin: Option<&OwnedFd>) -> io::Error {
-    let still = pin.and_then(|pin| descriptor_path(pin.as_raw_fd()));
+    let still = pin.and_then(pin_path);
     match still {
         Some(path) => {
             let shown = crate::util::err_path(&path);
@@ -1867,12 +1867,12 @@ impl Captured<'_> {
         if same_pin(pin, self.files, self.name_c) {
             return changed_payload(self.root, self.name, why);
         }
-        if same_pin(pin, self.qfd, self.unique_c) {
-            let shown = crate::util::err_path(&self.qdir.join(self.unique));
+        if let Some(at) = quarantined_path(pin, self.qfd, self.qdir, self.unique) {
+            let shown = crate::util::err_path(&at);
             let changed = changed_payload(self.root, self.name, why);
             return io::Error::other(format!("{changed}; left '{shown}'"));
         }
-        if let Some(path) = descriptor_path(pin.as_raw_fd()) {
+        if let Some(path) = pin_path(pin) {
             let shown = crate::util::err_path(&path);
             let changed = changed_payload(self.root, self.name, why);
             return io::Error::other(format!("{changed}; the inode is at '{shown}'"));
@@ -1886,6 +1886,65 @@ fn same_pin(pin: &OwnedFd, dir: libc::c_int, name: &CStr) -> bool {
         (Ok(want), Ok((id, _))) => id == want,
         _ => false,
     }
+}
+
+/// True when `path` itself is the inode `pin` holds.
+/// The last component is not followed.
+/// A moved quarantine directory can leave another inode at that path.
+fn path_names_pin(path: &Path, pin: &OwnedFd) -> bool {
+    id_of(pin.as_raw_fd()).is_ok_and(|want| path_names_id(path, want))
+}
+
+/// True when `path` itself is the inode `want` names.
+fn path_names_id(path: &Path, want: Id) -> bool {
+    let Ok(c) = cstring(path.as_os_str()) else {
+        return false;
+    };
+    let mut named: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: lstat(2) of the path an error would show. The last
+    // component is not followed, so a symlink there is not the pin.
+    if unsafe { libc::lstat(c.as_ptr(), &mut named) } != 0 {
+        return false;
+    }
+    named.st_dev as u64 == want.dev && named.st_ino as u64 == want.ino
+}
+
+/// Where the pin is now, when the kernel names a path that is still it.
+fn pin_path(pin: &OwnedFd) -> Option<PathBuf> {
+    descriptor_path(pin.as_raw_fd()).filter(|path| path_names_pin(path, pin))
+}
+
+/// A path to the pin in the open quarantine directory, when one is still
+/// the pin. The kernel's path for that directory follows it when it moves.
+/// A file pin's own path does not: it stays on the name it was opened by.
+fn quarantined_path(
+    pin: &OwnedFd,
+    qfd: libc::c_int,
+    qdir: &Path,
+    unique: &OsStr,
+) -> Option<PathBuf> {
+    quarantined_id_path(id_of(pin.as_raw_fd()).ok()?, qfd, qdir, unique)
+}
+
+/// A path to the inode `want` in the open quarantine directory.
+fn quarantined_id_path(want: Id, qfd: libc::c_int, qdir: &Path, unique: &OsStr) -> Option<PathBuf> {
+    let at = qdir.join(unique);
+    if path_names_id(&at, want) {
+        return Some(at);
+    }
+    let moved = descriptor_path(qfd)?.join(unique);
+    path_names_id(&moved, want).then_some(moved)
+}
+
+/// A path to the entry now at `unique` in the open quarantine directory.
+fn quarantined_entry_path(
+    qfd: libc::c_int,
+    qdir: &Path,
+    unique_c: &CStr,
+    unique: &OsStr,
+) -> Option<PathBuf> {
+    let (id, _) = stated(qfd, unique_c).ok()?;
+    quarantined_id_path(id, qfd, qdir, unique)
 }
 
 fn live_id(pin: Option<&OwnedFd>, saved: Id) -> io::Result<Id> {
@@ -1979,17 +2038,8 @@ fn descriptor_path(fd: libc::c_int) -> Option<PathBuf> {
     if end == 0 {
         return None;
     }
-    let path = CString::new(&buf[..end]).ok()?;
-    let mut named: libc::stat = unsafe { std::mem::zeroed() };
-    // SAFETY: lstat(2) of the path F_GETPATH returned.
-    if unsafe { libc::lstat(path.as_ptr(), &mut named) } != 0 {
-        return None;
-    }
-    let want = id_of(fd).ok()?;
-    if named.st_dev as u64 != want.dev || named.st_ino as u64 != want.ino {
-        return None;
-    }
-    Some(PathBuf::from(OsStr::from_bytes(&buf[..end])))
+    let path = PathBuf::from(OsStr::from_bytes(&buf[..end]));
+    path_names_id(&path, id_of(fd).ok()?).then_some(path)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
@@ -2212,7 +2262,7 @@ fn pin_has_no_name(pin: &OwnedFd) -> bool {
 /// the quarantine directory and does not say the payload is still there.
 fn different_entry(pin: &OwnedFd, qdir: &Path, name: &OsStr) -> io::Error {
     let at_name = crate::util::err_path(&qdir.join(name));
-    if let Some(path) = descriptor_path(pin.as_raw_fd()) {
+    if let Some(path) = pin_path(pin) {
         let still = crate::util::err_path(&path);
         return io::Error::other(format!(
             "a different entry was removed at '{at_name}'; the payload is still at '{still}'"
@@ -2249,8 +2299,13 @@ fn delete_saved(got: &Captured<'_>, pinned: Id) -> io::Result<()> {
                 return Err(delete_error(got.root, got.name, e));
             }
             let changed = delete_error(got.root, got.name, e);
-            let shown = crate::util::err_path(&got.qdir.join(got.unique));
-            Err(io::Error::other(format!("{changed}; left '{shown}'")))
+            match quarantined_entry_path(got.qfd, got.qdir, got.unique_c, got.unique) {
+                Some(at) => {
+                    let shown = crate::util::err_path(&at);
+                    Err(io::Error::other(format!("{changed}; left '{shown}'")))
+                }
+                None => Err(changed),
+            }
         }
     }
 }
@@ -2330,14 +2385,18 @@ fn remove_pinned(hold: &mut Hold, name: &OsStr, pinned: Id, spawned: bool) -> io
         if e.kind() == io::ErrorKind::AlreadyExists {
             return Err(name_taken(&qdir, &unique));
         }
-        if e.to_string().contains("the new link was left") {
-            // The new link stays in the quarantine directory.
-            // Name that path beside the payload's own error.
-            let changed = delete_error(&root, name, e);
-            let shown = crate::util::err_path(&qdir.join(&unique));
-            return Err(io::Error::other(format!(
-                "{changed}; the payload is at '{shown}'"
-            )));
+        if let Some(pin) = pin_fd.as_ref() {
+            // The link fallback left the pin at the new name, which can be
+            // its only name once the source unlink removed a planted file.
+            // The open directory can leave this path, and another inode can
+            // take the name. Name a path only when it is still the pin.
+            if let Some(at) = quarantined_path(pin, qfd, &qdir, &unique) {
+                let changed = delete_error(&root, name, e);
+                let shown = crate::util::err_path(&at);
+                return Err(io::Error::other(format!(
+                    "{changed}; the payload is at '{shown}'"
+                )));
+            }
         }
         return Err(missing_name(&root, name, spawned, e));
     }
@@ -2398,8 +2457,11 @@ fn remove_pinned(hold: &mut Hold, name: &OsStr, pinned: Id, spawned: bool) -> io
         }
         restore_mode(widened.as_ref(), None);
         let changed = changed_payload(&root, name, why);
-        let shown = crate::util::err_path(&qdir.join(&unique));
-        return Err(io::Error::other(format!("{changed}; left '{shown}'")));
+        if let Some(at) = quarantined_entry_path(qfd, &qdir, &unique_c, &unique) {
+            let shown = crate::util::err_path(&at);
+            return Err(io::Error::other(format!("{changed}; left '{shown}'")));
+        }
+        return Err(changed);
     }
     let Some(pin) = pin_fd else {
         drop(widened);
@@ -3828,5 +3890,84 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("changed while drm ran"), "{text}");
+    }
+
+    /// `delete_saved` leaves a different entry in the open quarantine directory.
+    /// After that directory moves, the error must not name a decoy or a symlink
+    /// planted at the old quarantine path.
+    #[test]
+    fn delete_saved_does_not_name_a_swapped_quarantine_inode() {
+        let root = fs::canonicalize(tmp("saved-swap")).unwrap();
+        let files = open_dir_path(&root.join("files")).unwrap();
+        let qdir = root.join("q");
+        fs::create_dir(&qdir).unwrap();
+        let qfd = open_dir_path(&qdir).unwrap();
+        let unique = OsStr::new("i1");
+        let unique_c = c"i1";
+        fs::write(qdir.join(unique), b"OTHER").unwrap();
+
+        let aside = root.join("q.aside");
+        fs::rename(&qdir, &aside).unwrap();
+        fs::create_dir(&qdir).unwrap();
+        let decoy = qdir.join(unique);
+        let moved = aside.join(unique);
+        fs::write(&decoy, b"SECRET").unwrap();
+
+        let got = Captured {
+            root: &root,
+            name: OsStr::new("box"),
+            files: files.as_raw_fd(),
+            name_c: c"box",
+            qfd: qfd.as_raw_fd(),
+            unique_c,
+            qdir: &qdir,
+            unique,
+        };
+        let err = delete_saved(&got, Id { dev: 0, ino: 0 })
+            .unwrap_err()
+            .to_string();
+        assert!(
+            !err.contains(&format!("left '{}'", decoy.display())),
+            "named the decoy inode\n{err}"
+        );
+        if cfg!(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos"
+        )) {
+            assert!(
+                err.contains(&format!("left '{}'", moved.display())),
+                "moved quarantine path not named\n{err}"
+            );
+        } else {
+            assert!(!err.contains("; left '"), "unexpected path\n{err}");
+        }
+
+        // A symlink planted at the old quarantine path is not followed.
+        fs::remove_file(&decoy).unwrap();
+        symlink(&moved, &decoy).unwrap();
+        let err = delete_saved(&got, Id { dev: 0, ino: 0 })
+            .unwrap_err()
+            .to_string();
+        assert!(
+            !err.contains(&format!("left '{}'", decoy.display())),
+            "followed symlink at old quarantine path\n{err}"
+        );
+        if cfg!(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos"
+        )) {
+            assert!(
+                err.contains(&format!("left '{}'", moved.display())),
+                "moved quarantine path not named after symlink\n{err}"
+            );
+        }
+
+        // When the entry in the open quarantine directory is gone, no path is named.
+        fs::remove_file(&moved).unwrap();
+        assert!(quarantined_entry_path(qfd.as_raw_fd(), &qdir, unique_c, unique).is_none());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
