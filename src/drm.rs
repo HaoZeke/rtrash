@@ -2789,6 +2789,9 @@ pub(crate) fn commit_pins(
         let path = files.join(&pin.name);
         match remove_pinned(&mut hold, &pin.name, pin.id, pin.spawned) {
             Ok(()) => {
+                // The payload is gone: its record goes too before a Ctrl-C acts.
+                let section = crate::interrupt::critical();
+                crate::interrupt::test_seam("pin-gone");
                 removed += 1;
                 removed_names.push(pin.name.clone());
                 let mut rec = pin.name.clone();
@@ -2798,6 +2801,7 @@ pub(crate) fn commit_pins(
                         failed.push((info.join(rec), e));
                     }
                 }
+                drop(section);
             }
             Err(e) => {
                 failed.push((path, e));

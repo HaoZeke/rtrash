@@ -15197,6 +15197,30 @@ fn drm_empty_hands_directories_to_the_script_and_files_to_native() {
     assert!(left.is_empty(), "files left {left:?}\n{}", stderr_of(&out));
 }
 
+/// A full empty with drm removes a pinned payload, then its record. Two
+/// Ctrl-C presses between those steps wait until the record is gone too,
+/// so no record is left whose payload is gone.
+#[test]
+fn drm_ctrl_c_after_a_pinned_delete_waits_for_the_record() {
+    use std::os::unix::process::ExitStatusExt;
+    let sb = Sandbox::new("drm-pin-ctrl-c");
+    sb.touch("note");
+    assert!(sb.run(&["put", "note"]).status.success());
+    let pin = trash_pin(&sb);
+    let out = run_drm(
+        &sb,
+        &["empty", "--plain", "--all", "--drm", &pin],
+        &[("RTRASH_TEST_SIGINT", "pin-gone:2")],
+    );
+    let err = stderr_of(&out);
+    assert_eq!(out.status.signal(), Some(libc::SIGINT), "{err}");
+    assert!(trash_names(&sb).is_empty(), "{:?}\n{err}", trash_names(&sb));
+    assert!(
+        !sb.trash().join("info/note.trashinfo").exists(),
+        "record left without its payload\n{err}"
+    );
+}
+
 #[test]
 fn drm_failure_and_a_path_left_behind_fall_back() {
     let sb = Sandbox::new("drm-fall");
