@@ -1,0 +1,1 @@
+A symlink planted as `directorysizes` or `.rtrash.lock` is not followed. A `.trashinfo` symlink is not opened. The cache link is ignored and the size comes from a walk, a linked record is not an item, and the lock open fails instead of locking the file the link names. `rtrash list` counts the name as not a trash record, and `status --check` reports `stray:`.
