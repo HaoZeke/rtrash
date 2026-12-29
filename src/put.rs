@@ -83,6 +83,10 @@ pub(crate) struct Opts {
     /// `--allow-cross-device`: copy, check, then remove when the trash is
     /// on another device. Without it that put is refused before it copies.
     pub allow_cross_device: bool,
+    /// A process scan to use in place of the one put makes for its operands.
+    pub holders: Option<std::sync::Arc<crate::holders::Snapshot>>,
+    /// The caller checked the Git work of the item, so no git runs in it.
+    pub git_checked: bool,
 }
 
 /// One item moved into a trash directory by `put_one`.
@@ -125,6 +129,8 @@ impl Default for Opts {
             in_use: InUse::Ignore,
             dry_run: false,
             allow_cross_device: false,
+            holders: None,
+            git_checked: false,
         }
     }
 }
@@ -739,7 +745,7 @@ fn warn_low_space(prog: &str, trashed: &[Trashed], finder_backend: bool) {
 }
 
 /// The safe-rm protected list, read once per process.
-fn protected() -> &'static [String] {
+pub(crate) fn protected() -> &'static [String] {
     static LIST: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     LIST.get_or_init(crate::safety::protected_patterns)
 }
@@ -1068,7 +1074,8 @@ pub(crate) fn put_one(prog: &str, path: &Path, opts: &Opts) -> Result<Option<Tra
         }
     }
     if opts.in_use != InUse::Ignore {
-        let probe = holders().probe(&abs);
+        let snapshot = opts.holders.as_deref().unwrap_or_else(|| holders());
+        let probe = snapshot.probe(&abs);
         let holds = probe.holds;
         if !holds.is_empty() {
             let who = crate::holders::describe(&holds);
@@ -1079,7 +1086,7 @@ pub(crate) fn put_one(prog: &str, path: &Path, opts: &Opts) -> Result<Option<Tra
             }
             say!("{prog}: warning: '{name}' is in use by {who}");
         } else if opts.in_use == InUse::Refuse {
-            if let Some(gap) = holders().gap_of(usize::from(probe.unchecked)) {
+            if let Some(gap) = snapshot.gap_of(usize::from(probe.unchecked)) {
                 if !opts.force {
                     say!("{prog}: cannot trash '{name}': it may be in use; {gap}");
                     say!("{prog}: use -f or --in-use=warn to trash it anyway");
@@ -1100,7 +1107,8 @@ pub(crate) fn put_one(prog: &str, path: &Path, opts: &Opts) -> Result<Option<Tra
     retarget_seam();
     // After the prompt and the dry run. The moved payload is probed
     // again and unioned, so work that appears before the move is kept.
-    let probed = if meta.is_dir() {
+    let look_for_work = meta.is_dir() && !opts.git_checked;
+    let probed = if look_for_work {
         crate::safety::risky_repo_state(&abs)
     } else {
         None
@@ -1125,8 +1133,9 @@ pub(crate) fn put_one(prog: &str, path: &Path, opts: &Opts) -> Result<Option<Tra
                 });
                 let after = located
                     .as_ref()
+                    .filter(|_| !opts.git_checked)
                     .and_then(|it| crate::du_git::risky_tree(&it.payload));
-                let work = if meta.is_dir() && located.is_none() {
+                let work = if look_for_work && located.is_none() {
                     crate::du_git::union_work(probed, Some(crate::du_git::RiskyGit::unknown()))
                 } else {
                     crate::du_git::union_work(probed, after)
@@ -1157,8 +1166,7 @@ pub(crate) fn put_one(prog: &str, path: &Path, opts: &Opts) -> Result<Option<Tra
         return match crate::finder::put_item(&abs, &meta) {
             Ok((trash_name, trash_dir)) => {
                 let payload = trash_dir.join(&trash_name);
-                let after = meta
-                    .is_dir()
+                let after = look_for_work
                     .then(|| crate::du_git::risky_tree(&payload))
                     .flatten();
                 let risky_git = crate::du_git::union_work(probed, after);
@@ -1215,8 +1223,7 @@ pub(crate) fn put_one(prog: &str, path: &Path, opts: &Opts) -> Result<Option<Tra
     match trashdir::trash_move(&abs, &meta, &trash, opts.allow_cross_device) {
         Ok(trash_name) => {
             let payload = crate::util::join_name(&trash.files(), &trash_name);
-            let after = meta
-                .is_dir()
+            let after = look_for_work
                 .then(|| crate::du_git::risky_tree(&payload))
                 .flatten();
             let risky_git = crate::du_git::union_work(probed, after);

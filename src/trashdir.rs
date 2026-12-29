@@ -963,7 +963,7 @@ impl TrashLock {
         Self::acquire_flags(root, libc::LOCK_EX, std::panic::Location::caller())
     }
 
-    /// Non-blocking attempt (tests). It fails, and never panics, on a
+    /// Non-blocking attempt. It fails, and never panics, on a
     /// lock this thread holds.
     #[track_caller]
     pub fn try_acquire(root: &Path) -> io::Result<Self> {
