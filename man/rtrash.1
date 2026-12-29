@@ -3772,8 +3772,11 @@ levels below
 .IR DIR .
 .PP
 .B git ls\-remote
-asks each remote once in a run, and once more just before a kit moves when
-the answer is more than 10 seconds old.
+asks each remote once in a run.
+With
+.BR \-\-trash ,
+it asks each remote again before the first kit that depends on it moves, and
+once more when that answer is 10 seconds old.
 The remote of a repository is the one
 .B \-\-remote\-map
 names, else each network URL in its own configuration, else each

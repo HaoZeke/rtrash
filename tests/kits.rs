@@ -795,19 +795,10 @@ fn a_thin_bundle_whose_tree_is_a_delta_is_checked() {
     }
 }
 
-/// A run over kits that did not change asks the remote and runs no other git.
-#[test]
-fn a_cached_run_starts_git_once() {
+/// Run with a git first on PATH that notes its arguments, one line a call.
+fn counted(stage: &Stage, args: &[&str]) -> (Value, Vec<String>) {
     use std::os::unix::fs::PermissionsExt;
-    if !common::have_git() {
-        return;
-    }
-    let stage = Stage::new("cost");
-    for n in 0..5 {
-        stage.clone(&format!("kit{n}"));
-    }
-    let bin = stage.root.join("bin");
-    let calls = stage.root.join("calls");
+    let (bin, calls) = (stage.root.join("bin"), stage.root.join("calls"));
     let path = std::env::var("PATH").unwrap();
     let script = format!(
         "#!/bin/sh\necho \"$*\" >> '{}'\nPATH='{path}' exec git \"$@\"\n",
@@ -815,18 +806,49 @@ fn a_cached_run_starts_git_once() {
     );
     write(&bin.join("git"), &script);
     fs::set_permissions(bin.join("git"), fs::Permissions::from_mode(0o755)).unwrap();
-    for cached in [0, 5] {
-        let _ = fs::remove_file(&calls);
-        let mut c = stage.command(&["--json", "--older-than=0s"]);
-        c.arg(&stage.dir)
-            .env("PATH", format!("{}:{path}", bin.display()));
-        let (out, json) = report(&mut c);
-        assert!(out.status.success(), "{}", common::stderr_text(&out));
-        assert_eq!(json["totals"]["cached"], cached);
-    }
+    write(&calls, "");
+    let mut c = stage.command(&["--json", "--older-than=0s"]);
+    c.args(args)
+        .arg(&stage.dir)
+        .env("PATH", format!("{}:{path}", bin.display()));
+    let (out, json) = report(&mut c);
+    assert!(out.status.success(), "{}", common::stderr_text(&out));
     let calls = fs::read_to_string(&calls).unwrap();
-    assert_eq!(calls.lines().count(), 1, "{calls}");
-    assert!(calls.contains("ls-remote"), "{calls}");
+    (json, calls.lines().map(str::to_string).collect())
+}
+
+/// A run over kits that did not change asks the remote and runs no other git.
+#[test]
+fn a_cached_run_starts_git_once() {
+    if !common::have_git() {
+        return;
+    }
+    let stage = Stage::new("cost");
+    for n in 0..5 {
+        stage.clone(&format!("kit{n}"));
+    }
+    counted(&stage, &[]);
+    let (json, calls) = counted(&stage, &[]);
+    assert_eq!(json["totals"]["cached"], 5);
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert!(calls[0].contains("ls-remote"), "{calls:?}");
+}
+
+/// The answer of the scan can be as old as the scan is long, so the removal
+/// asks the remote again: once for all of its kits.
+#[test]
+fn a_removal_asks_each_remote_once_more() {
+    if !common::have_git() {
+        return;
+    }
+    let stage = Stage::new("ask-again");
+    for n in 0..5 {
+        stage.clone(&format!("kit{n}"));
+    }
+    let (json, calls) = counted(&stage, &["--trash"]);
+    assert_eq!(json["totals"]["trashed"], 5);
+    let asked = calls.iter().filter(|c| c.contains("ls-remote")).count();
+    assert_eq!(asked, 2, "{calls:?}");
 }
 
 #[test]
@@ -894,6 +916,31 @@ fn a_held_kit_is_refused() {
     let mut c = stage.command(&args);
     let (_, unsure) = report(c.env("RTRASH_TEST_PARTIAL", "kit"));
     assert_eq!(unsure["kits"][0]["reasons"][0]["code"], "holder-check");
+}
+
+/// The remote is asked again before the move, which gives a process time to
+/// open the kit.
+#[test]
+fn a_process_that_comes_after_the_last_ask_keeps_the_kit() {
+    if !common::have_git() || !cfg!(any(target_os = "linux", target_os = "macos")) {
+        return;
+    }
+    let stage = Stage::new("late-holder");
+    let kit = stage.clone("kit");
+    let run = paused(&stage, "holders", &[]);
+    let mut sleep = Command::new("sleep")
+        .arg("600")
+        .current_dir(kit.join(".git"))
+        .stdin(Stdio::null())
+        .spawn()
+        .unwrap();
+    let (out, all) = go_on(&stage, run);
+    sleep.kill().unwrap();
+    sleep.wait().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(all.codes("kit"), ["in-use"]);
+    assert_eq!(all.kit("kit")["action"], "failed");
+    assert!(kit.is_dir());
 }
 
 /// A plain user cannot inspect the processes of others, and some always
@@ -1478,7 +1525,6 @@ fn paused(stage: &Stage, place: &str, args: &[&str]) -> (Child, PathBuf) {
             "RTRASH_TEST_KITS_PAUSE",
             format!("{place}={}", mark.display()),
         )
-        .env("RTRASH_TEST_KITS_ASK", "1")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -1634,6 +1680,30 @@ fn a_kit_that_changed_after_its_verdict_stays() {
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(all.codes("kit"), ["changed"]);
     assert!(kit.is_dir());
+}
+
+/// The ctime alone tells of an edit of the same length whose mtime was put
+/// back. The purge of an earlier kit must not make the run ignore it.
+#[test]
+fn an_edit_after_an_earlier_purge_keeps_the_kit() {
+    if !common::have_git() {
+        return;
+    }
+    let stage = Stage::new("edit-after-purge");
+    stage.clone("a");
+    let kit = stage.clone("b");
+    let run = paused(&stage, "purge", &["--purge"]);
+    let path = kit.join("a.txt");
+    let mtime = fs::metadata(&path).unwrap().modified().unwrap();
+    let mut file = fs::File::options().write(true).open(&path).unwrap();
+    file.write_all(b"ONE\n").unwrap();
+    file.set_modified(mtime).unwrap();
+    drop(file);
+    let (out, all) = go_on(&stage, run);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(all.kit("a")["action"], "purged");
+    assert_eq!(all.codes("b"), ["changed"]);
+    assert_eq!(fs::read(&path).unwrap(), b"ONE\n");
 }
 
 #[test]

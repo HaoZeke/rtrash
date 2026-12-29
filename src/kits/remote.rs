@@ -15,6 +15,9 @@ use super::git::{self, Input};
 const ASK: Duration = Duration::from_secs(60);
 const FETCH: Duration = Duration::from_secs(900);
 
+/// How long one answer serves the moves that follow it.
+const RECHECK: Duration = Duration::from_secs(10);
+
 /// The name of the remote in the cache repositories.
 const NAME: &str = "rtrash-kits";
 
@@ -213,8 +216,8 @@ pub struct Remotes {
     state: PathBuf,
     targets: Vec<String>,
     known: Mutex<HashMap<Url, Arc<OnceLock<Arc<Remote>>>>>,
-    /// When each remote last answered, and with what.
-    asked: Mutex<HashMap<Url, (Instant, Arc<Heads>)>>,
+    /// What each remote said when [`Remotes::recheck`] asked it, and when.
+    asked: Mutex<HashMap<Url, (Instant, Result<Arc<Heads>, String>)>>,
     /// The repositories of our own that this run has set up.
     made: Mutex<HashSet<PathBuf>>,
 }
@@ -272,30 +275,34 @@ impl Remotes {
             "refs/tags/*",
         ]);
         let out = git::done(git::run(c, Input::None, ASK)?, "ls-remote")?;
-        let heads = Arc::new(Heads::parse(&out.text(), &self.targets)?);
-        let mut asked = self.asked.lock().unwrap_or_else(|e| e.into_inner());
-        asked.insert(url.clone(), (Instant::now(), heads.clone()));
-        Ok(heads)
+        Ok(Arc::new(Heads::parse(&out.text(), &self.targets)?))
     }
 
     /// Whether the target branches of `remote` still end where they did
     /// when the verdicts were made, and with `all` every branch and tag.
-    /// It asks again unless the last answer is less than 10 s old.
-    pub fn recheck(&self, remote: &Remote, all: bool) -> Result<(), String> {
+    /// The first call asks the remote, and a later one asks again when that
+    /// answer is 10 s old. The result says whether this call asked.
+    pub fn recheck(&self, remote: &Remote, all: bool) -> Result<bool, String> {
         let seen = remote.heads.as_ref().map_err(String::clone)?;
         let last = {
             let asked = self.asked.lock().unwrap_or_else(|e| e.into_inner());
             asked.get(&remote.url).cloned()
         };
-        let fresh = |at: &Instant| at.elapsed() < Duration::from_secs(10) && !test_ask_always();
-        let now = match last {
-            Some((at, heads)) if fresh(&at) => heads,
-            _ => self.ask(&remote.url)?,
-        };
+        let last = last.filter(|(at, _)| at.elapsed() < RECHECK);
+        let asks = last.is_none();
+        let now = last.map_or_else(
+            || {
+                let heads = self.ask(&remote.url);
+                let mut asked = self.asked.lock().unwrap_or_else(|e| e.into_inner());
+                asked.insert(remote.url.clone(), (Instant::now(), heads.clone()));
+                heads
+            },
+            |(_, heads)| heads,
+        )?;
         if now.targets != seen.targets || (all && now.refs != seen.refs) {
             return Err(format!("the heads of {} moved", remote.url.shown));
         }
-        Ok(())
+        Ok(asks)
     }
 
     /// A git command that may use the network and the caller's own
@@ -598,11 +605,6 @@ impl Remotes {
             }
         }
     }
-}
-
-/// Set in tests that need each removal to ask the remote again.
-fn test_ask_always() -> bool {
-    cfg!(debug_assertions) && std::env::var_os("RTRASH_TEST_KITS_ASK").is_some()
 }
 
 #[cfg(test)]

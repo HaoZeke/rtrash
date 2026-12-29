@@ -239,8 +239,6 @@ struct Kit {
     bytes: u64,
     newest: i64,
     fingerprint: String,
-    /// [`Print::Unlinked`], for after this run deleted another kit.
-    unlinked: String,
     verdict: Verdict,
     /// Why this run refuses it, for what no cache holds.
     now: Vec<Reason>,
@@ -386,7 +384,6 @@ impl Judge<'_> {
             bytes: tree.bytes(at),
             newest,
             fingerprint,
-            unlinked: tree.fingerprint(at, Print::Unlinked),
             cached: kept.is_some(),
             verdict,
             now,

@@ -39,7 +39,7 @@ pub fn run(prog: &str, args: &Args, judge: &Judge, kits: &mut [Kit]) -> i32 {
 pub fn run(prog: &str, args: &Args, judge: &Judge, kits: &mut [Kit]) -> i32 {
     let mut code = 0;
     for kit in kits.iter_mut().filter(|k| k.is_safe()) {
-        if let Err(why) = judge.still_safe(kit, false) {
+        if let Err(why) = judge.still_safe(kit) {
             kit.now.push(why);
             kit.action = Action::Failed("not moved".to_string(), None);
             code = 1;
@@ -71,28 +71,26 @@ pub fn run(prog: &str, args: &Args, judge: &Judge, kits: &mut [Kit]) -> i32 {
 
 impl Judge<'_> {
     /// Whether the live heads and the kit are the ones the verdict is of.
-    /// `purged` says that this run deleted another kit, which may have had
-    /// names of the same files. The result is the kit's fingerprint for
-    /// after the move.
-    fn still_safe(&self, kit: &Kit, purged: bool) -> Result<String, super::Reason> {
+    /// The result is the kit's fingerprint for after the move, and whether
+    /// a remote was asked on the way.
+    fn still_safe(&self, kit: &Kit) -> Result<(String, bool), super::Reason> {
         let changed = |what: String| super::Reason::new("changed", what);
+        let mut asked = false;
         for used in &kit.verdict.uses {
             let remote = self.checker.remotes.by_key(&used.key);
             let remote = remote.ok_or_else(|| changed(format!("{} is gone", used.shown)))?;
             let now = self.checker.remotes.recheck(&remote, used.all.is_some());
-            now.map_err(changed)?;
+            asked |= now.map_err(changed)?;
         }
         let (Some(base), Some(name)) = (kit.path.parent(), kit.path.file_name()) else {
             return Err(changed("it has no name".to_string()));
         };
         let tree = super::Tree::walk(base, name, self.fence);
-        let same = tree.fingerprint(0, Print::Whole) == kit.fingerprint
-            || (purged && tree.fingerprint(0, Print::Unlinked) == kit.unlinked);
-        if !same {
+        if tree.fingerprint(0, Print::Whole) != kit.fingerprint {
             let what = "its files changed since it was checked";
             return Err(changed(what.to_string()));
         }
-        Ok(tree.fingerprint(0, Print::Moved))
+        Ok((tree.fingerprint(0, Print::Moved), asked))
     }
 }
 
@@ -153,7 +151,6 @@ mod unix {
         let mut holders: Option<(Instant, Arc<Snapshot>)> = None;
         let mut code = 0;
         let mut left = safe;
-        let mut purged = false;
         if safe > 0 {
             pause("move");
         }
@@ -164,13 +161,22 @@ mod unix {
                 break;
             }
             left -= 1;
-            let recent = holders
-                .take()
-                .filter(|(at, _)| at.elapsed() < Duration::from_secs(2));
-            let (at, seen) =
-                recent.unwrap_or_else(|| (Instant::now(), Arc::new(holders_in(judge.dir).0)));
-            holders = Some((at, seen.clone()));
-            let print = match judge.still_safe(kit, purged) {
+            let mut seen = None;
+            let checked = judge.still_safe(kit).and_then(|(print, asked)| {
+                pause("holders");
+                // A remote may take a minute to answer, so a scan from before
+                // that says nothing about the kit now.
+                let recent = holders
+                    .take()
+                    .filter(|(at, _)| !asked && at.elapsed() < Duration::from_secs(2));
+                let (at, now) =
+                    recent.unwrap_or_else(|| (Instant::now(), Arc::new(holders_in(judge.dir).0)));
+                holders = Some((at, now.clone()));
+                let held = holder(&now, &kit.path);
+                seen = Some(now);
+                held.map_or(Ok(print), Err)
+            });
+            let print = match checked {
                 Ok(print) => print,
                 Err(why) => {
                     kit.action = Action::Failed("not moved".to_string(), None);
@@ -186,7 +192,7 @@ mod unix {
                 in_use: InUse::Refuse,
                 trash_pin: args.trash_dir.clone(),
                 home_only: args.home_only,
-                holders: Some(seen),
+                holders: seen,
                 git_checked: true,
                 ..put::Opts::default()
             };
@@ -196,7 +202,6 @@ mod unix {
                     let name = entry.name.clone();
                     let action = if args.purge {
                         pause("purge");
-                        purged = true;
                         match purge(judge, kit, &entry, &print) {
                             Ok(()) => Action::Moved {
                                 entry: Some(name),

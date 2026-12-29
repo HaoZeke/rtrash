@@ -189,9 +189,6 @@ pub enum Print {
     Whole,
     /// All but the name and the times of the top, which a rename changes.
     Moved,
-    /// All but the link count and the ctime of files, which change when
-    /// another name of the file is deleted.
-    Unlinked,
 }
 
 /// What the walk must not enter.
@@ -466,7 +463,7 @@ impl Tree {
                 node.name.hash(&mut a);
                 node.name.hash(&mut b);
             }
-            if node.object || (node.kind == Kind::File && what == Print::Unlinked) {
+            if node.object {
                 stat.ctime = (0, 0);
                 stat.links = 0;
             }
