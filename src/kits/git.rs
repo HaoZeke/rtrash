@@ -1,7 +1,7 @@
 //! Runs of the git binary: each with a time limit and no terminal, and for
 //! an inspected repository with nothing its config could start.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -213,6 +213,19 @@ pub struct Peeled {
     pub tree: Option<String>,
 }
 
+/// What a patch file is compared with.
+#[derive(Debug, Clone)]
+pub struct Commit {
+    pub tree: String,
+    /// The first parent.
+    pub parent: Option<String>,
+    pub subject: String,
+    pub message: String,
+}
+
+/// The object id of each path in a tree.
+pub type Files = HashMap<String, String>;
+
 /// One git directory, with the config guards for it.
 pub struct Repo {
     bin: PathBuf,
@@ -335,6 +348,37 @@ impl Repo {
             }
         }
         Ok(found)
+    }
+
+    /// Those of the commits `oids` that the repository has.
+    pub fn commits(&self, oids: &[String]) -> Result<HashMap<String, Commit>, String> {
+        let there = self.peel(oids)?;
+        let ask: String = there
+            .iter()
+            .flatten()
+            .filter(|p| p.kind == "commit")
+            .map(|p| format!("{}\n", p.oid))
+            .collect();
+        if ask.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let form = "--format=%H%n%T%n%P%n%s%n%B";
+        let log = ["log", "--no-walk", "-z", form, "--stdin"];
+        let out = self.git(&log, Input::Text(ask))?.text();
+        let commit = |text: &str| {
+            let mut fields = text.splitn(5, '\n');
+            let mut next = || fields.next().map(str::to_string);
+            let (oid, tree, parents) = (next()?, next()?, next()?);
+            let first = parents.split(' ').next().filter(|p| is_oid(p));
+            let commit = Commit {
+                tree,
+                parent: first.map(str::to_string),
+                subject: next()?,
+                message: next()?,
+            };
+            is_oid(&oid).then_some((oid, commit))
+        };
+        Ok(out.split('\0').filter_map(commit).collect())
     }
 }
 
@@ -498,20 +542,20 @@ pub fn status(repo: &Repo, work: &Path) -> Result<Vec<Change>, String> {
         .collect())
 }
 
-/// The blobs in the tree of `commit`.
-pub fn blobs(repo: &Repo, commit: &str) -> Result<HashSet<String>, String> {
-    blobs_by(repo.command(), LOCAL, commit)
+/// The files in the tree of `commit`, which may be a tree itself.
+pub fn files(repo: &Repo, commit: &str) -> Result<Files, String> {
+    files_by(repo.command(), LOCAL, commit)
 }
 
-/// [`blobs`] through `c`, a git command that names a repository.
-pub fn blobs_by(mut c: Command, limit: Duration, commit: &str) -> Result<HashSet<String>, String> {
+/// [`files`] through `c`, a git command that names a repository.
+pub fn files_by(mut c: Command, limit: Duration, commit: &str) -> Result<Files, String> {
     c.args(["ls-tree", "-r", "-z", "--full-tree", commit]);
     let out = done(run(c, Input::None, limit)?, "ls-tree")?.text();
-    let oid = |line: &str| {
-        let mut words = line.split_whitespace().skip(1);
-        (words.next() == Some("blob")).then(|| words.next().map(str::to_string))?
+    let file = |line: &str| {
+        let (what, path) = line.split_once('\t')?;
+        Some((path.to_string(), what.rsplit(' ').next()?.to_string()))
     };
-    Ok(out.split('\0').filter_map(oid).collect())
+    Ok(out.split('\0').filter_map(file).collect())
 }
 
 #[cfg(test)]

@@ -1,12 +1,13 @@
 //! The verdict on one kit: what a run can cache. Holders, age and keep
 //! lists are not looked at here.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use super::git::{self, Change, Peeled, Repo};
+use super::git::{self, Change, Files, Peeled, Repo};
+use super::mbox::{self, Patch};
 use super::remote::{BadUrl, Match, Remote, Remotes, Url};
 use super::walk::{Blocked, Kind, Stores, Tree};
 
@@ -990,32 +991,115 @@ impl Run<'_> {
         if tree.len(at) <= SIDECAR_CAP && self.c.rules.sidecars.iter().any(sidecar) {
             return Ok(true);
         }
-        if !start.starts_with(b"From ") || tree.len(at) > PATCH_CAP {
+        let packed = name == "mbox.zst" || name.ends_with(".mbox.zst");
+        if !(packed || start.starts_with(b"From ")) || tree.len(at) > PATCH_CAP {
             return Ok(false);
         }
-        let text = std::fs::read(tree.path(at)).map_err(|e| e.to_string())?;
-        let Some(commits) = patch_commits(&String::from_utf8_lossy(&text)) else {
+        let mut text = std::fs::read(tree.path(at)).map_err(|e| e.to_string())?;
+        if packed {
+            let Some(whole) = mbox::unpack(&text, PATCH_CAP) else {
+                return Ok(false);
+            };
+            text = whole;
+        }
+        let Some(patches) = mbox::parse(&crate::util::str_from_bytes(text)) else {
             return Ok(false);
         };
-        Ok(commits.iter().all(|oid| self.is_confirmed(oid)))
+        Ok(match self.are_confirmed(&patches) {
+            Ok(known) => known,
+            Err(e) => {
+                self.failed("remote-failed", e);
+                true
+            }
+        })
     }
 
-    /// Whether a remote of this kit has the commit `oid`, or its tree.
-    fn is_confirmed(&mut self, oid: &str) -> bool {
+    /// Whether a remote of this kit has every commit of `patches`, or its
+    /// tree, and each patch is of its commit. The lines of a hunk are not
+    /// compared, since the content of a file is never fetched.
+    fn are_confirmed(&mut self, patches: &[Patch]) -> Result<bool, String> {
         let remotes: Vec<Arc<Remote>> = self.used.values().map(|(r, _)| r.clone()).collect();
-        let here = self.opened.iter().find_map(|o| {
-            let found = o.repo.peel(&[oid.to_string()]).ok()?;
-            found.into_iter().next().flatten()
-        });
-        let p = here.unwrap_or(Peeled {
-            oid: oid.to_string(),
-            kind: "commit".to_string(),
-            tree: None,
-        });
-        matches!(self.confirm(&remotes, &p, false), Ok(Some(_)))
+        let oids: Vec<String> = patches.iter().map(|p| p.oid.clone()).collect();
+        let mut commits = HashMap::new();
+        for o in &self.opened {
+            commits.extend(o.repo.commits(&oids)?);
+        }
+        for oid in &oids {
+            let p = Peeled {
+                oid: oid.clone(),
+                kind: "commit".to_string(),
+                tree: commits.get(oid).map(|c| c.tree.clone()),
+            };
+            if self.confirm(&remotes, &p, false)?.is_none() {
+                return Ok(false);
+            }
+        }
+        let live = |r: &&Arc<Remote>| r.heads.is_ok();
+        for remote in remotes.iter().filter(live) {
+            for (oid, commit) in self.c.remotes.commits(remote, &oids)? {
+                commits.entry(oid).or_insert(commit);
+            }
+        }
+        let parents: Vec<String> = commits.values().filter_map(|c| c.parent.clone()).collect();
+        let mut roots: HashMap<String, String> = HashMap::new();
+        for o in &self.opened {
+            let found = o.repo.peel(&parents)?;
+            let tree = |p: Peeled| Some((p.oid, p.tree?));
+            roots.extend(found.into_iter().flatten().filter_map(tree));
+        }
+        for remote in remotes.iter().filter(live) {
+            let found = self.c.remotes.commits(remote, &parents)?;
+            roots.extend(found.into_iter().map(|(oid, c)| (oid, c.tree)));
+        }
+        let trees = commits.values().map(|c| &c.tree).chain(roots.values());
+        let trees: BTreeSet<&String> = trees.collect();
+        let trees: Vec<String> = trees.into_iter().cloned().collect();
+        let mut fetched = false;
+        // A series goes from one tree to the next, so 2 are kept.
+        let mut read: Vec<(String, Files)> = Vec::new();
+        for patch in patches {
+            let Some(commit) = commits.get(&patch.oid) else {
+                return Ok(false);
+            };
+            let parent = commit.parent.as_ref().and_then(|p| roots.get(p));
+            if !says(patch, commit) || (patch.files.is_empty() && parent != Some(&commit.tree)) {
+                return Ok(false);
+            }
+            for tree in parent.into_iter().chain([&commit.tree]) {
+                if read.iter().any(|(t, _)| t == tree) {
+                    continue;
+                }
+                let here = self.opened.iter();
+                let mut files = here.map(|o| git::files(&o.repo, tree)).find_map(Result::ok);
+                if files.is_none() && !fetched {
+                    for remote in remotes.iter().filter(live) {
+                        self.c.remotes.fetch_trees(remote, &trees)?;
+                    }
+                    fetched = true;
+                }
+                for remote in remotes.iter().filter(live) {
+                    if files.is_none() && self.c.remotes.has_tree(remote, tree)? {
+                        files = Some(self.c.remotes.files(remote, tree)?);
+                    }
+                }
+                read.extend(files.map(|f| (tree.clone(), f)));
+                if read.len() > 2 {
+                    read.remove(0);
+                }
+            }
+            let files = |tree: &String| read.iter().find(|(t, _)| t == tree).map(|(_, f)| f);
+            let Some(after) = files(&commit.tree) else {
+                return Ok(false);
+            };
+            if !changes(patch, parent.and_then(files), after) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
-    /// Which of `files` have the content of a blob in a confirmed tree.
+    /// Which of `files` have the content of a blob in a confirmed tree. A
+    /// remote that did not answer may do so the next time.
     fn known_blobs(&mut self, files: &[usize]) -> Vec<usize> {
         let tree = self.tree;
         let files: Vec<(usize, String)> = files
@@ -1025,7 +1109,8 @@ impl Run<'_> {
             .filter(|(_, path)| !path.contains(['\n', '\r', '"']))
             .collect();
         let mut known = Vec::new();
-        type Blobs<'a> = &'a dyn Fn(&str) -> Result<HashSet<String>, String>;
+        let failed = std::cell::Cell::new(false);
+        type Blobs<'a> = &'a dyn Fn(&str) -> Result<Files, String>;
         let mut look = |repo: &Repo, blobs: Blobs, commits: &[String]| {
             if files.iter().all(|(at, _)| known.contains(at)) {
                 return;
@@ -1039,11 +1124,12 @@ impl Run<'_> {
                 let Ok(blobs) = blobs(commit) else {
                     continue;
                 };
+                let blobs: HashSet<&String> = blobs.values().collect();
                 for ((at, _), oid) in files
                     .iter()
                     .zip(crate::util::str_from_bytes(out.out.clone()).lines())
                 {
-                    if blobs.contains(oid) {
+                    if blobs.contains(&oid.to_string()) {
                         known.push(*at);
                     }
                 }
@@ -1053,7 +1139,7 @@ impl Run<'_> {
             return known;
         }
         for o in &self.opened {
-            look(&o.repo, &|commit| git::blobs(&o.repo, commit), &o.confirmed);
+            look(&o.repo, &|commit| git::files(&o.repo, commit), &o.confirmed);
         }
         let remotes: Vec<Arc<Remote>> = self.used.values().map(|(r, _)| r.clone()).collect();
         for at in self.all().filter(|&at| is_bundle(tree, at)) {
@@ -1069,16 +1155,21 @@ impl Run<'_> {
             let Ok((_, repo)) = whole else {
                 continue;
             };
-            look(&repo, &|commit| git::blobs(&repo, commit), &commits);
+            look(&repo, &|commit| git::files(&repo, commit), &commits);
             // A thin bundle has its trees as deltas of trees it leaves out.
             for remote in &remotes {
                 let there = self.v.evidence.iter().filter(|e| e.repo == rel);
                 let there = there.filter(|e| e.remote == remote.url.shown);
                 let commits: Vec<String> = there.map(|e| e.found.commit.clone()).collect();
-                let files = |commit: &str| self.c.remotes.blobs(remote, commit);
+                let files = |commit: &str| {
+                    let files = self.c.remotes.files(remote, commit);
+                    failed.set(failed.get() || files.is_err());
+                    files
+                };
                 look(&repo, &files, &commits);
             }
         }
+        self.v.passing |= failed.get();
         known
     }
 
@@ -1137,29 +1228,48 @@ fn in_refs(tree: &Tree, at: usize, git_dirs: &[usize]) -> bool {
     })
 }
 
-/// The commits of a file that `git format-patch` wrote, `None` when a
-/// message in it names none.
-fn patch_commits(text: &str) -> Option<Vec<String>> {
-    const DAYS: &[&str] = &["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
-    let mut commits = Vec::new();
-    for line in text.lines() {
-        let mut words = line.split(' ');
-        if words.next() != Some("From") {
-            continue;
-        }
-        let (Some(id), Some(day)) = (words.next(), words.next()) else {
-            continue;
+/// Whether `patch` has no text beside the message of `commit`, but for the
+/// tag before the subject and the lines that format-patch may add.
+fn says(patch: &Patch, commit: &git::Commit) -> bool {
+    let words = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let (told, subject) = (words(&patch.subject), words(&commit.subject));
+    let tag = told.strip_suffix(&subject).map(str::trim_end);
+    let is_tag = |tag: &str| {
+        let inner = tag.strip_prefix('[').and_then(|t| t.strip_suffix(']'));
+        inner.is_some_and(|t| t.len() <= 60 && !t.contains(['[', ']']))
+    };
+    let lines: HashSet<&str> = commit.message.lines().map(str::trim_end).collect();
+    let mut body = patch.body.iter().map(|l| l.trim_end()).peekable();
+    // The author, when the mail is from someone else.
+    body.next_if(|l| l.starts_with("From: "));
+    tag.is_some_and(|t| t.is_empty() || is_tag(t))
+        && body.all(|l| l.is_empty() || lines.contains(l) || l.starts_with("Signed-off-by: "))
+}
+
+/// Whether each file of `patch` goes from what `before` has at its path to
+/// what `after` has. `before` is not there when the parent cannot be read.
+fn changes(patch: &Patch, before: Option<&Files>, after: &Files) -> bool {
+    let fits = |files: &Files, path: &Option<String>, id: Option<&String>| match path {
+        Some(path) => files
+            .get(path)
+            .is_some_and(|oid| id.is_none_or(|id| oid.starts_with(id.as_str()))),
+        None => id.is_none_or(|id| id.bytes().all(|b| b == b'0')),
+    };
+    patch.files.iter().all(|f| {
+        let (old, new) = f.ids.as_ref().map(|(a, b)| (a, b)).unzip();
+        // A path whose type changes is deleted and then added again.
+        let again = || {
+            patch
+                .files
+                .iter()
+                .any(|g| g.old.is_none() && g.new == f.old)
         };
-        if !DAYS.contains(&day) {
-            continue;
-        }
-        if !git::is_oid(id) || line != format!("From {id} Mon Sep 17 00:00:00 2001") {
-            return None;
-        }
-        commits.push(id.to_string());
-    }
-    let first = text.lines().next()?;
-    (!commits.is_empty() && first.contains(&commits[0])).then_some(commits)
+        let gone = f.new.is_some()
+            || f.old
+                .as_ref()
+                .is_some_and(|p| !after.contains_key(p) || again());
+        fits(after, &f.new, new) && gone && before.is_none_or(|b| fits(b, &f.old, old))
+    })
 }
 
 /// The key and value of a config line whose value is a path that every git
@@ -1176,21 +1286,4 @@ fn opened_key(line: &str) -> Option<(&'static str, &str)> {
         })?;
         Some((key, &line[at + 1..]))
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_patch_names_its_commits_or_counts_as_none() {
-        let (a, b) = ("a".repeat(40), "b".repeat(40));
-        let from = |id: &str| format!("From {id} Mon Sep 17 00:00:00 2001\nSubject: x\n\n");
-        let two = format!("{}From the docs: text\n\n{}", from(&a), from(&b));
-        assert_eq!(patch_commits(&two), Some(vec![a.clone(), b]));
-        let mail = format!("{}\nFrom me@h.example Tue Dec 29 10:00:00 2026\n", from(&a));
-        assert_eq!(patch_commits(&mail), None);
-        assert_eq!(patch_commits(&format!("note\n{}", from(&a))), None);
-        assert_eq!(patch_commits("From here on\n"), None);
-    }
 }

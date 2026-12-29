@@ -16,6 +16,7 @@ use crate::util::{
 
 mod check;
 mod git;
+mod mbox;
 mod remote;
 mod remove;
 mod state;
@@ -69,7 +70,9 @@ remote heads and the options are unchanged.
       --version          output version information and exit
 
 Metadata files that need no --sidecar: HEAD.txt, SHA256SUMS, BODY.md,
-RESULT.md, MSG.txt and manifest.toml.
+RESULT.md, MSG.txt and manifest.toml. A git format-patch file, also as
+*.mbox.zst, is known when its commits are confirmed and its messages, paths
+and blob ids are theirs. The lines of its hunks are not compared.
 
 Exit status is 0 when the report is done, also when kits are refused. It is
 1 when DIR or a list cannot be read, another run works on DIR, or a safe

@@ -447,6 +447,8 @@ A target branch must have the commit, or a commit with the same root tree.
 The target branches are the ones `--target` names, or the remote's default branch, `main` and `develop`.
 A remote-tracking ref or a tag is also confirmed when any live branch or tag has that same commit.
 The kit's `refs/remotes` is not evidence for any other commit.
+A `git format-patch --stdout` file, also as `*.mbox.zst`, may sit beside a repository or a bundle when its commits are confirmed and its messages, paths and blob ids are those of the commits.
+The lines of its hunks are not compared.
 Uncommitted, untracked or unknown files refuse a kit, and so does an unfinished rebase or merge.
 A kit that a process uses, that changed within `--older-than` (1 hour), that a keep list names, or whose remote does not answer is refused as well.
 The man page lists the reason codes.

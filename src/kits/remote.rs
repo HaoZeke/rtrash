@@ -9,7 +9,7 @@ use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use super::git::{self, Input};
+use super::git::{self, Files, Input};
 
 /// How long a remote may take to list its refs, and to send history.
 const ASK: Duration = Duration::from_secs(60);
@@ -237,7 +237,7 @@ struct Index {
 
 pub struct Remote {
     pub url: Url,
-    pub heads: Result<Arc<Heads>, String>,
+    pub heads: Answer,
     repo: PathBuf,
     index: OnceLock<Result<Index, String>>,
     /// Commit to the branch or tag that reaches it.
@@ -252,13 +252,15 @@ pub struct Match {
     pub commit: String,
 }
 
+type Answer = Result<Arc<Heads>, String>;
+
 pub struct Remotes {
     bin: PathBuf,
     state: PathBuf,
     targets: Vec<String>,
     known: Mutex<HashMap<Url, Arc<OnceLock<Arc<Remote>>>>>,
     /// What each remote said when [`Remotes::recheck`] asked it, and when.
-    asked: Mutex<HashMap<Url, (Instant, Result<Arc<Heads>, String>)>>,
+    asked: Mutex<HashMap<Url, (Instant, Answer)>>,
     /// The repositories of our own that this run has set up.
     made: Mutex<HashSet<PathBuf>>,
 }
@@ -305,7 +307,7 @@ impl Remotes {
         slot.get().cloned()
     }
 
-    fn ask(&self, url: &Url) -> Result<Arc<Heads>, String> {
+    fn ask(&self, url: &Url) -> Answer {
         let mut c = self.network(url, &self.state);
         c.args([
             "ls-remote",
@@ -429,15 +431,53 @@ impl Remotes {
         git::done(git::run(c, Input::None, FETCH)?, "fetch").map(|_| ())
     }
 
-    /// The files in the commit `commit` of `remote`. The history is kept
-    /// without its trees, so git fetches this one on demand.
-    pub fn blobs(&self, remote: &Remote, commit: &str) -> Result<HashSet<String>, String> {
+    /// The files in the commit or tree `commit` of `remote`. The history is
+    /// kept without its trees, so git fetches this one on demand.
+    pub fn files(&self, remote: &Remote, commit: &str) -> Result<Files, String> {
         self.index(remote)?;
-        git::blobs_by(self.network(&remote.url, &remote.repo), FETCH, commit)
+        git::files_by(self.network(&remote.url, &remote.repo), FETCH, commit)
+    }
+
+    /// Those of the commits `oids` that the target branches of `remote` have.
+    pub fn commits(
+        &self,
+        remote: &Remote,
+        oids: &[String],
+    ) -> Result<HashMap<String, git::Commit>, String> {
+        self.index(remote)?;
+        self.ours(remote).commits(oids)
+    }
+
+    pub fn has_tree(&self, remote: &Remote, tree: &str) -> Result<bool, String> {
+        Ok(self.index(remote)?.trees.contains_key(tree))
+    }
+
+    /// Fetch those of `trees` that `remote` has and the state directory does
+    /// not, in one go.
+    pub fn fetch_trees(&self, remote: &Remote, trees: &[String]) -> Result<(), String> {
+        let index = self.index(remote)?;
+        let there = trees.iter().filter(|t| index.trees.contains_key(*t));
+        let there: Vec<String> = there.cloned().collect();
+        let have = self.ours(remote).peel(&there)?;
+        let missing = there.iter().zip(have).filter(|(_, have)| have.is_none());
+        let missing: String = missing.map(|(t, _)| format!("{t}\n")).collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let mut c = self.network(&remote.url, &remote.repo);
+        c.args(["-c", "fetch.negotiationAlgorithm=noop", "fetch", "--quiet"])
+            .args(["--no-tags", "--no-write-fetch-head", "--refmap="])
+            .args(["--no-recurse-submodules", "--filter=blob:none"])
+            .args(["--stdin", NAME]);
+        git::done(git::run(c, Input::Text(missing), FETCH)?, "fetch").map(|_| ())
+    }
+
+    fn ours(&self, remote: &Remote) -> git::Repo {
+        git::Repo::ours(&self.bin, remote.repo.clone(), OsString::new())
     }
 
     fn cached(&self, remote: &Remote) -> Command {
-        git::local(&self.bin, &remote.repo, &git::guards())
+        self.ours(remote).command()
     }
 
     fn index<'a>(&self, remote: &'a Remote) -> Result<&'a Index, String> {

@@ -710,7 +710,7 @@ fn only_known_files_may_sit_beside_a_repository() {
     let patch = new("patch");
     let mail = git(&patch.join("repo"), &["format-patch", "--stdout", "HEAD~1"]);
     write(&patch.join("kit.mbox"), &(mail.clone() + "\n"));
-    let wrong = mail.replacen(&mail[5..45], &"1".repeat(40), 1);
+    let wrong = mail.replacen(&mail[5..45], &"1".repeat(40), 1) + "\n";
     write(&new("wrong-patch").join("kit.mbox"), &wrong);
     let index = new("index");
     fs::copy(index.join("repo/.git/index"), index.join("HEAD.txt")).unwrap();
@@ -730,6 +730,162 @@ fn only_known_files_may_sit_beside_a_repository() {
     let more = stage.kits(&["--sidecar=*.txt", "--sidecar=logs/*"]);
     more.assert_safe("loose");
     more.assert_safe("sidecars");
+}
+
+/// Commits of every shape on main of the hub, and their patch file.
+fn publish_series(stage: &Stage) -> String {
+    let seed = &stage.seed;
+    git(seed, &["config", "core.quotePath", "true"]);
+    fs::write(seed.join("data.bin"), [0u8, 1, 2, 255].repeat(300)).unwrap();
+    commit(
+        seed,
+        "sub dir/r\u{e9}sum\u{e9} x.txt",
+        "one\ntwo\nthree\nfour\n",
+    );
+    git(
+        seed,
+        &["mv", "sub dir/r\u{e9}sum\u{e9} x.txt", "sub dir/plain.txt"],
+    );
+    git(seed, &["update-index", "--chmod=+x", "a.txt"]);
+    git(seed, &["rm", "-q", "b.txt"]);
+    git(
+        seed,
+        &[
+            "commit",
+            "-q",
+            "-m",
+            "Move r\u{e9}sum\u{e9}",
+            "-m",
+            "Why.\n---\n\nMore.",
+        ],
+    );
+    git(seed, &["checkout", "-q", "-f"]);
+    fs::write(seed.join("data.bin"), [0u8, 9, 2, 255].repeat(301)).unwrap();
+    let long = format!("Change the data {}", "and a word ".repeat(9));
+    git(seed, &["commit", "-q", "-a", "-m", &long]);
+    // A file that becomes a link takes 2 sections, and a submodule has a
+    // commit in place of a blob.
+    fs::remove_file(seed.join("a.txt")).unwrap();
+    std::os::unix::fs::symlink("data.bin", seed.join("a.txt")).unwrap();
+    git(seed, &["add", "-A"]);
+    let module = format!("160000,{},module", "1".repeat(40));
+    git(seed, &["update-index", "--add", "--cacheinfo", &module]);
+    git(seed, &["commit", "-q", "-m", "Change what a path is"]);
+    write(&seed.join("empty"), "");
+    write(
+        &seed.join("deep/er/still/deeper/and/deeper/below/the/top/no-newline"),
+        "x",
+    );
+    git(seed, &["add", "-A"]);
+    git(seed, &["commit", "-q", "-m", "Add files"]);
+    git(seed, &["commit", "-q", "--allow-empty", "-m", "Say more"]);
+    stage.publish("main");
+    let base = [
+        "format-patch",
+        "--stdout",
+        "--always",
+        "--base=HEAD~6",
+        "HEAD~6",
+    ];
+    git(seed, &base) + "\n\n"
+}
+
+#[test]
+fn a_patch_file_must_be_of_the_commits_it_names() {
+    if !common::have_git() {
+        return;
+    }
+    let stage = Stage::new("patches");
+    let mail = publish_series(&stage);
+    let last = mail.rfind("\nFrom ").unwrap();
+    let cases = [
+        ("extra", mail.clone() + "A draft\n"),
+        ("prose", format!("{}Subject: x\n\nA draft\n", &mail[..76])),
+        ("stat", mail.replacen(" data.bin ", " a draft ", 1)),
+        ("body", mail.replacen("Why.", "A draft.", 1)),
+        ("subject", mail.replacen("Add files", "Add a draft", 1)),
+        ("path", mail.replace("no-newline", "a-draft")),
+        ("new-id", mail.replacen("..c1b0730", "..c1b0731", 1)),
+        (
+            "empty-commit",
+            mail.replacen(&mail[5..45], &mail[last + 6..last + 46], 1),
+        ),
+    ];
+    let level = ruzstd::encoding::CompressionLevel::Fastest;
+    let zst = ruzstd::encoding::compress_to_vec(mail.as_bytes(), level);
+    let put = |name: &str, text: &str| {
+        assert!(name == "good" || text != mail, "{name}");
+        stage.clone(&format!("{name}/repo"));
+        write(&stage.dir.join(name).join("kit.mbox"), text);
+    };
+    put("good", &mail);
+    fs::write(stage.dir.join("good/kit.mbox.zst"), &zst).unwrap();
+    for (name, text) in &cases {
+        put(name, text);
+    }
+    stage.clone("cut/repo");
+    fs::write(stage.dir.join("cut/mbox.zst"), &zst[..zst.len() - 9]).unwrap();
+    let plain = [
+        "-c",
+        "format.signature=",
+        "format-patch",
+        "--stdout",
+        "-n",
+        "-2",
+    ];
+    let seed = &stage.seed;
+    stage.clone("tagged/repo");
+    write(
+        &stage.dir.join("tagged/kit.mbox"),
+        &(git(seed, &plain) + "\n"),
+    );
+    // The last commit is empty, so its base follows its message.
+    stage.clone("based/repo");
+    let based = ["format-patch", "--stdout", "--base=HEAD~1", "-1"];
+    write(&stage.dir.join("based/kit.mbox"), &git(seed, &based));
+
+    let all = stage.kits(&[]);
+    all.assert_safe("good");
+    all.assert_safe("tagged");
+    all.assert_safe("based");
+    for (name, _) in &cases {
+        assert_eq!(all.codes(name), ["other-file"], "{name}");
+    }
+    assert_eq!(all.codes("cut"), ["other-file"]);
+}
+
+/// A kit of a bundle and its patch file has no repository to read trees
+/// from, so they come from the remote.
+#[test]
+fn a_patch_file_beside_a_bundle_is_checked() {
+    if !common::have_git() {
+        return;
+    }
+    let stage = Stage::new("bundle-patches");
+    let mail = publish_series(&stage);
+    let pack = |name: &str, mail: &str| {
+        let kit = stage.dir.join(name);
+        write(&kit.join("kit.mbox"), mail);
+        let to = kit.join("kit.bundle");
+        let to = to.to_str().unwrap();
+        git(&stage.seed, &["bundle", "create", "-q", to, "HEAD~6..main"]);
+    };
+    pack("exact", &mail);
+    pack("edited", &mail.replacen("..c1b0730", "..c1b0731", 1));
+    let remote = stage.hub.to_str().unwrap();
+    let all = stage.kits(&["--remote", remote]);
+    all.assert_safe("exact");
+    assert_eq!(all.codes("edited"), ["other-file"]);
+    // The hub gets the same trees in commits of its own.
+    git(&stage.seed, &["branch", "kit"]);
+    let env = "GIT_COMMITTER_DATE=2001-01-01T00:00:00Z";
+    let change = format!("env {env} git commit -q --amend --allow-empty --no-edit");
+    git(&stage.seed, &["rebase", "-q", "--exec", &change, "HEAD~6"]);
+    stage.publish("main");
+    let all = stage.kits(&["--remote", remote]);
+    assert_eq!(all.evidence("exact", "refs/heads/main").0, "tree");
+    all.assert_safe("exact");
+    assert_eq!(all.codes("edited"), ["other-file"]);
 }
 
 #[test]

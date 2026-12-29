@@ -3945,6 +3945,23 @@ Display help and exit.
 .B \-\-version
 Output version information and exit.
 .PP
+A file of
+.B git format\-patch \-\-stdout
+needs no
+.BR \-\-sidecar .
+Each of its commits must be confirmed, and any line that git did not write
+refuses the file.
+Its subjects, messages, paths and blob ids are compared with the commits and
+their first parents.
+The lines inside a hunk are not compared, since no file content is fetched.
+A header other than the subject must be one that format\-patch writes, and its
+value is not compared.
+A cover letter is refused.
+.I mbox.zst
+and
+.I *.mbox.zst
+are read the same way, up to 64 MiB of text.
+.PP
 Each reason for a refusal has a code:
 .TP
 .BR unconfirmed ", " missing\-object ", " empty\-repository
