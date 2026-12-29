@@ -3,7 +3,7 @@
 # Preferred install: rtrash setup
 # Or: rtrash completions zsh > …/zsh/site-functions/_rtrash
 
-local -a put_opts empty_opts list_opts status_opts trash_stats_opts du_opts restore_opts undo_opts who_opts reap_opts scan_opts finder_opts wsl_opts rm_opts config_opts
+local -a put_opts empty_opts list_opts status_opts trash_stats_opts du_opts restore_opts undo_opts who_opts reap_opts scan_opts kits_opts finder_opts wsl_opts rm_opts config_opts
 
 put_opts=(
   '(-f --force)'{-f,--force}'[ignore nonexistent files, never prompt]'
@@ -100,6 +100,26 @@ scan_opts=(
   '--trash-dir=[with --trash, put into this trash root]:dir:_files -/'
   '--home-only[with --trash, use the home trash]'
   '--allow-cross-device[with --trash, allow a copy onto another device]'
+  '(- *)'--help'[display help and exit]'
+  '(- *)'--version'[output version and exit]'
+)
+
+kits_opts=(
+  '(-n --dry-run)'{-n,--dry-run}'[report only (the default)]'
+  '--trash[move each safe kit to the trash]'
+  '--purge[with --trash, also delete the entries this run made]'
+  '--json[print the report as JSON]'
+  '--depth=[how far below DIR a kit may sit (default 3)]:levels:'
+  '--older-than=[refuse a kit changed more recently (default 1h)]:age:'
+  '*--keep-from=[paths to leave alone, one per line]:file:_files'
+  '*--remote-map=[PATH<TAB>URL lines that name remotes]:file:_files'
+  '*--remote=[a remote for kits that name none]:url:'
+  '*--target=[a branch that confirms work]:branch:'
+  '*--sidecar=[one more metadata file a kit may carry]:glob:'
+  '--state-dir=[where the verdicts and the run lock live]:dir:_files -/'
+  '--no-cache[check every kit again]'
+  '--trash-dir=[with --trash, put into this trash root]:dir:_files -/'
+  '--home-only[with --trash, use the home trash]'
   '(- *)'--help'[display help and exit]'
   '(- *)'--version'[output version and exit]'
 )
@@ -419,6 +439,7 @@ _rtrash_dispatch() {
     'who:list the live processes holding PATH'
     'reap:trash stale temp entries no live process holds'
     'scan:list build and cache directories'
+    'kits:list the staged git kits a live remote has'
     'finder:macOS Finder Trash with Put Back'
     'wsl:the Windows Recycle Bin from inside WSL'
     'config:show the config file and the settings it makes'
@@ -476,6 +497,9 @@ _rtrash_dispatch() {
           ;;
         scan)
           _arguments -s -C $scan_opts '*:dir:_files -/'
+          ;;
+        kits)
+          _arguments -s -C $kits_opts ':dir:_files -/'
           ;;
         finder)
           _arguments -s -C $finder_opts

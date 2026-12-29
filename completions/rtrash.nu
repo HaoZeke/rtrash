@@ -17,6 +17,7 @@ def "nu-complete rtrash commands" [] {
         "who"
         "reap"
         "scan"
+        "kits"
         "finder"
         "wsl"
         "config"
@@ -383,6 +384,27 @@ export extern "rtrash scan" [
     --help  # display this help and exit
     --version  # output version information and exit
     ...dirs: path
+]
+
+export extern "rtrash kits" [
+    --dry-run(-n)  # report only (the default)
+    --trash  # move each safe kit to the trash
+    --purge  # with --trash, also delete the entries this run made
+    --json  # print the report as JSON
+    --depth: int  # how far below DIR a kit may sit (default 3)
+    --older-than: string  # refuse a kit changed more recently (default 1h)
+    --keep-from: path  # paths to leave alone, one per line (repeatable)
+    --remote-map: path  # PATH<TAB>URL lines that name remotes (repeatable)
+    --remote: string  # a remote for kits that name none (repeatable)
+    --target: string  # a branch that confirms work (repeatable)
+    --sidecar: string  # one more metadata file a kit may carry (repeatable)
+    --state-dir: path  # where the verdicts and the run lock live
+    --no-cache  # check every kit again
+    --trash-dir: string  # with --trash, put into this trash root
+    --home-only  # with --trash, use the home trash
+    --help  # display this help and exit
+    --version  # output version information and exit
+    dir: path
 ]
 
 export extern "rtrash who" [

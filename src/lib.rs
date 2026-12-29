@@ -60,6 +60,7 @@ pub mod info;
 #[cfg(unix)]
 pub mod interrupt;
 pub mod keep;
+pub mod kits;
 #[cfg(unix)]
 pub mod list;
 #[cfg(unix)]

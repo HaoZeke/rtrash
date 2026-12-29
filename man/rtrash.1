@@ -3750,6 +3750,271 @@ is missing or cannot be reached as a path (for example a parent that is not a di
 With
 .BR \-\-trash ,
 the exit is put's status (130 after Ctrl-C), and at least 1 when the check rejected a candidate.
+.SS kits
+.B rtrash kits
+[\fIOPTION\fR]...
+.I DIR
+.PP
+Report the staged git kits under
+.I DIR
+and whether all of their work is on a live remote.
+Nothing is moved unless
+.B \-\-trash
+is given.
+A kit is a repository with or without a work tree, a
+.I *.bundle
+file, or a directory of those with only metadata files beside them.
+The search starts at each entry of
+.IR DIR .
+Below a refused entry it goes on, at most
+.B \-\-depth
+levels below
+.IR DIR .
+.PP
+.B git ls\-remote
+asks each remote once in a run, and once more just before a kit moves when
+the answer is more than 10 seconds old.
+The remote of a repository is the one
+.B \-\-remote\-map
+names, else each network URL in its own configuration, else each
+.BR \-\-remote .
+A local path is no remote.
+.PP
+A kit is safe when each of its refs, stash entries, HEADs and bundle heads
+is confirmed.
+A commit is confirmed when a target branch of the remote has it, or has a
+commit with the same root tree.
+A remote\-tracking ref or a tag is confirmed by any branch or tag of the
+remote as well.
+The kit's own
+.I refs/remotes
+do not count.
+.PP
+The history of the target branches is fetched into the state directory,
+never into a kit.
+A network call takes the caller's own git credentials and reads no
+configuration of the kit.
+Git never asks for a password.
+A
+.I DIR
+at or below
+.I /cursor/stores
+is refused, and nothing there is read.
+.TP
+.BR \-n ", " \-\-dry\-run
+Report only.
+This is the default.
+.TP
+.B \-\-trash
+Move each safe kit to the trash through put, which refuses one that a
+process holds.
+Just before the move, the kit and the heads of its remotes must be as they
+were when it was checked.
+Without
+.B \-\-trash\-dir
+or
+.BR \-\-home\-only ,
+the trash is the one put picks for
+.IR DIR .
+No retention budget is applied.
+.TP
+.B \-\-purge
+With
+.BR \-\-trash ,
+also delete the trash entries that this run made, and no others.
+An entry stays when its content is not the content that was checked, which
+is also the case after a copy onto another file system.
+.BR RTRASH_NO_PERMANENT ,
+.BR RTRASH_MAX_PERMANENT ,
+.B RTRASH_ALLOW_ROOTS
+and the keep file apply.
+.B \-\-purge
+is refused for the Finder Trash and the Recycle Bin.
+.TP
+.B \-\-json
+Print one object with
+.IR dir ,
+.IR dry_run ,
+.I totals
+and
+.IR kits .
+A kit has
+.IR path ,
+.IR bytes ,
+.IR newest ,
+.I verdict
+(safe or refused),
+.IR reasons ,
+.IR remotes ,
+.IR evidence ,
+.IR cached ,
+.I action
+(none, trashed, purged or failed),
+.I entry
+and
+.IR error .
+.TP
+.BI \-\-depth =N
+How far below
+.I DIR
+a kit may sit.
+The default is 3.
+An entry of
+.I DIR
+is at 1.
+.TP
+.BI \-\-older\-than =AGE
+Refuse a kit whose newest modification or change time is less than
+.I AGE
+ago.
+The default is 1h.
+A bare number is days.
+.TP
+.BI \-\-keep\-from =FILE
+Refuse a kit at, below or above a path in
+.IR FILE .
+The file has one path per line, absolute or relative to
+.IR DIR .
+Blank lines and lines that start with # are left out.
+Repeatable.
+.TP
+.BI \-\-remote\-map =FILE
+Read lines of a path, a tab and a URL.
+The URL is the remote of each kit at or below the path, and the longest path
+wins.
+Repeatable.
+.TP
+.BI \-\-remote =URL
+A remote for the kits that name none.
+Repeatable.
+.TP
+.BI \-\-target =BRANCH
+A remote branch that confirms work.
+Repeatable.
+The default is the remote's default branch, and main and develop where the
+remote has them.
+.TP
+.BI \-\-sidecar =GLOB
+One more metadata file a kit may carry, of at most 1 MiB.
+A
+.I GLOB
+with a slash is matched against the path in the kit.
+Repeatable.
+.IR HEAD.txt ,
+.IR SHA256SUMS ,
+.IR BODY.md ,
+.IR RESULT.md ,
+.I MSG.txt
+and
+.I manifest.toml
+need no
+.BR \-\-sidecar .
+.TP
+.BI \-\-state\-dir =PATH
+Where the verdicts, the fetched history and the run lock live.
+The default is
+.IR $XDG_STATE_HOME/rtrash/kits .
+It must lie outside
+.IR DIR .
+.TP
+.B \-\-no\-cache
+Check every kit again.
+Without it, a verdict is used again while the kit's files, the heads of its
+remotes and the options are the same.
+The remotes, holders, age and keep lists are checked on every run.
+.TP
+.BI \-\-trash\-dir =PATH
+With
+.BR \-\-trash ,
+put into this trash root.
+.TP
+.B \-\-home\-only
+With
+.BR \-\-trash ,
+use the home trash.
+.TP
+.B \-\-help
+Display help and exit.
+.TP
+.B \-\-version
+Output version information and exit.
+.PP
+Each reason for a refusal has a code:
+.TP
+.BR unconfirmed ", " missing\-object ", " empty\-repository
+A ref or bundle head is not on the remote, names an object that is not
+there, or the repository has no commit at all.
+.TP
+.BR no\-remote ", " password\-url ", " remote\-failed
+No network remote is known, its URL carries a password, or it did not
+answer.
+.TP
+.BR uncommitted ", " untracked ", " ignored\-file ", " hidden\-changes
+The work tree has such a file.
+.B hidden\-changes
+is a file that the index tells
+.B git status
+to skip.
+An ignored directory of the kinds
+.B du \-\-artefacts
+lists is allowed.
+.TP
+.BR other\-file ", " index\-file
+A file outside every work tree is no sidecar, no patch of confirmed commits
+and no copy of a file in a confirmed commit, or it is a git index.
+.TP
+.BR in\-progress ", " git\-lock ", " stash\-log
+A merge, rebase, cherry\-pick, revert, bisect or am is not done, a git lock
+file is there, or a stash log has no
+.IR refs/stash .
+.TP
+.BR outside\-work\-tree ", " outside\-repository ", " no\-work\-tree
+A linked work tree lies outside the kit, the kit is a work tree of a
+repository outside it, or an index has no work tree.
+.TP
+.BR enclosing\-repository ", " borrowed\-objects
+A repository around the kit tracks files in it, or another one under
+.I DIR
+reads its objects through
+.IR objects/info/alternates .
+.TP
+.BR young ", " in\-use ", " holder\-check ", " keep\-from ", " keep\-file ", " protected
+The kit changed within
+.BR \-\-older\-than ,
+a process holds it, not every process could be asked, or a keep list or
+.B protect.paths
+names it.
+.TP
+.BR stores\-link ", " git\-link ", " special\-file ", " other\-file\-system ", " trash\-inside
+The kit leads into
+.IR /cursor/stores ,
+has a symbolic link in a git directory, or holds a socket, pipe, device,
+mount or trash.
+.TP
+.BR config\-include ", " broken\-repository ", " bundle\-unreadable ", " lfs\-objects
+The repository's configuration includes a file, a
+.I .git
+is no repository, a bundle cannot be read, or Git LFS objects are there.
+.TP
+.BR unreadable ", " git\-error ", " changed
+A read or a git call failed, or the kit or its remote changed before the
+move.
+.PP
+Without root, Linux hides the open files of other users' processes, so
+.B holder\-check
+refuses every kit while another user has a process whose files are hidden.
+A cleanup job over kits of several users runs as root.
+.PP
+A second run on the same
+.I DIR
+exits at once with 1.
+Exit status is 0 when the report is done, also when kits are refused.
+It is 1 when
+.I DIR
+or a list cannot be read, another run works on
+.IR DIR ,
+or a safe kit could not be removed, 2 on a usage error, and 130 after
+Ctrl\-C.
 .SS reap
 .B rtrash reap
 [\fIOPTION\fR]... [\fIDIR\fR]...
@@ -5627,6 +5892,15 @@ and
 .BR \-\-history .
 The files of a trash that is no longer present and that nothing wrote for
 90 days go at the next change rtrash logs.
+.TP
+.I $XDG_STATE_HOME/rtrash/kits
+For
+.BR kits ,
+the verdicts of each
+.IR DIR ,
+its run lock and a bare repository per remote with the history of the target
+branches.
+None of them holds a credential.
 .TP
 .I $XDG_DATA_HOME/Trash
 Home trash:

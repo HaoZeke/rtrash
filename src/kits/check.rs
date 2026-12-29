@@ -1,0 +1,1181 @@
+//! The verdict on one kit: what a run can cache. Holders, age and keep
+//! lists are not looked at here.
+
+use std::collections::{BTreeMap, HashMap};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use super::git::{self, Change, Peeled, Repo};
+use super::remote::{BadUrl, Match, Remote, Remotes, Url};
+use super::walk::{Blocked, Kind, Stores, Tree};
+
+/// Why a kit is refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reason {
+    pub code: String,
+    pub detail: String,
+}
+
+impl Reason {
+    pub fn new(code: &str, detail: impl Into<String>) -> Reason {
+        Reason {
+            code: code.to_string(),
+            detail: detail.into(),
+        }
+    }
+}
+
+/// One checked ref or bundle head that a remote has.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Evidence {
+    /// The repository or bundle, as a path below the kit.
+    pub repo: String,
+    pub name: String,
+    pub local: String,
+    pub remote: String,
+    pub found: Match,
+}
+
+/// A remote the verdict rests on, and the heads it had.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Use {
+    pub key: String,
+    pub shown: String,
+    pub targets: Vec<(String, String)>,
+    /// A digest of every branch and tag, when more than the target
+    /// branches was looked at.
+    pub all: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Verdict {
+    pub reasons: Vec<Reason>,
+    pub evidence: Vec<Evidence>,
+    pub uses: Vec<Use>,
+    /// A failure that may be over by the next run, so nothing to cache.
+    pub passing: bool,
+}
+
+impl Verdict {
+    /// Whether git must not run in the kit: its files lead git to a place
+    /// that is not read.
+    pub fn stops_git(&self) -> bool {
+        let stop = ["stores-link", "unreadable", "config-include"];
+        self.reasons.iter().any(|r| stop.contains(&&*r.code))
+    }
+}
+
+/// What the options say about remotes and files.
+pub struct Rules {
+    pub map: Vec<(PathBuf, String)>,
+    pub remotes: Vec<String>,
+    pub sidecars: Vec<String>,
+}
+
+pub struct Checker<'a> {
+    pub bin: &'a Path,
+    pub stores: &'a Stores,
+    pub remotes: &'a Remotes,
+    pub rules: &'a Rules,
+}
+
+/// The most reasons one kit lists.
+const REASON_CAP: usize = 40;
+
+/// The largest sidecar file, patch file and pack that is read whole.
+const SIDECAR_CAP: u64 = 1 << 20;
+const PATCH_CAP: u64 = 64 << 20;
+const PACK_CAP: u64 = 256 << 20;
+
+/// Names git itself keeps at the top of a git directory.
+const GIT_NAMES: &[&str] = &[
+    "HEAD",
+    "ORIG_HEAD",
+    "FETCH_HEAD",
+    "COMMIT_EDITMSG",
+    "MERGE_MSG",
+    "SQUASH_MSG",
+    "TAG_EDITMSG",
+    "NOTES_EDITMSG",
+    "MERGE_MODE",
+    "MERGE_RR",
+    "AUTO_MERGE",
+    "config",
+    "config.worktree",
+    "description",
+    "index",
+    "packed-refs",
+    "shallow",
+    "commondir",
+    "gitdir",
+    "locked",
+    "gc.log",
+    "gc.pid",
+    "git-daemon-export-ok",
+    "hooks",
+    "info",
+    "logs",
+    "objects",
+    "refs",
+    "reftable",
+    "branches",
+    "modules",
+    "worktrees",
+    "rr-cache",
+    "filter-repo",
+];
+
+/// What git leaves while a merge, a rebase or the like is not done.
+const UNFINISHED: &[&str] = &[
+    "MERGE_HEAD",
+    "CHERRY_PICK_HEAD",
+    "REVERT_HEAD",
+    "BISECT_LOG",
+    "rebase-merge",
+    "rebase-apply",
+    "sequencer",
+];
+
+/// A repository of the kit and the commits in it that a remote has.
+struct Opened {
+    repo: Repo,
+    confirmed: Vec<String>,
+}
+
+/// A ref, a HEAD or a stash entry to confirm.
+struct Item {
+    name: String,
+    ask: String,
+    /// Any live branch or tag will do, as for `refs/remotes` and tags.
+    any: bool,
+}
+
+struct Run<'a> {
+    c: &'a Checker<'a>,
+    tree: &'a Tree,
+    top: usize,
+    v: Verdict,
+    left_out: usize,
+    used: BTreeMap<Url, (Arc<Remote>, bool)>,
+    opened: Vec<Opened>,
+    /// Where each `.git` file points.
+    git_files: Vec<(usize, PathBuf)>,
+}
+
+impl Checker<'_> {
+    pub fn check(&self, tree: &Tree, top: usize) -> Verdict {
+        let mut run = Run {
+            c: self,
+            tree,
+            top,
+            v: Verdict::default(),
+            left_out: 0,
+            used: BTreeMap::new(),
+            opened: Vec::new(),
+            git_files: Vec::new(),
+        };
+        run.structure();
+        // Git opens what the pointers name, so none runs while one names a
+        // store or could not be read.
+        if !run.v.stops_git() {
+            run.contents();
+        }
+        run.finish()
+    }
+
+    /// Whether the remotes that `v` rests on answer in this run with the
+    /// heads they had then.
+    pub fn still_holds(&self, tree: &Tree, top: usize, v: &Verdict) -> bool {
+        let mut urls: Vec<Url> = Vec::new();
+        let given = self.rules.map.iter().map(|(_, url)| url);
+        urls.extend(
+            given
+                .chain(&self.rules.remotes)
+                .filter_map(|u| Url::parse(u).ok()),
+        );
+        let configs = tree.texts.iter().filter(|(&at, _)| {
+            let name = &tree.nodes[at].name;
+            tree.holds(top, at) && (name == "config" || name == "config.worktree")
+        });
+        for (_, text) in configs {
+            let text = crate::util::str_from_bytes(text.clone());
+            let values = text.lines().filter_map(|l| {
+                let (key, value) = l.split_once('=')?;
+                key.trim().eq_ignore_ascii_case("url").then_some(value)
+            });
+            urls.extend(values.filter_map(|u| Url::parse(u.trim().trim_matches('"')).ok()));
+        }
+        v.uses.iter().all(|used| {
+            let Some(url) = urls.iter().find(|u| u.key() == used.key) else {
+                return false;
+            };
+            let remote = self.remotes.get(url);
+            remote.heads.as_ref().is_ok_and(|h| {
+                h.targets == used.targets && used.all.as_ref().is_none_or(|d| *d == h.digest())
+            })
+        })
+    }
+
+    /// Whether the repository of the work tree `work` tracks `at` or a file
+    /// below it.
+    pub fn tracks(&self, tree: &Tree, work: usize, at: usize) -> Result<bool, String> {
+        let root = tree.path(work);
+        let repo = Repo::open(self.bin, &root.join(".git"))?;
+        let what = format!(":(literal){}", tree.rel(work, at));
+        let listed = repo.in_work_tree(&root, &["ls-files", "-z", "--", &what])?;
+        Ok(!listed.out.is_empty())
+    }
+
+    /// The object directories each repository of `tree` borrows from, as
+    /// (repository, object directory).
+    pub fn borrowed(&self, tree: &Tree) -> Vec<(PathBuf, PathBuf)> {
+        let mut found = Vec::new();
+        for (&at, text) in &tree.texts {
+            if tree.nodes[at].name != "alternates" {
+                continue;
+            }
+            let path = tree.path(at);
+            let Some(objects) = path.parent().and_then(Path::parent) else {
+                continue;
+            };
+            let mut dirs = Vec::new();
+            let _ = self.alternates(objects, text, 0, &mut dirs);
+            found.extend(dirs.into_iter().map(|d| (objects.to_path_buf(), d)));
+        }
+        found
+    }
+
+    /// The object directories that `text`, the alternates file of
+    /// `objects`, leads to, also through the alternates of those.
+    fn alternates(
+        &self,
+        objects: &Path,
+        text: &[u8],
+        depth: usize,
+        out: &mut Vec<PathBuf>,
+    ) -> Result<(), Blocked> {
+        let text = crate::util::str_from_bytes(text.to_vec());
+        for line in text
+            .lines()
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        {
+            if line.starts_with('"') || depth > 5 {
+                return Err(Blocked::Io(format!(
+                    "an alternate that is not read: {line}"
+                )));
+            }
+            let raw = crate::util::arg_path(line);
+            let dir = self.stores.resolve(objects, &raw)?;
+            if out.contains(&dir) {
+                continue;
+            }
+            let next = self.stores.resolve(&dir, Path::new("info/alternates"))?;
+            out.push(dir.clone());
+            match crate::util::open_regular_nofollow(&next) {
+                Ok(f) => {
+                    let mut text = Vec::new();
+                    f.take(PATCH_CAP)
+                        .read_to_end(&mut text)
+                        .map_err(|e| Blocked::Io(e.to_string()))?;
+                    self.alternates(&dir, &text, depth + 1, out)?;
+                }
+                Err(e) if crate::util::is_missing(&e) => {}
+                Err(e) => return Err(Blocked::Io(format!("{}: {e}", next.display()))),
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Run<'_> {
+    fn refuse(&mut self, code: &str, detail: impl Into<String>) {
+        if self.v.reasons.len() < REASON_CAP {
+            self.v.reasons.push(Reason::new(code, detail));
+        } else {
+            self.left_out += 1;
+        }
+    }
+
+    /// A git run or a read that failed: refused, and tried again next run.
+    fn failed(&mut self, code: &str, detail: impl Into<String>) {
+        self.v.passing = true;
+        self.refuse(code, detail);
+    }
+
+    fn rel(&self, at: usize) -> String {
+        self.tree.rel(self.top, at)
+    }
+
+    /// `path`, when it is in the kit.
+    fn inside(&self, path: &Path) -> Option<usize> {
+        self.tree
+            .find(path)
+            .filter(|&at| self.tree.holds(self.top, at))
+    }
+
+    fn all(&self) -> std::ops::Range<usize> {
+        self.top..self.tree.nodes[self.top].end
+    }
+
+    fn blocked(&mut self, at: usize, why: Blocked) {
+        let rel = self.rel(at);
+        match why {
+            Blocked::Stores => {
+                self.refuse("stores-link", format!("{rel} points into the agent stores"));
+            }
+            Blocked::Io(e) => self.failed("unreadable", format!("{rel}: {e}")),
+        }
+    }
+
+    /// `text` as a path that is read from the directory `base`.
+    fn pointer(&mut self, at: usize, base: &Path, text: &str) -> Option<PathBuf> {
+        let raw = crate::util::arg_path(text.trim_end_matches(['\n', '\r']));
+        match self.c.stores.resolve(base, &raw) {
+            Ok(p) => Some(p),
+            Err(why) => {
+                self.blocked(at, why);
+                None
+            }
+        }
+    }
+
+    fn text(&self, at: usize) -> String {
+        let text = self.tree.texts.get(&at);
+        crate::util::str_from_bytes(text.cloned().unwrap_or_default())
+    }
+
+    /// Where the `.git` file `at` points.
+    fn git_file(&mut self, at: usize) {
+        let text = self.text(at);
+        let path = self.tree.path(at);
+        let Some(to) = text.strip_prefix("gitdir: ") else {
+            self.refuse(
+                "broken-repository",
+                format!("{} names no gitdir", self.rel(at)),
+            );
+            return;
+        };
+        let to = self.pointer(at, path.parent().unwrap_or(&path), to);
+        self.git_files.extend(to.map(|to| (at, to)));
+    }
+
+    /// What the walk alone tells, and every pointer git would follow.
+    fn structure(&mut self) {
+        let tree = self.tree;
+        for (at, e) in &tree.errors {
+            if tree.holds(self.top, *at) {
+                self.failed("unreadable", format!("{}: {e}", self.rel(*at)));
+            }
+        }
+        let mut in_git = 0;
+        for at in self.all() {
+            let node = &tree.nodes[at];
+            match node.kind {
+                Kind::Dir if tree.is_git_dir(at) => in_git = in_git.max(node.end),
+                Kind::Dir if node.name == ".git" => {
+                    let rel = self.rel(at);
+                    self.refuse("broken-repository", format!("{rel} is no git directory"));
+                }
+                Kind::Dir => {}
+                Kind::File if node.name == ".git" => self.git_file(at),
+                Kind::File => {}
+                Kind::Link => {
+                    let path = tree.path(at);
+                    let base = path.parent().unwrap_or(&path);
+                    let to = self.c.stores.resolve(base, Path::new(&node.name));
+                    if to == Err(Blocked::Stores) {
+                        self.blocked(at, Blocked::Stores);
+                    } else if at < in_git || node.name == ".git" {
+                        self.refuse("git-link", format!("{} is a link", self.rel(at)));
+                    }
+                }
+                Kind::Special => {
+                    if !tree.errors.iter().any(|(n, _)| *n == at) {
+                        let rel = self.rel(at);
+                        self.refuse("special-file", format!("{rel} is no file or directory"));
+                    }
+                }
+                Kind::Mount => {
+                    let rel = self.rel(at);
+                    self.refuse("other-file-system", format!("{rel} is another mount"));
+                }
+                Kind::Trash => {
+                    self.refuse("trash-inside", format!("{} is a trash", self.rel(at)));
+                }
+                Kind::Store => self.blocked(at, Blocked::Stores),
+            }
+        }
+        for at in self.all() {
+            let Some(text) = tree.texts.get(&at) else {
+                continue;
+            };
+            let path = tree.path(at);
+            let dir = path.parent().unwrap_or(&path).to_path_buf();
+            match &*tree.nodes[at].name.to_string_lossy() {
+                "alternates" => {
+                    let objects = dir.parent().unwrap_or(&dir);
+                    let read = self.c.alternates(objects, text, 0, &mut Vec::new());
+                    if let Err(why) = read {
+                        self.blocked(at, why);
+                    }
+                }
+                "commondir" | "gitdir" => {
+                    let text = self.text(at);
+                    self.pointer(at, &dir, &text);
+                }
+                "config" | "config.worktree" => {
+                    let text = self.text(at);
+                    let rel = self.rel(at);
+                    if text.to_ascii_lowercase().contains("[include") {
+                        self.refuse("config-include", format!("{rel} includes another file"));
+                    }
+                    self.config_values(at, &dir, &text);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Follow the paths in a config that every git run opens.
+    fn config_values(&mut self, at: usize, dir: &Path, text: &str) {
+        for line in text.lines() {
+            let Some((key, value)) = opened_key(line) else {
+                continue;
+            };
+            let value = value.trim().trim_matches('"');
+            if value.contains(['\\', '"', ';', '#']) && !cfg!(windows) {
+                let what = format!("a value of {key} that is not read: {value}");
+                self.blocked(at, Blocked::Io(what));
+                continue;
+            }
+            match value.strip_prefix("~/").zip(crate::util::home_dir()) {
+                Some((rest, home)) => self.pointer(at, &home, rest),
+                None => self.pointer(at, dir, value),
+            };
+        }
+    }
+
+    fn contents(&mut self) {
+        let tree = self.tree;
+        let mut works = HashMap::new();
+        for (at, to) in std::mem::take(&mut self.git_files) {
+            let work = tree.nodes[at].parent;
+            let known = self.inside(&to).filter(|&g| {
+                let up = tree.nodes[g].parent;
+                let linked = tree.nodes[up].name == "worktrees";
+                tree.is_git_dir(g) || (linked && tree.is_git_dir(tree.nodes[up].parent))
+            });
+            match known {
+                Some(g) => {
+                    works.insert(g, work);
+                }
+                None => {
+                    let to = crate::util::str_from_os_ref(to.as_os_str());
+                    let rel = self.rel(work);
+                    let what = format!("{rel} belongs to the repository {to}");
+                    self.refuse("outside-repository", what);
+                }
+            }
+        }
+        let git_dirs: Vec<usize> = self.all().filter(|&at| tree.is_git_dir(at)).collect();
+        for &at in &git_dirs {
+            if let Err(e) = self.repository(at, &works) {
+                self.failed("git-error", format!("{}: {e}", self.rel(at)));
+            }
+        }
+        for at in self.all() {
+            if is_bundle(tree, at) && !in_refs(tree, at, &git_dirs) {
+                if let Err(e) = self.bundle(at) {
+                    self.failed("bundle-unreadable", format!("{}: {e}", self.rel(at)));
+                }
+            }
+        }
+        self.loose_files(&git_dirs);
+    }
+
+    fn repository(&mut self, at: usize, works: &HashMap<usize, usize>) -> Result<(), String> {
+        let tree = self.tree;
+        let dir = tree.path(at);
+        let home = if tree.nodes[at].name == ".git" && at != self.top {
+            tree.nodes[at].parent
+        } else {
+            at
+        };
+        let rel = self.rel(home);
+        let mut trees_of: Vec<(usize, PathBuf)> = Vec::new();
+        if home != at {
+            trees_of.push((home, dir.clone()));
+        }
+        trees_of.extend(works.get(&at).map(|&w| (w, dir.clone())));
+        let linked: Vec<usize> = tree
+            .child(at, "worktrees")
+            .map(|w| {
+                tree.children(w)
+                    .filter(|&x| tree.is(x, Kind::Dir))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for &x in &linked {
+            let path = tree.path(x);
+            let back = tree.child(x, "gitdir").and_then(|g| {
+                let text = self.text(g);
+                self.pointer(g, &path, &text)
+            });
+            let common = tree.child(x, "commondir").and_then(|g| {
+                let text = self.text(g);
+                self.pointer(g, &path, &text)
+            });
+            let work = works.get(&x).copied();
+            let same = work.is_some_and(|w| back == Some(tree.path(w).join(".git")));
+            match work {
+                Some(w) if same && common.as_ref() == Some(&dir) => trees_of.push((w, path)),
+                _ => {
+                    let place = back.map_or("an unknown place".to_string(), |b| {
+                        crate::util::str_from_os_ref(b.as_os_str())
+                    });
+                    let what = format!("a linked work tree of {rel} is at {place}");
+                    self.refuse("outside-work-tree", what);
+                }
+            }
+        }
+        for &place in std::iter::once(&at).chain(&linked) {
+            for name in UNFINISHED {
+                if tree.child(place, name).is_some() {
+                    let rel = self.rel(place);
+                    self.refuse("in-progress", format!("{rel} has {name}"));
+                }
+            }
+        }
+        let locks = (at..tree.nodes[at].end)
+            .filter(|&n| tree.nodes[n].name.to_string_lossy().ends_with(".lock"));
+        for n in locks {
+            self.refuse("git-lock", self.rel(n));
+        }
+        let lfs = tree.child(at, "lfs");
+        if lfs.is_some_and(|l| (l..tree.nodes[l].end).any(|n| tree.is(n, Kind::File))) {
+            self.refuse("lfs-objects", format!("{rel} holds Git LFS objects"));
+        }
+        let repo = Repo::open(self.c.bin, &dir)?;
+        if !self.config_paths(at, &repo, &trees_of) {
+            return Ok(());
+        }
+        for (work, git_dir) in &trees_of {
+            self.work_tree(*work, git_dir, &repo)?;
+        }
+        if trees_of.is_empty() && tree.child(at, "index").is_some() {
+            self.refuse(
+                "no-work-tree",
+                format!("{rel} has an index and no work tree"),
+            );
+        }
+        let items = self.items(at, &repo, &linked)?;
+        let confirmed = self.confirm_items(&rel, home, &repo, items)?;
+        self.opened.push(Opened { repo, confirmed });
+        Ok(())
+    }
+
+    /// Whether the work tree that the config names, if any, is in the kit.
+    fn config_paths(&mut self, at: usize, repo: &Repo, trees: &[(usize, PathBuf)]) -> bool {
+        let Some(raw) = repo.value("core.worktree") else {
+            return true;
+        };
+        let raw = raw.to_string();
+        let Some(work) = self.pointer(at, &repo.dir, &raw) else {
+            return false;
+        };
+        if trees.iter().any(|(w, _)| self.tree.path(*w) == work) {
+            return true;
+        }
+        let place = crate::util::str_from_os_ref(work.as_os_str());
+        let what = format!("the work tree of {} is {place}", self.rel(at));
+        self.refuse("outside-work-tree", what);
+        false
+    }
+
+    fn work_tree(&mut self, work: usize, git_dir: &Path, main: &Repo) -> Result<(), String> {
+        let tree = self.tree;
+        let root = tree.path(work);
+        let linked;
+        let repo = if git_dir == main.dir {
+            main
+        } else {
+            linked = Repo::open(self.c.bin, git_dir)?;
+            &linked
+        };
+        for change in git::status(repo, &root)? {
+            let (code, path) = match &change {
+                Change::Tracked(p) => ("uncommitted", p),
+                Change::Untracked(p) => ("untracked", p),
+                Change::Ignored(p) => ("ignored-file", p),
+            };
+            let at = tree.find(&root.join(crate::util::arg_path(path)));
+            let up = std::iter::successors(at, |&n| Some(tree.nodes[n].parent));
+            let mut up = up.take_while(|&n| n != work && n != 0);
+            // A repository inside this one is checked as a repository.
+            let known = match change {
+                Change::Tracked(_) => false,
+                Change::Untracked(_) => up.any(|n| self.is_repository(n)),
+                Change::Ignored(_) => up.any(|n| self.is_repository(n) || self.is_regenerable(n)),
+            };
+            if !known {
+                let place = tree.rel(self.top, work);
+                self.refuse(code, format!("{path} in {place}"));
+            }
+        }
+        let flags = repo.in_work_tree(&root, &["ls-files", "-v", "-z"])?.text();
+        for line in flags.split('\0').filter(|l| !l.is_empty()) {
+            let (flag, path) = line.split_once(' ').unwrap_or(("", line));
+            let there = || tree.find(&root.join(crate::util::arg_path(path))).is_some();
+            if flag.chars().any(|c| c.is_ascii_lowercase()) || (flag == "S" && there()) {
+                let what = format!("git status skips {path}");
+                self.refuse("hidden-changes", what);
+            }
+        }
+        Ok(())
+    }
+
+    fn is_repository(&self, at: usize) -> bool {
+        self.tree.is_git_dir(at) || self.tree.child(at, ".git").is_some()
+    }
+
+    fn is_regenerable(&self, at: usize) -> bool {
+        let name = self.tree.nodes[at].name.to_string_lossy();
+        let has = |child: &str| self.tree.child(at, child).is_some();
+        self.tree.is(at, Kind::Dir) && crate::du::artefact_kind(&name, has).is_some()
+    }
+
+    /// Every ref, HEAD and stash entry of the repository.
+    fn items(&mut self, at: usize, repo: &Repo, linked: &[usize]) -> Result<Vec<Item>, String> {
+        let tree = self.tree;
+        let mut items = refs(repo)?;
+        items.push(Item {
+            name: "HEAD".to_string(),
+            ask: "HEAD".to_string(),
+            any: false,
+        });
+        for &x in linked {
+            let name = tree.nodes[x].name.to_string_lossy();
+            items.push(Item {
+                name: format!("worktrees/{name}/HEAD"),
+                ask: format!("worktrees/{name}/HEAD"),
+                any: false,
+            });
+            let own = tree.child(x, "refs");
+            if own.is_some_and(|r| (r..tree.nodes[r].end).any(|n| tree.is(n, Kind::File))) {
+                let there = Repo::open(self.c.bin, &tree.path(x))?;
+                for item in refs(&there)? {
+                    if !items.iter().any(|i| i.name == item.name) {
+                        items.push(item);
+                    }
+                }
+            }
+        }
+        if items.iter().any(|i| i.name == "refs/stash") {
+            let log = ["log", "-g", "--format=%H %P", "refs/stash", "--"];
+            let log = repo.git(&log, git::Input::None)?.text();
+            for (n, line) in log.lines().enumerate() {
+                let mut oids = line.split(' ');
+                let name = format!("refs/stash@{{{n}}}");
+                // The index is the second parent of a stash entry, and the
+                // untracked files are the third.
+                let parts = std::iter::once((name.clone(), oids.next()));
+                let more = [(format!("{name}^2"), 1), (format!("{name}^3"), 2)];
+                let parents: Vec<&str> = oids.collect();
+                let more = more.map(|(name, n)| (name, parents.get(n).copied()));
+                for (name, oid) in parts.chain(more) {
+                    if let Some(oid) = oid {
+                        items.push(Item {
+                            name,
+                            ask: oid.to_string(),
+                            any: false,
+                        });
+                    }
+                }
+            }
+        } else {
+            let log = tree.child(at, "logs").and_then(|l| tree.child(l, "refs"));
+            let log = log.and_then(|r| tree.child(r, "stash"));
+            if log.is_some_and(|l| tree.len(l) > 0) {
+                self.refuse("stash-log", "a stash log without refs/stash");
+            }
+        }
+        Ok(items)
+    }
+
+    /// Whether HEAD names a branch that has no commit yet.
+    fn is_unborn(&self, repo: &Repo, items: &[Item]) -> Result<bool, String> {
+        let mut c = repo.command();
+        c.args(["symbolic-ref", "-q", "HEAD"]);
+        let out = git::run(c, git::Input::None, git::LOCAL)?;
+        let (code, name) = (out.code, out.text());
+        Ok(code == 0 && !items.iter().any(|i| i.name == name.trim_end()))
+    }
+
+    /// The remotes that may confirm the work at `path`.
+    fn remotes_for(&mut self, path: &Path, own: Option<&Repo>) -> Option<Vec<Arc<Remote>>> {
+        let rules = self.c.rules;
+        let mapped = rules
+            .map
+            .iter()
+            .filter(|(p, _)| path.starts_with(p))
+            .max_by_key(|(p, _)| p.components().count());
+        let mut raw: Vec<&str> = Vec::new();
+        let mut found = Vec::new();
+        if let Some((_, url)) = mapped {
+            raw.push(url);
+        } else if let Some(repo) = own {
+            let urls = repo
+                .own
+                .iter()
+                .filter(|(k, v)| k.starts_with("remote.") && k.ends_with(".url") && !v.is_empty());
+            let (first, rest): (Vec<_>, Vec<_>) = urls.partition(|(k, _)| k == "remote.origin.url");
+            raw.extend(first.into_iter().chain(rest).map(|(_, v)| v.as_str()));
+        }
+        for turn in 0..2 {
+            for url in &raw {
+                match Url::parse(url) {
+                    Ok(u) => found.push(u),
+                    Err(BadUrl::Password(shown)) => {
+                        self.refuse("password-url", format!("the URL of {shown} has a password"));
+                        return None;
+                    }
+                    Err(BadUrl::NotNetwork) => {}
+                }
+            }
+            if !found.is_empty() || mapped.is_some() || turn == 1 {
+                break;
+            }
+            raw = rules.remotes.iter().map(String::as_str).collect();
+        }
+        if found.is_empty() {
+            let name = crate::util::str_from_os_ref(path.file_name().unwrap_or_default());
+            self.refuse("no-remote", format!("{name} has no network remote"));
+            return None;
+        }
+        let mut remotes: Vec<Arc<Remote>> = Vec::new();
+        for url in found {
+            if !remotes.iter().any(|r| r.url == url) {
+                remotes.push(self.c.remotes.get(&url));
+            }
+        }
+        Some(remotes)
+    }
+
+    /// Where `p` is on one of `remotes`. The error is that of a remote
+    /// that did not answer, when no other has the commit.
+    fn confirm(
+        &mut self,
+        remotes: &[Arc<Remote>],
+        p: &Peeled,
+        any: bool,
+    ) -> Result<Option<(String, Match)>, String> {
+        let mut failure = None;
+        for stage in 0..if any { 2 } else { 1 } {
+            for remote in remotes {
+                let wide = stage == 1;
+                let used = self.used.entry(remote.url.clone());
+                let used = used.or_insert_with(|| (remote.clone(), false));
+                used.1 |= wide || p.kind == "blob";
+                let found = match (&*p.kind, wide) {
+                    ("commit", false) => self.c.remotes.confirm(remote, &p.oid, p.tree.as_deref()),
+                    ("commit", true) => self.c.remotes.reached(remote, &p.oid),
+                    ("tree", _) => self.c.remotes.confirm(remote, "", Some(&p.oid)),
+                    _ => self.c.remotes.is_tip(remote, &p.oid),
+                };
+                match found {
+                    Ok(Some(m)) => return Ok(Some((remote.url.shown.clone(), m))),
+                    Ok(None) => {}
+                    Err(e) => failure = Some(format!("{}: {e}", remote.url.shown)),
+                }
+            }
+        }
+        failure.map_or(Ok(None), Err)
+    }
+
+    fn confirm_items(
+        &mut self,
+        rel: &str,
+        home: usize,
+        repo: &Repo,
+        items: Vec<Item>,
+    ) -> Result<Vec<String>, String> {
+        let asks: Vec<String> = items.iter().map(|i| i.ask.clone()).collect();
+        let mut peeled = repo.peel(&asks)?;
+        let mut items = items;
+        let head = items.iter().position(|i| i.name == "HEAD");
+        if let Some(n) = head.filter(|&n| peeled[n].is_none()) {
+            if self.is_unborn(repo, &items)? {
+                items.remove(n);
+                peeled.remove(n);
+            }
+        }
+        if items.is_empty() {
+            let what = format!("{rel} has no commits and no refs");
+            self.refuse("empty-repository", what);
+            return Ok(Vec::new());
+        }
+        let path = self.tree.path(home);
+        let Some(remotes) = self.remotes_for(&path, Some(repo)) else {
+            return Ok(Vec::new());
+        };
+        let mut confirmed = Vec::new();
+        for (item, p) in items.iter().zip(peeled) {
+            let name = &item.name;
+            let Some(p) = p else {
+                let what = format!("{name} in {rel} names an object that is not there");
+                self.refuse("missing-object", what);
+                continue;
+            };
+            match self.confirm(&remotes, &p, item.any) {
+                Ok(Some((remote, found))) => {
+                    if p.kind == "commit" {
+                        confirmed.push(p.oid.clone());
+                    }
+                    self.v.evidence.push(Evidence {
+                        repo: rel.to_string(),
+                        name: name.clone(),
+                        local: p.oid,
+                        remote,
+                        found,
+                    });
+                }
+                Ok(None) => self.unconfirmed(rel, name, &p, &remotes),
+                Err(e) => {
+                    self.failed("remote-failed", e);
+                    break;
+                }
+            }
+        }
+        confirmed.sort();
+        confirmed.dedup();
+        Ok(confirmed)
+    }
+
+    fn unconfirmed(&mut self, rel: &str, name: &str, p: &Peeled, remotes: &[Arc<Remote>]) {
+        let on: Vec<&str> = remotes.iter().map(|r| &*r.url.shown).collect();
+        let what = format!("{name} ({} {:.12}) in {rel}", p.kind, p.oid);
+        self.refuse(
+            "unconfirmed",
+            format!("{what} is not on {}", on.join(" or ")),
+        );
+    }
+
+    fn bundle(&mut self, at: usize) -> Result<(), String> {
+        let path = self.tree.path(at);
+        let bundle = git::Bundle::read(&path)?;
+        let Some(remotes) = self.remotes_for(&path, None) else {
+            return Ok(());
+        };
+        let rel = self.rel(at);
+        let mut open = Vec::new();
+        for (oid, name) in &bundle.heads {
+            let p = Peeled {
+                oid: oid.clone(),
+                kind: "commit".to_string(),
+                tree: None,
+            };
+            match self.confirm(&remotes, &p, false) {
+                Ok(Some((remote, found))) => self.v.evidence.push(Evidence {
+                    repo: rel.clone(),
+                    name: name.clone(),
+                    local: oid.clone(),
+                    remote,
+                    found,
+                }),
+                Ok(None) => open.push((oid.clone(), name.clone())),
+                Err(e) => {
+                    self.failed("remote-failed", e);
+                    return Ok(());
+                }
+            }
+        }
+        if open.is_empty() {
+            return Ok(());
+        }
+        let left = git::Bundle {
+            heads: open,
+            ..bundle
+        };
+        let (peeled, repo) = self.c.remotes.unpack(&path, &left, &remotes, false)?;
+        self.opened.push(Opened {
+            repo,
+            confirmed: Vec::new(),
+        });
+        for ((oid, name), p) in left.heads.iter().zip(peeled) {
+            let Some(p) = p else {
+                return Err(format!("the commit of {name} ({oid:.12}) cannot be read"));
+            };
+            match self.confirm(&remotes, &p, false) {
+                Ok(Some((remote, found))) => self.v.evidence.push(Evidence {
+                    repo: rel.clone(),
+                    name: name.clone(),
+                    local: p.oid,
+                    remote,
+                    found,
+                }),
+                Ok(None) => self.unconfirmed(&rel, name, &p, &remotes),
+                Err(e) => self.failed("remote-failed", e),
+            }
+        }
+        Ok(())
+    }
+
+    /// The files that are in no work tree and that git does not keep.
+    fn loose_files(&mut self, git_dirs: &[usize]) {
+        let tree = self.tree;
+        let mut loose = Vec::new();
+        for part in git_dirs.iter().flat_map(|&g| tree.children(g)) {
+            let name = tree.nodes[part].name.to_string_lossy();
+            let shared = name.starts_with("sharedindex.") || name == "lfs";
+            if !shared && !GIT_NAMES.contains(&&*name) && !UNFINISHED.contains(&&*name) {
+                loose.extend((part..tree.nodes[part].end).filter(|&n| !tree.is(n, Kind::Dir)));
+            }
+        }
+        let mut at = self.top;
+        while at < tree.nodes[self.top].end {
+            // git status speaks for the files of a work tree.
+            if git_dirs.contains(&at) || tree.child(at, ".git").is_some() {
+                at = tree.nodes[at].end;
+                continue;
+            }
+            if matches!(tree.nodes[at].kind, Kind::File | Kind::Link) && !is_bundle(tree, at) {
+                loose.push(at);
+            }
+            at += 1;
+        }
+        let mut open = Vec::new();
+        for at in loose {
+            match self.allowed(at) {
+                Ok(true) => {}
+                Ok(false) => open.push(at),
+                Err(e) => self.failed("unreadable", format!("{}: {e}", self.rel(at))),
+            }
+        }
+        if open.is_empty() {
+            return;
+        }
+        let known = self.known_blobs(&open);
+        for at in open {
+            if !known.contains(&at) {
+                self.refuse("other-file", self.rel(at));
+            }
+        }
+    }
+
+    /// Whether the loose file `at` is a sidecar or holds only patches of
+    /// confirmed commits.
+    fn allowed(&mut self, at: usize) -> Result<bool, String> {
+        let tree = self.tree;
+        if !tree.is(at, Kind::File) {
+            return Ok(false);
+        }
+        let file = crate::util::open_regular_nofollow(&tree.path(at)).map_err(|e| e.to_string())?;
+        let mut start = Vec::new();
+        file.take(64)
+            .read_to_end(&mut start)
+            .map_err(|e| e.to_string())?;
+        if start.starts_with(b"DIRC") {
+            self.refuse("index-file", self.rel(at));
+            return Ok(true);
+        }
+        let name = tree.nodes[at].name.to_string_lossy();
+        let rel = self.rel(at);
+        let sidecar = |glob: &String| {
+            let text = if glob.contains('/') { &*rel } else { &*name };
+            crate::util::fnmatch(glob, text)
+        };
+        if tree.len(at) <= SIDECAR_CAP && self.c.rules.sidecars.iter().any(sidecar) {
+            return Ok(true);
+        }
+        if !start.starts_with(b"From ") || tree.len(at) > PATCH_CAP {
+            return Ok(false);
+        }
+        let text = std::fs::read(tree.path(at)).map_err(|e| e.to_string())?;
+        let Some(commits) = patch_commits(&String::from_utf8_lossy(&text)) else {
+            return Ok(false);
+        };
+        Ok(commits.iter().all(|oid| self.is_confirmed(oid)))
+    }
+
+    /// Whether a remote of this kit has the commit `oid`, or its tree.
+    fn is_confirmed(&mut self, oid: &str) -> bool {
+        let remotes: Vec<Arc<Remote>> = self.used.values().map(|(r, _)| r.clone()).collect();
+        let here = self.opened.iter().find_map(|o| {
+            let found = o.repo.peel(&[oid.to_string()]).ok()?;
+            found.into_iter().next().flatten()
+        });
+        let p = here.unwrap_or(Peeled {
+            oid: oid.to_string(),
+            kind: "commit".to_string(),
+            tree: None,
+        });
+        matches!(self.confirm(&remotes, &p, false), Ok(Some(_)))
+    }
+
+    /// Which of `files` have the content of a blob in a confirmed tree.
+    fn known_blobs(&mut self, files: &[usize]) -> Vec<usize> {
+        let tree = self.tree;
+        let files: Vec<(usize, String)> = files
+            .iter()
+            .filter(|&&at| tree.is(at, Kind::File))
+            .map(|&at| (at, crate::util::str_from_os_ref(tree.path(at).as_os_str())))
+            .filter(|(_, path)| !path.contains(['\n', '\r', '"']))
+            .collect();
+        let mut known = Vec::new();
+        let mut look = |repo: &Repo, commits: &[String]| {
+            let paths: String = files.iter().map(|(_, p)| format!("{p}\n")).collect();
+            let hash = ["hash-object", "--no-filters", "--stdin-paths"];
+            let Ok(out) = repo.git(&hash, git::Input::Text(paths)) else {
+                return;
+            };
+            for commit in commits {
+                let Ok(blobs) = git::blobs(repo, commit) else {
+                    continue;
+                };
+                for ((at, _), oid) in files
+                    .iter()
+                    .zip(crate::util::str_from_bytes(out.out.clone()).lines())
+                {
+                    if blobs.contains(oid) {
+                        known.push(*at);
+                    }
+                }
+            }
+        };
+        if files.is_empty() {
+            return known;
+        }
+        for o in &self.opened {
+            look(&o.repo, &o.confirmed);
+        }
+        let remotes: Vec<Arc<Remote>> = self.used.values().map(|(r, _)| r.clone()).collect();
+        for at in self.all().filter(|&at| is_bundle(tree, at)) {
+            let rel = self.rel(at);
+            let mut ends = self.v.evidence.iter().filter(|e| e.repo == rel);
+            let commits: Vec<String> = ends.by_ref().map(|e| e.local.clone()).collect();
+            let path = tree.path(at);
+            if commits.is_empty() || tree.len(at) > PACK_CAP {
+                continue;
+            }
+            let whole = git::Bundle::read(&path)
+                .and_then(|b| self.c.remotes.unpack(&path, &b, &remotes, true));
+            if let Ok((_, repo)) = whole {
+                look(&repo, &commits);
+            }
+        }
+        known
+    }
+
+    fn finish(mut self) -> Verdict {
+        if self.left_out > 0 {
+            let more = Reason::new("more", format!("{} more reasons", self.left_out));
+            self.v.reasons.push(more);
+        }
+        for (remote, all) in self.used.values() {
+            if let Ok(heads) = &remote.heads {
+                self.v.uses.push(Use {
+                    key: remote.url.key(),
+                    shown: remote.url.shown.clone(),
+                    targets: heads.targets.clone(),
+                    all: all.then(|| heads.digest()),
+                });
+            }
+        }
+        self.v
+    }
+}
+
+/// The refs of a repository. A broken one is an error.
+fn refs(repo: &Repo) -> Result<Vec<Item>, String> {
+    let args = ["for-each-ref", "--format=%(objectname) %(refname)"];
+    let out = repo.git(&args, git::Input::None)?;
+    // A remote HEAD whose branch was pruned holds no commit.
+    let gone = "warning: ignoring dangling symref refs/remotes/";
+    if let Some(line) = out.err.lines().find(|l| !l.starts_with(gone)) {
+        return Err(format!("git for-each-ref: {line}"));
+    }
+    let text = out.text();
+    let mut items = Vec::new();
+    for (oid, name) in text.lines().filter_map(|l| l.split_once(' ')) {
+        items.push(Item {
+            name: name.to_string(),
+            ask: oid.to_string(),
+            any: name.starts_with("refs/remotes/") || name.starts_with("refs/tags/"),
+        });
+    }
+    Ok(items)
+}
+
+pub fn is_bundle(tree: &Tree, at: usize) -> bool {
+    let name = tree.nodes[at].name.to_string_lossy();
+    tree.is(at, Kind::File) && name.ends_with(".bundle")
+}
+
+/// Whether `at` is a ref or a ref log, which may be named like a bundle.
+fn in_refs(tree: &Tree, at: usize, git_dirs: &[usize]) -> bool {
+    git_dirs.iter().any(|&g| {
+        ["refs", "logs"]
+            .iter()
+            .filter_map(|name| tree.child(g, name))
+            .any(|part| tree.holds(part, at))
+    })
+}
+
+/// The commits of a file that `git format-patch` wrote, `None` when a
+/// message in it names none.
+fn patch_commits(text: &str) -> Option<Vec<String>> {
+    const DAYS: &[&str] = &["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+    let mut commits = Vec::new();
+    for line in text.lines() {
+        let mut words = line.split(' ');
+        if words.next() != Some("From") {
+            continue;
+        }
+        let (Some(id), Some(day)) = (words.next(), words.next()) else {
+            continue;
+        };
+        if !DAYS.contains(&day) {
+            continue;
+        }
+        if !git::is_oid(id) || line != format!("From {id} Mon Sep 17 00:00:00 2001") {
+            return None;
+        }
+        commits.push(id.to_string());
+    }
+    let first = text.lines().next()?;
+    (!commits.is_empty() && first.contains(&commits[0])).then_some(commits)
+}
+
+/// The key and value of a config line whose value is a path that every git
+/// run opens. A section header may stand on the same line.
+fn opened_key(line: &str) -> Option<(&'static str, &str)> {
+    let lower = line.to_ascii_lowercase();
+    line.match_indices('=').find_map(|(at, _)| {
+        let before = lower[..at].trim_end();
+        let keys = ["worktree", "excludesfile", "attributesfile"];
+        let key = keys.into_iter().find(|key| {
+            before
+                .strip_suffix(key)
+                .is_some_and(|b| b.is_empty() || b.ends_with([' ', '\t', ']']))
+        })?;
+        Some((key, &line[at + 1..]))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_patch_names_its_commits_or_counts_as_none() {
+        let (a, b) = ("a".repeat(40), "b".repeat(40));
+        let from = |id: &str| format!("From {id} Mon Sep 17 00:00:00 2001\nSubject: x\n\n");
+        let two = format!("{}From the docs: text\n\n{}", from(&a), from(&b));
+        assert_eq!(patch_commits(&two), Some(vec![a.clone(), b]));
+        let mail = format!("{}\nFrom me@h.example Tue Dec 29 10:00:00 2026\n", from(&a));
+        assert_eq!(patch_commits(&mail), None);
+        assert_eq!(patch_commits(&format!("note\n{}", from(&a))), None);
+        assert_eq!(patch_commits("From here on\n"), None);
+    }
+}

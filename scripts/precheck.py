@@ -20,7 +20,7 @@ from collections import defaultdict
 
 ROOT = Path(__file__).resolve().parent.parent
 SUBS = ["put", "empty", "list", "status", "trash-stats", "du", "restore",
-        "undo", "rm", "who", "reap", "scan", "finder", "wsl", "config"]
+        "undo", "rm", "who", "reap", "scan", "kits", "finder", "wsl", "config"]
 SRC = {s: f"src/{s.replace('-', '_')}.rs" for s in SUBS}
 MULTI = [("trash-put", "put"), ("trash-empty", "empty"), ("trash-list", "list"),
          ("trash-restore", "restore"), ("trash-rm", "rm")]
@@ -1911,6 +1911,7 @@ LOCK_SITES = {
     ("src/empty.rs", "empty_dangling"): "reads the dangling records again; only counted ones go",
     ("src/empty.rs", "run_inner"): "empty_one scans under the lock and takes only what "
                                    "trashdir::Seen counted before it (round 245)",
+    ("src/kits/state.rs", "take"): "locks one DIR of rtrash kits; the verdicts are read after it",
     ("src/list.rs", "relock"): "reads the record again; only a Locked entry is acted on",
     ("src/retention.rs", "prune"): "locks every root before it lists and sizes the items; "
                                    "Prune.only spares what an empty did not count",
@@ -2634,6 +2635,7 @@ MOUNT_LISTERS = re.compile(r"(?<![\w])(mount_points|mounts_from_table|user_homes
 MOUNT_PROBE = re.compile(r"(?<![\w])probe(?:_typed)?\(")
 MOUNT_NAMES_ONLY = {
     ("src/list.rs", "run"): "list --volumes prints the mount points and looks at none",
+    ("src/kits.rs", "fence"): "the walk of DIR stops at these names and looks at none",
     ("src/du_dev.rs", "devices"): "it hands the mounts to measure, which probes each",
 }
 MOUNT_PROBE_CASES = [

@@ -1,0 +1,565 @@
+//! Runs of the git binary: each with a time limit and no terminal, and for
+//! an inspected repository with nothing its config could start.
+
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
+use std::fs;
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use crate::du_git::GitConfig;
+
+/// How long a run on local files may take.
+pub const LOCAL: Duration = Duration::from_secs(120);
+
+/// What a run reads on stdin.
+pub enum Input<'a> {
+    None,
+    Text(String),
+    /// `len` bytes of a file, from an offset on.
+    Part(&'a Path, u64, u64),
+}
+
+/// A run that ended with status 0, or with one the caller expects.
+pub struct Out {
+    pub code: i32,
+    pub out: Vec<u8>,
+    pub err: String,
+}
+
+impl Out {
+    pub fn text(self) -> String {
+        crate::util::str_from_bytes(self.out)
+    }
+}
+
+/// Run `c` and collect its output. An error says why there is none: the
+/// run did not start, took longer than `limit`, or Ctrl-C ended it.
+pub fn run(mut c: Command, input: Input, limit: Duration) -> Result<Out, String> {
+    let limit = test_limit().unwrap_or(limit);
+    let start = Instant::now();
+    let piped = !matches!(input, Input::None);
+    c.stdin(if piped { Stdio::piped() } else { Stdio::null() })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    own_session(&mut c);
+    let mut child = c.spawn().map_err(|e| format!("git did not start: {e}"))?;
+    if let Some(mut to) = child.stdin.take() {
+        match input {
+            Input::None => {}
+            Input::Text(text) => {
+                std::thread::spawn(move || to.write_all(text.as_bytes()));
+            }
+            Input::Part(path, from, len) => {
+                let file = fs::File::open(path).and_then(|mut f| {
+                    f.seek(SeekFrom::Start(from))?;
+                    Ok(f)
+                });
+                match file {
+                    Ok(f) => {
+                        std::thread::spawn(move || io::copy(&mut f.take(len), &mut to));
+                    }
+                    Err(e) => {
+                        kill(&mut child);
+                        return Err(format!("{}: {e}", path.display()));
+                    }
+                }
+            }
+        }
+    }
+    let (tx, rx) = mpsc::channel();
+    drain(child.stdout.take(), true, &tx);
+    drain(child.stderr.take(), false, &tx);
+    let (mut out, mut err) = (None, None);
+    while out.is_none() || err.is_none() {
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok((true, bytes)) => out = Some(bytes),
+            Ok((false, bytes)) => err = Some(bytes),
+            Err(_) => check(&mut child, start, limit)?,
+        }
+    }
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) => {
+                check(&mut child, start, limit)?;
+                std::thread::sleep(Duration::from_micros(200));
+            }
+            Err(e) => return Err(format!("git: {e}")),
+        }
+    };
+    Ok(Out {
+        code: status.code().unwrap_or(-1),
+        out: out.unwrap_or_default(),
+        err: crate::util::str_from_bytes(err.unwrap_or_default()),
+    })
+}
+
+fn test_limit() -> Option<Duration> {
+    if !cfg!(debug_assertions) {
+        return None;
+    }
+    let ms = std::env::var("RTRASH_TEST_KITS_LIMIT_MS").ok()?;
+    ms.parse().ok().map(Duration::from_millis)
+}
+
+fn drain(from: Option<impl Read + Send + 'static>, out: bool, tx: &mpsc::Sender<(bool, Vec<u8>)>) {
+    let tx = tx.clone();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(mut from) = from {
+            let _ = from.read_to_end(&mut bytes);
+        }
+        let _ = tx.send((out, bytes));
+    });
+}
+
+fn check(child: &mut Child, start: Instant, limit: Duration) -> Result<(), String> {
+    if start.elapsed() >= limit {
+        kill(child);
+        return Err(format!("git took more than {} s", limit.as_secs_f64()));
+    }
+    #[cfg(unix)]
+    if crate::interrupt::requested() {
+        kill(child);
+        return Err("stopped by Ctrl-C".to_string());
+    }
+    Ok(())
+}
+
+/// A session of its own takes the terminal away, so ssh and credential
+/// helpers cannot ask on it, and lets a kill reach every child.
+#[cfg(unix)]
+fn own_session(c: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: setsid(2) is async-signal-safe and touches no memory.
+    unsafe {
+        c.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+}
+
+#[cfg(not(unix))]
+fn own_session(_c: &mut Command) {}
+
+fn kill(child: &mut Child) {
+    #[cfg(unix)]
+    if let Ok(pid) = libc::pid_t::try_from(child.id()) {
+        // SAFETY: kill(2) on the session the child leads; it is not
+        // reaped yet, so its id is still its own.
+        unsafe { libc::kill(-pid, libc::SIGKILL) };
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Remove every `GIT_*` variable but the one that says where git keeps its
+/// own programs.
+pub fn clear(c: &mut Command) {
+    for (key, _) in std::env::vars_os() {
+        let name = key.to_string_lossy().to_ascii_uppercase();
+        if name.starts_with("GIT_") && name != "GIT_EXEC_PATH" {
+            c.env_remove(key);
+        }
+    }
+}
+
+/// Config that du_git sets for each probe, and what would let git take a
+/// changed file for an unchanged one.
+pub fn guards() -> GitConfig {
+    let mut config = GitConfig::fixed();
+    for (key, value) in [
+        ("core.untrackedCache", "false"),
+        ("core.checkStat", "default"),
+        ("core.trustctime", "true"),
+        ("log.mailmap", "false"),
+    ] {
+        config.pairs.push((key.to_string(), value.to_string()));
+    }
+    config
+}
+
+/// A git command on `git_dir` that writes nothing, takes no lock, uses no
+/// network and never looks for a repository by itself.
+pub fn local(bin: &Path, git_dir: &Path, config: &GitConfig) -> Command {
+    let mut c = Command::new(bin);
+    clear(&mut c);
+    c.arg("--no-pager")
+        .arg("-C")
+        .arg(git_dir)
+        .env("GIT_DIR", git_dir)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_ALLOW_PROTOCOL", "none")
+        .env("LC_ALL", "C");
+    config.apply(&mut c);
+    c
+}
+
+/// A commit, or another object, after its tags are peeled.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Peeled {
+    pub oid: String,
+    pub kind: String,
+    /// The root tree of a commit.
+    pub tree: Option<String>,
+}
+
+/// One git directory, with the config guards for it.
+pub struct Repo {
+    bin: PathBuf,
+    pub dir: PathBuf,
+    config: GitConfig,
+    /// Object directories it reads from beside its own.
+    near: OsString,
+    /// The keys of its own config files, in lower case but for the names
+    /// inside, with their values.
+    pub own: Vec<(String, String)>,
+}
+
+impl Repo {
+    pub fn open(bin: &Path, dir: &Path) -> Result<Repo, String> {
+        let mut c = local(bin, dir, &guards());
+        c.args(["config", "--null", "--show-scope", "--list"]);
+        let out = done(run(c, Input::None, LOCAL)?, "config")?;
+        let mut config = guards();
+        let mut own = Vec::new();
+        let text = out.text();
+        let mut fields = text.split('\0');
+        while let (Some(scope), Some(entry)) = (fields.next(), fields.next()) {
+            let (key, value) = entry.split_once('\n').unwrap_or((entry, ""));
+            if starts_program(key) {
+                config.pairs.push((key.to_string(), String::new()));
+            }
+            if matches!(scope, "local" | "worktree") {
+                own.push((key.to_string(), value.to_string()));
+            }
+        }
+        Ok(Repo {
+            bin: bin.to_path_buf(),
+            dir: dir.to_path_buf(),
+            config,
+            near: OsString::new(),
+            own,
+        })
+    }
+
+    pub fn value(&self, key: &str) -> Option<&str> {
+        let mut found = self.own.iter().rev().filter(|(k, _)| k == key);
+        found.next().map(|(_, v)| v.as_str())
+    }
+
+    /// A repository of our own in the state directory, which also reads the
+    /// object directories `near`.
+    pub fn ours(bin: &Path, dir: PathBuf, near: OsString) -> Repo {
+        Repo {
+            bin: bin.to_path_buf(),
+            dir,
+            config: guards(),
+            near,
+            own: Vec::new(),
+        }
+    }
+
+    pub fn command(&self) -> Command {
+        let mut c = local(&self.bin, &self.dir, &self.config);
+        if !self.near.is_empty() {
+            c.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", &self.near);
+        }
+        c
+    }
+
+    pub fn git(&self, args: &[&str], input: Input) -> Result<Out, String> {
+        let mut c = self.command();
+        c.args(args);
+        done(run(c, input, LOCAL)?, args[0])
+    }
+
+    /// Run in the work tree `work`, with its index.
+    pub fn in_work_tree(&self, work: &Path, args: &[&str]) -> Result<Out, String> {
+        let mut c = local(&self.bin, work, &self.config);
+        c.env("GIT_DIR", &self.dir)
+            .env("GIT_WORK_TREE", work)
+            .args(args);
+        done(run(c, Input::None, LOCAL)?, args[0])
+    }
+
+    /// The commit or object each name leads to, `None` where the
+    /// repository does not have it. The tree of a commit comes from the
+    /// commit alone, so the tree need not be there.
+    pub fn peel(&self, names: &[String]) -> Result<Vec<Option<Peeled>>, String> {
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ask: String = names.iter().map(|n| format!("{n}^{{}}\n")).collect();
+        let check = ["cat-file", "--batch-check=%(objectname) %(objecttype)"];
+        let out = self.git(&check, Input::Text(ask))?.text();
+        let mut found: Vec<Option<Peeled>> = out
+            .lines()
+            .map(|l| {
+                let (oid, kind) = l.rsplit_once(' ').filter(|(oid, _)| is_oid(oid))?;
+                Some(Peeled {
+                    oid: oid.to_string(),
+                    kind: kind.to_string(),
+                    tree: None,
+                })
+            })
+            .collect();
+        if found.len() != names.len() {
+            return Err("git cat-file gave a short answer".to_string());
+        }
+        let mut commits: Vec<&mut Peeled> = found
+            .iter_mut()
+            .flatten()
+            .filter(|p| p.kind == "commit")
+            .collect();
+        if commits.is_empty() {
+            return Ok(found);
+        }
+        let ask: String = commits.iter().map(|p| format!("{}\n", p.oid)).collect();
+        let log = ["log", "--no-walk", "--format=%H %T", "--stdin"];
+        let out = self.git(&log, Input::Text(ask))?.text();
+        let trees: HashMap<&str, &str> = out.lines().filter_map(|l| l.split_once(' ')).collect();
+        for p in &mut commits {
+            p.tree = trees.get(&*p.oid).map(|t| t.to_string());
+            if p.tree.is_none() {
+                return Err(format!("git log left out {}", p.oid));
+            }
+        }
+        Ok(found)
+    }
+}
+
+/// Whether config key `key` names a program that a status could run.
+fn starts_program(key: &str) -> bool {
+    let Some((section, last)) = key.split_once('.').zip(key.rsplit_once('.')) else {
+        return false;
+    };
+    match section.0 {
+        "filter" => matches!(last.1, "clean" | "smudge" | "process"),
+        "diff" => matches!(last.1, "command" | "textconv"),
+        _ => false,
+    }
+}
+
+/// `out` when it ended well, else what it said, in one line.
+pub fn done(out: Out, what: &str) -> Result<Out, String> {
+    if out.code == 0 {
+        return Ok(out);
+    }
+    Err(format!("git {what}: {}", said(&out.err, out.code)))
+}
+
+/// The last lines git wrote, without the user part of any URL in them.
+pub fn said(err: &str, code: i32) -> String {
+    let lines: Vec<&str> = err
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.is_empty() {
+        return format!("exit status {code}");
+    }
+    let from = lines.len().saturating_sub(3);
+    without_users(&lines[from..].join("; "))
+}
+
+/// `text` with everything up to the last `@` of each word removed.
+fn without_users(text: &str) -> String {
+    let edge = |c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '<' | '>' | '(' | ')');
+    text.split_inclusive(edge)
+        .map(|word| word.rsplit_once('@').map_or(word, |(_, rest)| rest))
+        .collect()
+}
+
+pub fn is_oid(text: &str) -> bool {
+    matches!(text.len(), 40 | 64)
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// The heads of a bundle file and where its pack starts.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Bundle {
+    pub heads: Vec<(String, String)>,
+    pub pack_at: u64,
+    pub sha256: bool,
+}
+
+/// The most the header of a bundle may take.
+const HEADER_CAP: usize = 16 << 20;
+
+impl Bundle {
+    pub fn read(path: &Path) -> Result<Bundle, String> {
+        let file = crate::util::open_regular_nofollow(path).map_err(|e| e.to_string())?;
+        let mut head = Vec::new();
+        file.take(HEADER_CAP as u64)
+            .read_to_end(&mut head)
+            .map_err(|e| e.to_string())?;
+        Bundle::parse(&head)
+    }
+
+    fn parse(bytes: &[u8]) -> Result<Bundle, String> {
+        let end = bytes
+            .windows(2)
+            .position(|w| w == b"\n\n")
+            .ok_or("no end of the bundle header")?;
+        let text = String::from_utf8_lossy(&bytes[..end]);
+        let mut lines = text.split('\n');
+        let v3 = match lines.next() {
+            Some("# v2 git bundle") => false,
+            Some("# v3 git bundle") => true,
+            _ => return Err("not a v2 or v3 git bundle".to_string()),
+        };
+        let mut bundle = Bundle {
+            heads: Vec::new(),
+            pack_at: end as u64 + 2,
+            sha256: false,
+        };
+        for line in lines {
+            if let Some(cap) = line.strip_prefix('@').filter(|_| v3) {
+                match cap {
+                    "object-format=sha1" => {}
+                    "object-format=sha256" => bundle.sha256 = true,
+                    cap if cap.starts_with("filter=") => {}
+                    cap => return Err(format!("unknown bundle capability '{cap}'")),
+                }
+                continue;
+            }
+            let needed = line.strip_prefix('-');
+            let (oid, name) = needed
+                .unwrap_or(line)
+                .split_once(' ')
+                .unwrap_or((needed.unwrap_or(line), ""));
+            if !is_oid(oid) || (oid.len() == 64) != bundle.sha256 {
+                return Err(format!(
+                    "a bundle header line that names no object: '{line}'"
+                ));
+            }
+            if needed.is_none() {
+                bundle.heads.push((oid.to_string(), name.to_string()));
+            }
+        }
+        if bundle.heads.is_empty() {
+            return Err("a bundle with no heads".to_string());
+        }
+        if !bytes[end + 2..].starts_with(b"PACK") {
+            return Err("a bundle with no pack".to_string());
+        }
+        Ok(bundle)
+    }
+}
+
+/// One entry of `git status --porcelain=v2 -z`.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Change {
+    Tracked(String),
+    Untracked(String),
+    Ignored(String),
+}
+
+pub fn status(repo: &Repo, work: &Path) -> Result<Vec<Change>, String> {
+    let out = repo.in_work_tree(
+        work,
+        &[
+            "status",
+            "--porcelain=v2",
+            "-z",
+            "--untracked-files=all",
+            "--ignored=matching",
+            "--ignore-submodules=dirty",
+            "--no-renames",
+        ],
+    )?;
+    if !out.err.trim().is_empty() {
+        return Err(format!("git status: {}", said(&out.err, 0)));
+    }
+    Ok(out
+        .text()
+        .split('\0')
+        .filter(|l| !l.is_empty())
+        .map(|l| match l.split_at(l.len().min(2)) {
+            ("? ", path) => Change::Untracked(path.to_string()),
+            ("! ", path) => Change::Ignored(path.to_string()),
+            ("u ", rest) => {
+                Change::Tracked(rest.splitn(10, ' ').last().unwrap_or(rest).to_string())
+            }
+            (_, rest) => Change::Tracked(rest.splitn(8, ' ').last().unwrap_or(rest).to_string()),
+        })
+        .collect())
+}
+
+/// The blobs in the tree of `commit`.
+pub fn blobs(repo: &Repo, commit: &str) -> Result<HashSet<String>, String> {
+    let list = ["ls-tree", "-r", "-z", "--full-tree", commit];
+    let out = repo.git(&list, Input::None)?.text();
+    let oid = |line: &str| {
+        let mut words = line.split_whitespace().skip(1);
+        (words.next() == Some("blob")).then(|| words.next().map(str::to_string))?
+    };
+    Ok(out.split('\0').filter_map(oid).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_word_loses_its_user_part() {
+        for (said, want) in [
+            (
+                "fatal: unable to access 'https://me:tok@h.example/x/': 403",
+                "fatal: unable to access 'h.example/x/': 403",
+            ),
+            (
+                "git@github.com: Permission denied (publickey).",
+                "github.com: Permission denied (publickey).",
+            ),
+            ("a@b@c d", "c d"),
+            ("nothing here", "nothing here"),
+        ] {
+            assert_eq!(without_users(said), want);
+        }
+    }
+
+    #[test]
+    fn bundle_headers_of_both_versions_parse() {
+        let (a, b) = ("a".repeat(40), "b".repeat(64));
+        let v2 = format!("# v2 git bundle\n-{a} base\n{a} refs/heads/x\n\nPACK..");
+        let got = Bundle::parse(v2.as_bytes()).unwrap();
+        assert_eq!(got.heads, [(a.clone(), "refs/heads/x".to_string())]);
+        assert_eq!(got.pack_at as usize, v2.find("PACK").unwrap());
+        let v3 = format!("# v3 git bundle\n@object-format=sha256\n{b} HEAD\n\nPACK..");
+        assert!(Bundle::parse(v3.as_bytes()).unwrap().sha256);
+        for bad in [
+            format!("# v4 git bundle\n{a} HEAD\n\nPACK"),
+            format!("# v3 git bundle\n@new=1\n{a} HEAD\n\nPACK"),
+            format!("# v2 git bundle\n{a} HEAD\n"),
+            format!("# v2 git bundle\n-{a} base\n\nPACK"),
+            format!("# v2 git bundle\n{a} HEAD\n\n"),
+            format!("# v2 git bundle\n{b} HEAD\n\nPACK"),
+            "# v2 git bundle\nzz HEAD\n\nPACK".to_string(),
+        ] {
+            assert!(Bundle::parse(bad.as_bytes()).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn keys_that_start_a_program_are_told_apart() {
+        for key in ["filter.a.b.clean", "filter.lfs.process", "diff.x.textconv"] {
+            assert!(starts_program(key), "{key}");
+        }
+        for key in ["filter.lfs.required", "core.bare", "diff.renames", "clean"] {
+            assert!(!starts_program(key), "{key}");
+        }
+    }
+}

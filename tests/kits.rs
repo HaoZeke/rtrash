@@ -1,0 +1,1639 @@
+//! `rtrash kits`: local bare repositories stand for the live remotes, so no
+//! test needs a network.
+#![cfg(unix)]
+
+mod common;
+
+use std::fs;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::time::Duration;
+
+use serde_json::Value;
+
+const SECRET: &str = "s3cr3t-t0ken";
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let mut c = Command::new("git");
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with("GIT_") {
+            c.env_remove(key);
+        }
+    }
+    for who in ["AUTHOR", "COMMITTER"] {
+        c.env(format!("GIT_{who}_NAME"), "Kit Test")
+            .env(format!("GIT_{who}_EMAIL"), "kit@test.invalid");
+    }
+    let out = c
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "git {args:?}: {err}");
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+fn write(path: &Path, text: &str) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, text).unwrap();
+}
+
+/// Write `name` in the work tree `dir` and commit it.
+fn commit(dir: &Path, name: &str, text: &str) -> String {
+    write(&dir.join(name), text);
+    git(dir, &["add", "-A"]);
+    git(dir, &["commit", "-q", "-m", &format!("Change {name}")]);
+    git(dir, &["rev-parse", "HEAD"])
+}
+
+/// A home, a remote `hub.git` with 2 commits on main, and a DIR to stage in.
+struct Stage {
+    root: PathBuf,
+    home: PathBuf,
+    hub: PathBuf,
+    /// A work tree of the hub outside DIR.
+    seed: PathBuf,
+    dir: PathBuf,
+}
+
+impl Drop for Stage {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+impl Stage {
+    fn new(tag: &str) -> Stage {
+        let root = fs::canonicalize(common::scratch_dir("kits", tag)).unwrap();
+        let stage = Stage {
+            home: root.join("home"),
+            hub: root.join("remotes/hub.git"),
+            seed: root.join("seed"),
+            dir: root.join("staged"),
+            root,
+        };
+        for dir in [&stage.home, &stage.seed, &stage.dir] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        stage.bare("hub");
+        git(&stage.seed, &["init", "-q", "-b", "main"]);
+        commit(&stage.seed, "a.txt", "one\n");
+        commit(&stage.seed, "b.txt", "two\n");
+        stage.publish("main");
+        stage
+    }
+
+    fn bare(&self, name: &str) -> PathBuf {
+        let path = self.root.join(format!("remotes/{name}.git"));
+        fs::create_dir_all(&path).unwrap();
+        git(&path, &["init", "-q", "--bare", "-b", "main"]);
+        git(&path, &["config", "uploadpack.allowFilter", "true"]);
+        path
+    }
+
+    /// Push HEAD of the seed to `branch` of the hub.
+    fn publish(&self, branch: &str) {
+        let to = format!("+HEAD:refs/heads/{branch}");
+        git(&self.seed, &["push", "-q", self.hub.to_str().unwrap(), &to]);
+    }
+
+    /// A clone of the hub at `name` below DIR.
+    fn clone(&self, name: &str) -> PathBuf {
+        let to = self.dir.join(name);
+        fs::create_dir_all(to.parent().unwrap()).unwrap();
+        let (hub, to_text) = (self.hub.to_str().unwrap(), to.to_str().unwrap());
+        git(&self.root, &["clone", "-q", hub, to_text]);
+        to
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut c = common::rtrash(&self.home);
+        for (key, _) in std::env::vars_os() {
+            if key.to_string_lossy().starts_with("GIT_") {
+                c.env_remove(key);
+            }
+        }
+        c.env("XDG_STATE_HOME", self.home.join("state"))
+            .env("RTRASH_TEST_KITS_REMOTES", self.root.join("remotes"))
+            .env("RTRASH_TEST_STORES", self.root.join("stores"))
+            .env("RTRASH_TEST_HOLDERS_SEEN", "1")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .arg("kits")
+            .args(args);
+        c
+    }
+
+    /// Run on DIR with `--json` and no age limit.
+    fn json(&self, args: &[&str]) -> (Output, Value) {
+        let mut all = vec!["--json", "--older-than=0s"];
+        all.extend(args);
+        all.push(self.dir.to_str().unwrap());
+        report(&mut self.command(&all))
+    }
+
+    /// The kits of a report that must end with status 0.
+    fn kits(&self, args: &[&str]) -> Report {
+        let (out, json) = self.json(args);
+        assert!(out.status.success(), "{}", common::stderr_text(&out));
+        Report {
+            dir: self.dir.clone(),
+            json,
+        }
+    }
+
+    fn trash_names(&self) -> Vec<String> {
+        let Ok(files) = fs::read_dir(self.home.join("xdg/Trash/files")) else {
+            return Vec::new();
+        };
+        let mut names: Vec<String> = files
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+}
+
+fn report(c: &mut Command) -> (Output, Value) {
+    let out = c.output().unwrap();
+    let json = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
+    (out, json)
+}
+
+struct Report {
+    dir: PathBuf,
+    json: Value,
+}
+
+impl Report {
+    fn find(&self, name: &str) -> Option<&Value> {
+        let path = self.dir.join(name);
+        let kits = self.json["kits"].as_array().unwrap();
+        kits.iter().find(|k| k["path"] == path.to_str().unwrap())
+    }
+
+    fn kit(&self, name: &str) -> &Value {
+        self.find(name)
+            .unwrap_or_else(|| panic!("no kit {name} in {:#}", self.json))
+    }
+
+    fn codes(&self, name: &str) -> Vec<&str> {
+        let reasons = self.kit(name)["reasons"].as_array().unwrap();
+        let mut codes: Vec<&str> = reasons
+            .iter()
+            .map(|r| r["code"].as_str().unwrap())
+            .collect();
+        codes.dedup();
+        codes
+    }
+
+    fn assert_safe(&self, name: &str) {
+        let kit = self.kit(name);
+        assert_eq!(kit["verdict"], "safe", "{name}: {:#}", kit["reasons"]);
+    }
+
+    fn assert_refused(&self, name: &str, code: &str) {
+        let kit = self.kit(name);
+        assert_eq!(kit["verdict"], "refused", "{name}: {kit:#}");
+        let codes = self.codes(name);
+        assert!(
+            codes.contains(&code),
+            "{name}: {code} not in {:#}",
+            kit["reasons"]
+        );
+    }
+
+    /// The match kind and the remote branch that confirm `name` in a kit.
+    fn evidence(&self, kit: &str, name: &str) -> (&str, &str) {
+        let all = self.kit(kit)["evidence"].as_array().unwrap();
+        let one = all.iter().find(|e| e["ref"] == name);
+        let one = one.unwrap_or_else(|| panic!("no evidence for {name} in {all:#?}"));
+        (
+            one["match"].as_str().unwrap(),
+            one["branch"].as_str().unwrap(),
+        )
+    }
+
+    fn detail(&self, kit: &str) -> String {
+        self.kit(kit)["reasons"].to_string()
+    }
+}
+
+#[test]
+fn a_stale_tracking_ref_does_not_hide_that_the_tip_is_live() {
+    if !common::have_git() {
+        return;
+    }
+    let stage = Stage::new("stale");
+    let kit = stage.clone("kit");
+    let old = git(&kit, &["rev-parse", "refs/remotes/origin/main"]);
+    commit(&kit, "c.txt", "three\n");
+    git(&kit, &["push", "-q", "origin", "HEAD:main"]);
+    git(&kit, &["update-ref", "refs/remotes/origin/main", &old]);
+    let all = stage.kits(&[]);
+    all.assert_safe("kit");
+    assert_eq!(all.evidence("kit", "refs/heads/main"), ("exact", "main"));
+    assert_eq!(all.kit("kit")["action"], "none");
+    let targets = &all.kit("kit")["remotes"][0]["targets"];
+    assert_eq!(targets[0]["branch"], "main");
+    assert_eq!(
+        targets[0]["head"],
+        git(&kit, &["rev-parse", "HEAD"]).as_str()
+    );
+}
+
+#[test]
+fn a_tip_on_another_branch_is_not_confirmed() {
+    if !common::have_git() {
+        return;
+    }
+    let stage = Stage::new("side");
+    let kit = stage.clone("kit");
+    commit(&kit, "c.txt", "three\n");
+    git(&kit, &["push", "-q", "origin", "HEAD:refs/heads/side"]);
+    git(&kit, &["push", "-q", "origin", "HEAD:refs/pull/1/head"]);
+    let all = stage.kits(&[]);
+    all.assert_refused("kit", "unconfirmed");
+    stage.kits(&["--target=side"]).assert_safe("kit");
+    let none = stage.kits(&["--target=gone"]);
+    none.assert_refused("kit", "remote-failed");
+}
+
+#[test]
+fn tracking_refs_and_tags_may_be_on_any_live_branch() {
+    if !common::have_git() {
+        return;
+    }
+    let stage = Stage::new("anyref");
+    git(&stage.seed, &["checkout", "-q", "-b", "side"]);
+    let below = commit(&stage.seed, "s.txt", "s\n");
+    commit(&stage.seed, "t.txt", "t\n");
+    stage.publish("side");
+    let kit = stage.clone("kit");
+    git(&kit, &["tag", "-a", "-m", "v", "v1", &below]);
+    let all = stage.kits(&[]);
+    all.assert_safe("kit");
+    let tip = ("exact", "side");
+    assert_eq!(all.evidence("kit", "refs/remotes/origin/side"), tip);
+    assert_eq!(all.evidence("kit", "refs/tags/v1"), tip);
+    git(&kit, &["checkout", "-q", "--detach"]);
+    commit(&kit, "u.txt", "u\n");
+    git(&kit, &["tag", "local"]);
+    git(&kit, &["checkout", "-q", "main"]);
+    let all = stage.kits(&[]);
+    assert_eq!(all.codes("kit"), ["unconfirmed"]);
+    assert!(all.detail("kit").contains("refs/tags/local"));
+}
+
+#[test]
+fn a_rewritten_commit_is_confirmed_by_its_tree() {
+    if !common::have_git() {
+        return;
+    }
+    let stage = Stage::new("tree");
+    let kit = stage.clone("kit");
+    git(&kit, &["commit", "-q", "--amend", "-m", "Another subject"]);
+    let all = stage.kits(&[]);
+    all.assert_safe("kit");
+    assert_eq!(all.evidence("kit", "refs/heads/main"), ("tree", "main"));
+    let live = git(&stage.hub, &["rev-parse", "main"]);
+    let evidence = all.kit("kit")["evidence"].as_array().unwrap();
+    let head = evidence.iter().find(|e| e["ref"] == "HEAD").unwrap();
+    assert_eq!(head["commit"], live.as_str());
+    assert_ne!(head["local"], live.as_str());
+    // The same subject over another tree is no proof.
+    write(&kit.join("b.txt"), "changed\n");
+    git(
+        &kit,
+        &["commit", "-q", "-a", "--amend", "-m", "Change b.txt"],
+    );
+    stage.kits(&[]).assert_refused("kit", "unconfirmed");
+}
+
+#[test]
+fn every_ref_namespace_is_checked() {
+    if !common::have_git() {
+        return;
+    }
+    let stage = Stage::new("refs");
+    for name in ["refs/kit/heads/x", "refs/staged/x", "refs/other/x"] {
+        let short = name.replace('/', "-");
+        let kit = stage.clone(&short);
+        git(&kit, &["update-ref", name, "HEAD~1"]);
+        let bad = stage.clone(&format!("{short}-bad"));
+        let tree = git(&bad, &["hash-object", "-w", "-t", "tree", "/dev/null"]);
+        let lone = git(&bad, &["commit-tree", "-m", "x", &tree]);
+        git(&bad, &["update-ref", name, &lone]);
+    }
+    let odd = stage.clone("blob");
+    let blob = git(&odd, &["rev-parse", "HEAD:a.txt"]);
+    git(&odd, &["update-ref", "refs/notes/x", &blob]);
+    let root = stage.clone("root-tree");
+    let tree = git(&root, &["rev-parse", "HEAD^{tree}"]);
+    git(&root, &["update-ref", "refs/notes/x", &tree]);
+    let all = stage.kits(&[]);
+    for name in ["refs/kit/heads/x", "refs/staged/x", "refs/other/x"] {
+        let short = name.replace('/', "-");
+        all.assert_safe(&short);
+        assert_eq!(all.evidence(&short, name), ("exact", "main"));
+        let bad = format!("{short}-bad");
+        assert_eq!(all.codes(&bad), ["unconfirmed"]);
+        assert!(all.detail(&bad).contains(name));
+    }
+    all.assert_refused("blob", "unconfirmed");
+    all.assert_safe("root-tree");
+}
+
+#[test]
+fn stashes_detached_heads_and_linked_work_trees_are_checked() {
+    if !common::have_git() {
+        return;
+    }
+    let stage = Stage::new("heads");
+    let stash = stage.clone("stash");
+    write(&stash.join("a.txt"), "first\n");
+    git(&stash, &["stash", "push", "-q"]);
+    write(&stash.join("a.txt"), "second\n");
+    write(&stash.join("new.txt"), "new\n");
+    git(&stash, &["stash", "push", "-q", "-u"]);
+
+    let detached = stage.clone("detached");
+    git(&detached, &["checkout", "-q", "--detach", "HEAD~1"]);
+    let lost = stage.clone("detached-bad");
+    git(&lost, &["checkout", "-q", "--detach"]);
+    commit(&lost, "c.txt", "c\n");
+
+    for name in ["linked", "linked-bad"] {
+        let main = stage.clone(&format!("{name}/repo"));
+        git(
+            &main,
+            &["worktree", "add", "-q", "--detach", "../tree", "HEAD~1"],
+        );
+    }
+    commit(&stage.dir.join("linked-bad/tree"), "c.txt", "c\n");
+
+    let all = stage.kits(&[]);
+    all.assert_refused("stash", "unconfirmed");
+    let detail = all.detail("stash");
+    for name in ["refs/stash@{0}", "refs/stash@{1}", "refs/stash@{0}^3"] {
+        assert!(detail.contains(name), "{name} not in {detail}");
+    }
+    all.assert_safe("detached");
+    assert_eq!(all.codes("detached-bad"), ["unconfirmed"]);
+    all.assert_safe("linked");
+    assert_eq!(
+        all.evidence("linked", "worktrees/tree/HEAD"),
+        ("exact", "main")
+    );
+    assert!(all.detail("linked-bad").contains("worktrees/tree/HEAD"));
+    // The repository cannot go without its work tree, nor the reverse.
+    all.assert_refused("linked-bad/repo", "outside-work-tree");
+    all.assert_refused("linked-bad/tree", "outside-repository");
+}
+
+/// The first bundles of a run share one new repository in the state
+/// directory, and each of several threads needs it at once.
+#[test]
+fn bundles_checked_at_once_wait_for_their_shared_repository() {
+    if !common::have_git() {
+        return;
+    }
+    let stage = Stage::new("bundles-at-once");
+    let seed = &stage.seed;
+    git(seed, &["checkout", "-q", "-b", "again"]);
+    git(seed, &["commit", "-q", "--amend", "-m", "Rewritten"]);
+    for n in 0..16 {
+        let to = stage.dir.join(format!("{n}.bundle"));
+        git(
+            seed,
+            &["bundle", "create", "-q", to.to_str().unwrap(), "again"],
+        );
+    }
+    let hub = format!("--remote={}", stage.hub.display());
+    for round in 0..8 {
+        let state = format!(
+            "--state-dir={}",
+            stage.home.join(format!("s{round}")).display()
+        );
+        let all = stage.kits(&[&hub, &state]);
+        for n in 0..16 {
+            all.assert_safe(&format!("{n}.bundle"));
+        }
+    }
+}
+
+#[test]
+fn a_bundle_is_checked_head_by_head() {
+    if !common::have_git() {
+        return;
+    }
+    let stage = Stage::new("bundle");
+    let seed = &stage.seed;
+    let bundle = |name: &str, args: &[&str]| {
+        let to = stage.dir.join(name);
+        let mut all = vec!["bundle", "create", "-q", to.to_str().unwrap()];
+        all.extend(args);
+        git(seed, &all);
+    };
+    let base = git(seed, &["rev-parse", "main~1"]);
+    bundle("exact.bundle", &["main"]);
+    bundle("thin.bundle", &["main", &format!("^{base}")]);
+    git(seed, &["checkout", "-q", "-b", "again"]);
+    git(seed, &["commit", "-q", "--amend", "-m", "Rewritten"]);
+    bundle("tree.bundle", &["again", &format!("^{base}")]);
+    let v3 = stage.dir.join("v3.bundle");
+    let v3 = v3.to_str().unwrap();
+    git(
+        seed,
+        &["bundle", "create", "-q", "--version=3", v3, "again"],
+    );
+    git(seed, &["checkout", "-q", "-b", "lost"]);
+    commit(seed, "c.txt", "c\n");
+    bundle("unknown.bundle", &["main", "lost"]);
+    commit(seed, "d.txt", "d\n");
+    bundle("cut.bundle", &["lost", "^main"]);
+    let whole = fs::read(stage.dir.join("cut.bundle")).unwrap();
+    let cut = whole.windows(4).position(|w| w == b"PACK").unwrap() + 14;
+    fs::write(stage.dir.join("cut.bundle"), &whole[..cut]).unwrap();
+    fs::write(stage.dir.join("no.bundle"), "text\n").unwrap();
+
+    let hub = format!("--remote={}", stage.hub.display());
+    let all = stage.kits(&[&hub]);
+    all.assert_safe("exact.bundle");
+    let main = "refs/heads/main";
+    assert_eq!(all.evidence("exact.bundle", main), ("exact", "main"));
+    all.assert_safe("thin.bundle");
+    for name in ["tree.bundle", "v3.bundle"] {
+        all.assert_safe(name);
+        assert_eq!(all.evidence(name, "refs/heads/again"), ("tree", "main"));
+    }
+    assert_eq!(all.codes("unknown.bundle"), ["unconfirmed"]);
+    assert_eq!(all.evidence("unknown.bundle", main), ("exact", "main"));
+    assert_eq!(
+        all.codes("cut.bundle"),
+        ["bundle-unreadable"],
+        "{}",
+        all.detail("cut.bundle")
+    );
+    assert_eq!(all.codes("no.bundle"), ["bundle-unreadable"]);
+    stage.kits(&[]).assert_refused("exact.bundle", "no-remote");
+}
+
+/// What a case does to a clone of the hub, and the code it must get.
+type Case = (&'static str, fn(&Stage, &Path), &'static str);
+
+#[test]
+fn unfinished_or_unknown_work_refuses_a_kit() {
+    if !common::have_git() {
+        return;
+    }
+    let cases: &[Case] = &[
+        (
+            "staged",
+            |_, k| {
+                write(&k.join("a.txt"), "x\n");
+                git(k, &["add", "a.txt"]);
+            },
+            "uncommitted",
+        ),
+        (
+            "unstaged",
+            |_, k| write(&k.join("a.txt"), "x\n"),
+            "uncommitted",
+        ),
+        (
+            "deleted",
+            |_, k| fs::remove_file(k.join("a.txt")).unwrap(),
+            "uncommitted",
+        ),
+        (
+            "untracked",
+            |_, k| write(&k.join("d/new"), "x\n"),
+            "untracked",
+        ),
+        (
+            "ignored",
+            |_, k| {
+                write(&k.join(".git/info/exclude"), "*.log\n");
+                write(&k.join("run.log"), "x\n");
+            },
+            "ignored-file",
+        ),
+        (
+            "assumed",
+            |_, k| {
+                git(k, &["update-index", "--assume-unchanged", "a.txt"]);
+                write(&k.join("a.txt"), "x\n");
+            },
+            "hidden-changes",
+        ),
+        (
+            "skipped",
+            |_, k| {
+                git(k, &["update-index", "--skip-worktree", "a.txt"]);
+                write(&k.join("a.txt"), "x\n");
+            },
+            "hidden-changes",
+        ),
+        (
+            "merge",
+            |_, k| write(&k.join(".git/MERGE_HEAD"), "x\n"),
+            "in-progress",
+        ),
+        (
+            "pick",
+            |_, k| write(&k.join(".git/CHERRY_PICK_HEAD"), "x\n"),
+            "in-progress",
+        ),
+        (
+            "revert",
+            |_, k| write(&k.join(".git/REVERT_HEAD"), "x\n"),
+            "in-progress",
+        ),
+        (
+            "bisect",
+            |_, k| write(&k.join(".git/BISECT_LOG"), "x\n"),
+            "in-progress",
+        ),
+        (
+            "rebase",
+            |_, k| write(&k.join(".git/rebase-merge/x"), "x\n"),
+            "in-progress",
+        ),
+        (
+            "am",
+            |_, k| write(&k.join(".git/rebase-apply/x"), "x\n"),
+            "in-progress",
+        ),
+        (
+            "lock",
+            |_, k| write(&k.join(".git/index.lock"), ""),
+            "git-lock",
+        ),
+        (
+            "ref-lock",
+            |_, k| write(&k.join(".git/refs/heads/x.lock"), ""),
+            "git-lock",
+        ),
+        (
+            "note",
+            |_, k| write(&k.join(".git/note.txt"), "x\n"),
+            "other-file",
+        ),
+        (
+            "lfs",
+            |_, k| write(&k.join(".git/lfs/objects/x"), "x\n"),
+            "lfs-objects",
+        ),
+        (
+            "broken-ref",
+            |_, k| write(&k.join(".git/refs/heads/x"), "x\n"),
+            "git-error",
+        ),
+        (
+            "lost-object",
+            |_, k| {
+                write(
+                    &k.join(".git/refs/heads/x"),
+                    &format!("{}\n", "1".repeat(40)),
+                );
+            },
+            "missing-object",
+        ),
+        (
+            "include",
+            |_, k| {
+                git(k, &["config", "include.path", "/nonexistent"]);
+            },
+            "config-include",
+        ),
+        (
+            "empty",
+            |_, k| {
+                fs::remove_dir_all(k).unwrap();
+                fs::create_dir(k).unwrap();
+                git(k, &["init", "-q"]);
+            },
+            "empty-repository",
+        ),
+        (
+            "local-remote",
+            |_, k| {
+                git(k, &["remote", "set-url", "origin", "/nonexistent/x.git"]);
+            },
+            "no-remote",
+        ),
+        (
+            "bundle-remote",
+            |_, k| {
+                git(k, &["remote", "set-url", "origin", "../x.bundle"]);
+            },
+            "no-remote",
+        ),
+        (
+            "git-link",
+            |s, k| {
+                fs::rename(k.join(".git/info"), s.root.join("info")).unwrap();
+                std::os::unix::fs::symlink(s.root.join("info"), k.join(".git/info")).unwrap();
+            },
+            "git-link",
+        ),
+        (
+            "pipe",
+            |_, k| {
+                let made = Command::new("mkfifo").arg(k.join(".git/pipe")).status();
+                assert!(made.unwrap().success());
+            },
+            "special-file",
+        ),
+        (
+            "trash",
+            |_, k| write(&k.join(".Trash-1000/x"), "x\n"),
+            "trash-inside",
+        ),
+    ];
+    let stage = Stage::new("dirty");
+    for (name, change, _) in cases {
+        change(&stage, &stage.clone(name));
+    }
+    let fine = stage.clone("fine");
+    write(&fine.join(".git/info/exclude"), "node_modules/\n");
+    write(&fine.join("node_modules/x/index.js"), "x\n");
+    let all = stage.kits(&[]);
+    for (name, _, code) in cases {
+        all.assert_refused(name, code);
+    }
+    all.assert_safe("fine");
+}
+
+#[test]
+fn only_known_files_may_sit_beside_a_repository() {
+    if !common::have_git() {
+        return;
+    }
+    let stage = Stage::new("beside");
+    let new = |name: &str| {
+        stage.clone(&format!("{name}/repo"));
+        stage.dir.join(name)
+    };
+    write(&new("sidecars").join("HEAD.txt"), "x\n");
+    write(&stage.dir.join("sidecars/logs/SHA256SUMS"), "x\n");
+    write(&new("large").join("BODY.md"), &"x".repeat((1 << 20) + 1));
+    write(&new("loose").join("notes.txt"), "x\n");
+    write(&new("blob").join("copy.txt"), "one\n");
+    let patch = new("patch");
+    let mail = git(&patch.join("repo"), &["format-patch", "--stdout", "HEAD~1"]);
+    write(&patch.join("kit.mbox"), &(mail.clone() + "\n"));
+    let wrong = mail.replacen(&mail[5..45], &"1".repeat(40), 1);
+    write(&new("wrong-patch").join("kit.mbox"), &wrong);
+    let index = new("index");
+    fs::copy(index.join("repo/.git/index"), index.join("HEAD.txt")).unwrap();
+    let link = new("link");
+    std::os::unix::fs::symlink("repo/a.txt", link.join("HEAD.txt")).unwrap();
+
+    let all = stage.kits(&[]);
+    all.assert_safe("sidecars");
+    all.assert_safe("blob");
+    all.assert_safe("patch");
+    for name in ["large", "loose", "wrong-patch", "link"] {
+        assert_eq!(all.codes(name), ["other-file"], "{name}");
+        // The repository in it is a smaller kit.
+        all.assert_safe(&format!("{name}/repo"));
+    }
+    assert_eq!(all.codes("index"), ["index-file"]);
+    let more = stage.kits(&["--sidecar=*.txt", "--sidecar=logs/*"]);
+    more.assert_safe("loose");
+    more.assert_safe("sidecars");
+}
+
+#[test]
+fn a_file_with_the_content_of_a_bundled_blob_is_known() {
+    if !common::have_git() {
+        return;
+    }
+    let stage = Stage::new("bundled");
+    for name in ["same", "other"] {
+        let to = stage.dir.join(name).join("kit.bundle");
+        fs::create_dir_all(to.parent().unwrap()).unwrap();
+        git(
+            &stage.seed,
+            &["bundle", "create", "-q", to.to_str().unwrap(), "main"],
+        );
+    }
+    write(&stage.dir.join("same/b.txt"), "two\n");
+    write(&stage.dir.join("other/b.txt"), "not two\n");
+    let all = stage.kits(&["--remote", stage.hub.to_str().unwrap()]);
+    all.assert_safe("same");
+    assert_eq!(all.codes("other"), ["other-file"]);
+    all.assert_safe("other/kit.bundle");
+}
+
+#[test]
+fn a_kit_bound_to_a_place_outside_it_is_refused() {
+    if !common::have_git() {
+        return;
+    }
+    let stage = Stage::new("bound");
+    let away = stage.clone("away");
+    let tree = stage.root.join("elsewhere");
+    git(
+        &away,
+        &["worktree", "add", "-q", "--detach", tree.to_str().unwrap()],
+    );
+    let owned = stage.dir.join("owned");
+    git(
+        &stage.seed,
+        &["worktree", "add", "-q", "--detach", owned.to_str().unwrap()],
+    );
+    let moved = stage.clone("core-worktree");
+    git(
+        &moved,
+        &["config", "core.worktree", stage.seed.to_str().unwrap()],
+    );
+    let lender = stage.clone("lender");
+    let borrower = stage.dir.join("borrower");
+    let (from, to) = (lender.to_str().unwrap(), borrower.to_str().unwrap());
+    git(&stage.root, &["clone", "-q", "--shared", from, to]);
+    git(
+        &borrower,
+        &["remote", "set-url", "origin", stage.hub.to_str().unwrap()],
+    );
+
+    let all = stage.kits(&[]);
+    all.assert_refused("away", "outside-work-tree");
+    all.assert_refused("owned", "outside-repository");
+    all.assert_refused("core-worktree", "outside-work-tree");
+    assert_eq!(all.codes("lender"), ["borrowed-objects"]);
+    all.assert_safe("borrower");
+}
+
+#[test]
+fn a_held_kit_is_refused() {
+    if !common::have_git() {
+        return;
+    }
+    let stage = Stage::new("held");
+    let kit = stage.clone("kit");
+    let mut sleep = Command::new("sleep")
+        .arg("600")
+        .current_dir(kit.join(".git"))
+        .stdin(Stdio::null())
+        .spawn()
+        .unwrap();
+    let args = ["--json", "--older-than=0s", stage.dir.to_str().unwrap()];
+    let held = stage.kits(&[]);
+    let moved = stage.json(&["--trash"]);
+    sleep.kill().unwrap();
+    sleep.wait().unwrap();
+    if cfg!(any(target_os = "linux", target_os = "macos")) {
+        held.assert_refused("kit", "in-use");
+        assert_eq!(moved.1["totals"]["trashed"], 0);
+        assert!(kit.is_dir());
+    }
+    let mut c = stage.command(&args);
+    let (_, unsure) = report(c.env("RTRASH_TEST_PARTIAL", "kit"));
+    assert_eq!(unsure["kits"][0]["reasons"][0]["code"], "holder-check");
+}
+
+#[test]
+fn a_young_kit_is_refused() {
+    if !common::have_git() {
+        return;
+    }
+    let stage = Stage::new("young");
+    stage.clone("kit");
+    let dir = stage.dir.to_str().unwrap();
+    let (_, json) = report(&mut stage.command(&["--json", dir]));
+    assert_eq!(json["kits"][0]["reasons"][0]["code"], "young");
+    stage.kits(&[]).assert_safe("kit");
+}
+
+#[test]
+fn the_keep_lists_cover_at_below_and_above() {
+    if !common::have_git() {
+        return;
+    }
+    let stage = Stage::new("keep");
+    for name in ["at", "in/below", "above", "free"] {
+        stage.clone(name);
+    }
+    let list = stage.root.join("keep.txt");
+    let abs = stage.dir.join("at");
+    write(
+        &list,
+        &format!("# note\n\n{}\nin\nabove/a.txt\r\n", abs.display()),
+    );
+    let from = format!("--keep-from={}", list.display());
+    let all = stage.kits(&[&from]);
+    for name in ["at", "in", "in/below", "above"] {
+        assert_eq!(all.codes(name), ["keep-from"], "{name}");
+    }
+    all.assert_safe("free");
+    assert_eq!(
+        stage.json(&["--keep-from=/nonexistent"]).0.status.code(),
+        Some(1)
+    );
+
+    let config = stage.home.join(".config/rtrash");
+    let line = stage.dir.join("free");
+    write(&config.join("keep"), &format!("{}\n", line.display()));
+    let paths = format!(
+        "[\"{}/a?\", \"{}/a.txt\"]",
+        stage.dir.display(),
+        stage.dir.join("above").display()
+    );
+    write(
+        &config.join("config.toml"),
+        &format!("[protect]\npaths = {paths}\n"),
+    );
+    let all = stage.kits(&[]);
+    assert_eq!(all.codes("free"), ["keep-file"]);
+    assert_eq!(all.codes("at"), ["protected"]);
+    assert_eq!(all.codes("above"), ["protected"]);
+    all.assert_safe("in");
+}
+
+#[test]
+fn a_refused_entry_is_searched_down_to_the_depth() {
+    if !common::have_git() {
+        return;
+    }
+    let stage = Stage::new("depth");
+    stage.clone("top/mid/kit");
+    stage.clone("top/mid/deep/kit");
+    write(&stage.dir.join("top/notes"), "x\n");
+    write(&stage.dir.join("top/mid/deep/notes"), "x\n");
+    write(&stage.dir.join("plain/file"), "x\n");
+    let all = stage.kits(&[]);
+    all.assert_refused("top", "other-file");
+    all.assert_refused("top/mid", "other-file");
+    all.assert_safe("top/mid/kit");
+    all.assert_refused("top/mid/deep", "other-file");
+    assert!(all.find("top/mid/deep/kit").is_none());
+    assert_eq!(all.json["totals"]["other_entries"], 1);
+    stage.kits(&["--depth=4"]).assert_safe("top/mid/deep/kit");
+    let one = stage.kits(&["--depth=1"]);
+    assert_eq!(one.json["totals"]["kits"], 1);
+}
+
+#[test]
+fn what_a_repository_around_it_tracks_is_no_kit_of_its_own() {
+    if !common::have_git() {
+        return;
+    }
+    let stage = Stage::new("around");
+    let outer = stage.clone("outer");
+    let bundle = outer.join("tracked.bundle");
+    git(
+        &stage.seed,
+        &["bundle", "create", "-q", bundle.to_str().unwrap(), "main"],
+    );
+    commit(&outer, "c.txt", "c\n");
+    fs::copy(&bundle, outer.join("loose.bundle")).unwrap();
+    let all = stage.kits(&["--remote", stage.hub.to_str().unwrap()]);
+    all.assert_refused("outer", "unconfirmed");
+    assert_eq!(all.codes("outer/tracked.bundle"), ["enclosing-repository"]);
+    all.assert_safe("outer/loose.bundle");
+}
+
+#[test]
+fn the_map_names_the_remote_before_the_repository_does() {
+    if !common::have_git() {
+        return;
+    }
+    let stage = Stage::new("map");
+    let other = stage.bare("other");
+    let kit = stage.clone("in/kit");
+    let tip = commit(&kit, "c.txt", "c\n");
+    git(&kit, &["push", "-q", other.to_str().unwrap(), "HEAD:main"]);
+    git(&kit, &["update-ref", "-d", "refs/remotes/origin/HEAD"]);
+    git(&kit, &["update-ref", "-d", "refs/remotes/origin/main"]);
+    stage.kits(&[]).assert_refused("in", "unconfirmed");
+    let map = stage.root.join("map.tsv");
+    let hub = stage.hub.display();
+    write(
+        &map,
+        &format!("# x\nin\t{hub}\nin/kit\t{}\n", other.display()),
+    );
+    let arg = format!("--remote-map={}", map.display());
+    let all = stage.kits(&[&arg]);
+    all.assert_safe("in");
+    let remote = &all.kit("in")["remotes"][0];
+    assert_eq!(remote["remote"], other.to_str().unwrap());
+    assert_eq!(remote["targets"][0]["head"], tip.as_str());
+    write(&map, "in kit\n");
+    assert_eq!(stage.json(&[&arg]).0.status.code(), Some(1));
+    fs::remove_file(&map).unwrap();
+    assert_eq!(stage.json(&[&arg]).0.status.code(), Some(1));
+}
+
+#[test]
+fn a_verdict_is_reused_only_while_all_it_rests_on_stays() {
+    if !common::have_git() {
+        return;
+    }
+    let stage = Stage::new("cache");
+    let kit = stage.clone("kit");
+    let bad = stage.clone("bad");
+    commit(&bad, "c.txt", "c\n");
+    let cached = |args: &[&str]| {
+        let all = stage.kits(args);
+        all.assert_safe("kit");
+        all.assert_refused("bad", "unconfirmed");
+        ["kit", "bad"].map(|k| all.kit(k)["cached"].as_bool().unwrap())
+    };
+    assert_eq!(cached(&[]), [false, false]);
+    let first = stage.kits(&[]);
+    assert_eq!(first.evidence("kit", "HEAD"), ("exact", "main"));
+    assert_eq!(cached(&[]), [true, true]);
+    assert_eq!(cached(&["--no-cache"]), [false, false]);
+    assert_eq!(cached(&[]), [true, true]);
+    // Other options, then the first ones again.
+    assert_eq!(cached(&["--sidecar=x"]), [false, false]);
+    assert_eq!(cached(&[]), [false, false]);
+    // One kit changed.
+    git(&kit, &["update-ref", "refs/staged/x", "HEAD"]);
+    assert_eq!(cached(&[]), [false, true]);
+    assert_eq!(cached(&[]), [true, true]);
+    // A target branch moved.
+    commit(&stage.seed, "d.txt", "d\n");
+    stage.publish("main");
+    assert_eq!(cached(&[]), [false, false]);
+    assert_eq!(cached(&[]), [true, true]);
+    // The remote does not answer.
+    fs::rename(&stage.hub, stage.root.join("gone")).unwrap();
+    let all = stage.kits(&[]);
+    all.assert_refused("kit", "remote-failed");
+    assert_eq!(all.kit("kit")["cached"], false);
+    fs::rename(stage.root.join("gone"), &stage.hub).unwrap();
+    assert_eq!(cached(&[]), [false, false]);
+}
+
+/// Answer each connection on a local port with `answer`, or never. The
+/// requests come back when the listener is asked for them.
+fn serve(answer: Option<&'static str>) -> (String, std::sync::mpsc::Receiver<String>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/x.git", listener.local_addr().unwrap());
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut open = Vec::new();
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut buf = [0; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let _ = tx.send(String::from_utf8_lossy(&buf[..n]).into_owned());
+            match answer {
+                Some(text) => drop(stream.write_all(text.as_bytes())),
+                None => open.push(stream),
+            }
+        }
+    });
+    (url, rx)
+}
+
+/// Whether any file below `dir` holds `text`.
+fn holds_text(dir: &Path, text: &str) -> bool {
+    common::state(&[dir]).into_iter().any(|(_, node)| {
+        let common::Node::File(bytes) = node else {
+            return false;
+        };
+        bytes.windows(text.len()).any(|w| w == text.as_bytes())
+    })
+}
+
+#[test]
+fn a_remote_that_fails_refuses_its_kits_and_leaks_no_credential() {
+    if !common::have_git() {
+        return;
+    }
+    let helper = Path::new(&git(Path::new("/"), &["--exec-path"])).join("git-remote-http");
+    if !helper.exists() {
+        common::skip("git has no http transport here; skipping");
+        return;
+    }
+    let stage = Stage::new("auth");
+    let denied = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"x\"\r\n\
+                  Content-Length: 0\r\nConnection: close\r\n\r\n";
+    let (url, asked) = serve(Some(denied));
+    let kit = stage.clone("kit");
+    git(&kit, &["remote", "set-url", "origin", &url]);
+    // The caller's own helper may be used, and the repository's may not.
+    let (own, theirs) = (stage.root.join("own"), stage.root.join("theirs"));
+    let helper = |mark: &Path| format!("!echo x >>'{}'; false", mark.display());
+    write(
+        &stage.home.join(".gitconfig"),
+        &format!("[credential]\n\thelper = \"{}\"\n", helper(&own)),
+    );
+    git(&kit, &["config", "credential.helper", &helper(&theirs)]);
+    git(
+        &kit,
+        &["config", "url.http://127.0.0.1:1/.insteadOf", "http://"],
+    );
+    let args = ["--json", "--older-than=0s", stage.dir.to_str().unwrap()];
+    let mut c = stage.command(&args);
+    c.env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", "http.extraHeader")
+        .env("GIT_CONFIG_VALUE_0", format!("X-Token: {SECRET}"));
+    let (out, json) = report(&mut c);
+    assert_eq!(out.status.code(), Some(0), "{}", common::stderr_text(&out));
+    let reason = &json["kits"][0]["reasons"][0];
+    assert_eq!(reason["code"], "remote-failed", "{json:#}");
+    let request = asked.recv_timeout(Duration::from_secs(60)).unwrap();
+    assert!(request.contains(SECRET), "{request}");
+    assert!(own.exists());
+    assert!(!theirs.exists());
+    let said = [out.stdout, out.stderr].concat();
+    assert!(!String::from_utf8_lossy(&said).contains(SECRET));
+    assert!(!holds_text(&stage.home, SECRET));
+}
+
+#[test]
+fn a_remote_that_never_answers_is_given_up() {
+    if !common::have_git() {
+        return;
+    }
+    let stage = Stage::new("slow");
+    let (url, _asked) = serve(None);
+    let kit = stage.clone("kit");
+    git(&kit, &["remote", "set-url", "origin", &url]);
+    let args = ["--json", "--older-than=0s", stage.dir.to_str().unwrap()];
+    let mut c = stage.command(&args);
+    let (_, json) = report(c.env("RTRASH_TEST_KITS_LIMIT_MS", "3000"));
+    assert_eq!(json["kits"][0]["verdict"], "refused");
+    assert_eq!(
+        json["kits"][0]["reasons"][0]["code"], "remote-failed",
+        "{json:#}"
+    );
+}
+
+#[test]
+fn a_password_in_a_url_refuses_the_kit_and_is_never_shown() {
+    if !common::have_git() {
+        return;
+    }
+    let stage = Stage::new("password");
+    for (name, url) in [
+        ("https", format!("https://me:{SECRET}@host.invalid/x.git")),
+        ("ssh", format!("ssh://me:{SECRET}@host.invalid/x.git")),
+    ] {
+        let kit = stage.clone(name);
+        git(&kit, &["remote", "set-url", "origin", &url]);
+    }
+    let map = stage.root.join("map");
+    stage.clone("mapped");
+    write(
+        &map,
+        &format!("mapped\thttps://me:{SECRET}@host.invalid/y\n"),
+    );
+    let arg = format!("--remote-map={}", map.display());
+    let (out, json) = stage.json(&[&arg]);
+    let all = Report {
+        dir: stage.dir.clone(),
+        json,
+    };
+    for name in ["https", "ssh", "mapped"] {
+        assert_eq!(all.codes(name), ["password-url"]);
+        assert!(all.detail(name).contains("host.invalid"));
+    }
+    let text = stage.command(&["--older-than=0s", &arg, stage.dir.to_str().unwrap()]);
+    let text = { text }.output().unwrap();
+    let said = [out.stdout, out.stderr, text.stdout, text.stderr].concat();
+    assert!(!String::from_utf8_lossy(&said).contains(SECRET));
+    assert!(!holds_text(&stage.home, SECRET));
+}
+
+/// Times, sizes and modes below `dir`, which [`common::state`] leaves out.
+fn stats(dir: &Path) -> Vec<(PathBuf, i64, i64, i64, i64, u32)> {
+    use std::os::unix::fs::MetadataExt;
+    let paths = common::state(&[dir]).into_iter().map(|(p, _)| p);
+    paths
+        .map(|p| {
+            let m = fs::symlink_metadata(&p).unwrap();
+            (
+                p,
+                m.mtime(),
+                m.mtime_nsec(),
+                m.ctime(),
+                m.ctime_nsec(),
+                m.mode(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn an_inspected_repository_stays_as_it_was() {
+    if !common::have_git() {
+        return;
+    }
+    let stage = Stage::new("unchanged");
+    let kit = stage.clone("pair/kit");
+    git(&kit, &["commit", "-q", "--amend", "-m", "Rewritten"]);
+    git(&kit, &["worktree", "add", "-q", "--detach", "../tree"]);
+    let bundle = stage.dir.join("pair/x.bundle");
+    git(
+        &kit,
+        &["bundle", "create", "-q", bundle.to_str().unwrap(), "main"],
+    );
+    // An index whose times are stale, which git status would write again,
+    // and programs that the config of the kit would start.
+    let old = fs::File::options()
+        .write(true)
+        .open(kit.join("a.txt"))
+        .unwrap();
+    old.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000))
+        .unwrap();
+    drop(old);
+    let mark = stage.root.join("ran");
+    let run = format!("touch '{}'; cat", mark.display());
+    for key in [
+        "core.fsmonitor",
+        "filter.x.clean",
+        "filter.x.smudge",
+        "diff.external",
+    ] {
+        git(&kit, &["config", key, &run]);
+    }
+    write(&kit.join(".git/info/attributes"), "*.txt filter=x\n");
+    let before = (common::state(&[&stage.dir]), stats(&stage.dir));
+    let all = stage.kits(&["--remote", stage.hub.to_str().unwrap()]);
+    all.assert_safe("pair");
+    stage.kits(&["--no-cache"]);
+    assert!(before == (common::state(&[&stage.dir]), stats(&stage.dir)));
+    assert!(!mark.exists());
+}
+
+#[test]
+fn the_agent_stores_are_never_opened() {
+    if !common::have_git() {
+        return;
+    }
+    let stage = Stage::new("stores");
+    for dir in [
+        "/cursor/stores",
+        "/cursor/stores/x",
+        "/cursor/x/../stores/y/",
+    ] {
+        let out = stage.command(&["--json", dir]).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{dir}");
+        assert!(common::stderr_text(&out).contains("agent stores"));
+    }
+    let store = stage.root.join("stores");
+    let inside = store.join("repo");
+    git(
+        &stage.root,
+        &[
+            "clone",
+            "-q",
+            stage.hub.to_str().unwrap(),
+            inside.to_str().unwrap(),
+        ],
+    );
+    let way = stage.root.join("way");
+    std::os::unix::fs::symlink(&store, &way).unwrap();
+    let out = stage
+        .command(&[way.join("repo").to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+
+    let to = inside.join(".git");
+    write(
+        &stage.dir.join("file/.git"),
+        &format!("gitdir: {}\n", to.display()),
+    );
+    write(&stage.dir.join("way/.git"), "gitdir: ../../way/repo/.git\n");
+    let lent = stage.clone("alternates");
+    let objects = format!("{}\n", to.join("objects").display());
+    write(&lent.join(".git/objects/info/alternates"), &objects);
+    let common_dir = stage.clone("common");
+    write(
+        &common_dir.join(".git/worktrees/x/commondir"),
+        to.to_str().unwrap(),
+    );
+    let link = stage.clone("link");
+    std::os::unix::fs::symlink(&inside, link.join("sub")).unwrap();
+    let worktree = stage.clone("worktree");
+    git(
+        &worktree,
+        &["config", "core.worktree", inside.to_str().unwrap()],
+    );
+    let ignore = stage.clone("ignore");
+    git(
+        &ignore,
+        &[
+            "config",
+            "core.excludesFile",
+            store.join("x").to_str().unwrap(),
+        ],
+    );
+    // A stat or an open below a directory without x would be an error.
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&store, fs::Permissions::from_mode(0o000)).unwrap();
+    let all = stage.kits(&[]);
+    fs::set_permissions(&store, fs::Permissions::from_mode(0o755)).unwrap();
+    for name in [
+        "file",
+        "way",
+        "alternates",
+        "common",
+        "link",
+        "worktree",
+        "ignore",
+    ] {
+        all.assert_refused(name, "stores-link");
+        assert!(!all.codes(name).contains(&"unreadable"), "{name}");
+    }
+}
+
+#[test]
+fn what_cannot_be_read_refuses_the_kit() {
+    use std::os::unix::fs::PermissionsExt;
+    if !common::have_git() {
+        return;
+    }
+    // SAFETY: geteuid(2) reads no memory and cannot fail.
+    if unsafe { libc::geteuid() } == 0 {
+        common::skip("root reads every directory; skipping");
+        return;
+    }
+    let stage = Stage::new("closed");
+    let shut = |path: &Path, mode| {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let kit = stage.clone("kit");
+    fs::create_dir(kit.join("closed")).unwrap();
+    fs::create_dir(stage.dir.join("plain")).unwrap();
+    shut(&kit.join("closed"), 0);
+    shut(&stage.dir.join("plain"), 0);
+    let all = stage.kits(&[]);
+    shut(&kit.join("closed"), 0o755);
+    shut(&stage.dir.join("plain"), 0o755);
+    all.assert_refused("kit", "unreadable");
+    all.assert_refused("plain", "unreadable");
+    stage.kits(&[]).assert_safe("kit");
+}
+
+/// Wait until `path` is there, which a paused run makes.
+fn wait_for(path: &Path, run: &mut Child) {
+    for _ in 0..6000 {
+        if path.exists() {
+            return;
+        }
+        assert!(run.try_wait().unwrap().is_none(), "the run ended early");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let _ = run.kill();
+    panic!("the run never came to its pause");
+}
+
+/// A `--trash` run that stops at `place` until the file it made is gone.
+fn paused(stage: &Stage, place: &str, args: &[&str]) -> (Child, PathBuf) {
+    let mark = stage.root.join(format!("pause-{place}"));
+    let mut all = vec!["--json", "--older-than=0s", "--trash"];
+    all.extend(args);
+    all.push(stage.dir.to_str().unwrap());
+    let mut run = stage
+        .command(&all)
+        .env(
+            "RTRASH_TEST_KITS_PAUSE",
+            format!("{place}={}", mark.display()),
+        )
+        .env("RTRASH_TEST_KITS_ASK", "1")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for(&mark, &mut run);
+    (run, mark)
+}
+
+fn go_on(stage: &Stage, (run, mark): (Child, PathBuf)) -> (Output, Report) {
+    fs::remove_file(mark).unwrap();
+    let out = run.wait_with_output().unwrap();
+    let json = serde_json::from_slice(&out.stdout).unwrap();
+    let dir = stage.dir.clone();
+    (out, Report { dir, json })
+}
+
+#[test]
+fn a_second_run_on_the_same_dir_ends_at_once() {
+    if !common::have_git() {
+        return;
+    }
+    let stage = Stage::new("overlap");
+    let kit = stage.clone("kit");
+    let mut first = paused(&stage, "move", &[]);
+    let (out, json) = stage.json(&["--trash"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(json, Value::Null);
+    assert!(common::stderr_text(&out).contains("another run"));
+    assert!(kit.is_dir());
+    // The lock goes with the process that has it.
+    first.0.kill().unwrap();
+    first.0.wait().unwrap();
+    stage.kits(&["--trash"]).assert_safe("kit");
+    assert!(!kit.exists());
+}
+
+#[test]
+fn trash_moves_the_safe_kits_and_no_other_entry() {
+    if !common::have_git() {
+        return;
+    }
+    let stage = Stage::new("trash");
+    let old = stage.root.join("kit");
+    write(&old, "old\n");
+    let put = common::rtrash(&stage.home)
+        .args(["put", old.to_str().unwrap()])
+        .status();
+    assert!(put.unwrap().success());
+    let kit = stage.clone("kit");
+    let bad = stage.clone("bad");
+    commit(&bad, "c.txt", "c\n");
+    let args = [
+        "--json",
+        "--older-than=0s",
+        "--trash",
+        stage.dir.to_str().unwrap(),
+    ];
+    let mut c = stage.command(&args);
+    // A retention budget is for put to keep, not for this run.
+    let (out, json) = report(c.env("RTRASH_MAX_SIZE", "1"));
+    assert!(out.status.success(), "{}", common::stderr_text(&out));
+    let all = Report {
+        dir: stage.dir.clone(),
+        json,
+    };
+    let entry = all.kit("kit")["entry"].as_str().unwrap().to_string();
+    assert_eq!(all.kit("kit")["action"], "trashed");
+    assert_eq!(all.kit("bad")["action"], "none");
+    assert!(!kit.exists() && bad.is_dir());
+    assert_eq!(stage.trash_names().len(), 2);
+    assert!(stage.trash_names().contains(&entry));
+    let undo = common::rtrash(&stage.home).arg("undo").output().unwrap();
+    assert!(undo.status.success(), "{}", common::stderr_text(&undo));
+    assert!(kit.is_dir());
+}
+
+#[test]
+fn purge_deletes_only_the_entries_of_this_run() {
+    if !common::have_git() {
+        return;
+    }
+    let stage = Stage::new("purge");
+    let old = stage.root.join("kit");
+    write(&old, "old\n");
+    let put = common::rtrash(&stage.home)
+        .args(["put", old.to_str().unwrap()])
+        .status();
+    assert!(put.unwrap().success());
+    for name in ["kit", "two/kit"] {
+        stage.clone(name);
+    }
+    let all = stage.kits(&["--trash", "--purge"]);
+    for name in ["kit", "two"] {
+        assert_eq!(all.kit(name)["action"], "purged");
+        assert!(all.kit(name)["entry"].is_string());
+        assert!(!stage.dir.join(name).exists());
+    }
+    assert_eq!(stage.trash_names(), ["kit"]);
+    let trash = stage.home.join("xdg/Trash");
+    assert_eq!(fs::read(trash.join("files/kit")).unwrap(), b"old\n");
+    let records = fs::read_dir(trash.join("info")).unwrap().count();
+    assert_eq!(records, 1);
+}
+
+#[test]
+fn the_guards_on_permanent_deletion_hold_for_purge() {
+    if !common::have_git() {
+        return;
+    }
+    let stage = Stage::new("guards");
+    let kits = [stage.clone("one"), stage.clone("two")];
+    let dir = stage.dir.to_str().unwrap();
+    let args = ["--json", "--older-than=0s", "--trash", "--purge", dir];
+    let outside = stage.root.join("elsewhere");
+    fs::create_dir(&outside).unwrap();
+    for (key, value) in [
+        ("RTRASH_NO_PERMANENT", "1"),
+        ("RTRASH_MAX_PERMANENT", "1"),
+        ("RTRASH_ALLOW_ROOTS", outside.to_str().unwrap()),
+    ] {
+        let out = stage.command(&args).env(key, value).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{key}");
+        assert!(kits.iter().all(|k| k.is_dir()), "{key}");
+    }
+    let out = stage
+        .command(&args)
+        .env("RTRASH_MACOS_TRASH", "finder")
+        .output();
+    assert_eq!(out.unwrap().status.code(), Some(2));
+    assert!(kits.iter().all(|k| k.is_dir()));
+}
+
+#[test]
+fn a_kit_that_changed_after_its_verdict_stays() {
+    if !common::have_git() {
+        return;
+    }
+    let stage = Stage::new("changed");
+    let kit = stage.clone("kit");
+    let run = paused(&stage, "move", &[]);
+    write(&kit.join("late.txt"), "late\n");
+    let (out, all) = go_on(&stage, run);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(all.kit("kit")["action"], "failed");
+    assert_eq!(all.codes("kit"), ["changed"]);
+    assert!(kit.is_dir());
+    fs::remove_file(kit.join("late.txt")).unwrap();
+
+    let run = paused(&stage, "move", &[]);
+    git(&stage.seed, &["reset", "-q", "--hard", "HEAD~1"]);
+    stage.publish("main");
+    let (out, all) = go_on(&stage, run);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(all.codes("kit"), ["changed"]);
+    assert!(kit.is_dir());
+}
+
+#[test]
+fn a_trash_entry_that_changed_is_not_purged() {
+    if !common::have_git() {
+        return;
+    }
+    let stage = Stage::new("swapped");
+    stage.clone("kit");
+    let run = paused(&stage, "purge", &["--purge"]);
+    let payload = stage.home.join("xdg/Trash/files/kit");
+    write(&payload.join("late.txt"), "late\n");
+    let (out, all) = go_on(&stage, run);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(all.kit("kit")["action"], "failed");
+    assert_eq!(all.kit("kit")["entry"], "kit");
+    assert!(payload.join("late.txt").exists());
+}
+
+#[test]
+fn ctrl_c_stops_after_the_kit_in_hand() {
+    if !common::have_git() {
+        return;
+    }
+    let stage = Stage::new("stop");
+    let kits = [stage.clone("one"), stage.clone("two")];
+    let args = [
+        "--json",
+        "--older-than=0s",
+        "--trash",
+        stage.dir.to_str().unwrap(),
+    ];
+    let mut c = stage.command(&args);
+    let (out, json) = report(c.env("RTRASH_TEST_SIGINT", "after-item:1"));
+    assert_eq!(out.status.code(), Some(130));
+    assert_eq!(json["totals"]["trashed"], 1);
+    assert_eq!(kits.iter().filter(|k| k.is_dir()).count(), 1);
+}
+
+#[test]
+fn trash_dir_and_home_only_pick_the_trash() {
+    if !common::have_git() {
+        return;
+    }
+    let stage = Stage::new("pick");
+    stage.clone("one");
+    let pin = stage.root.join("pin");
+    stage.kits(&["--trash", "--trash-dir", pin.to_str().unwrap()]);
+    assert!(pin.join("files/one/.git").is_dir());
+    stage.clone("two");
+    stage.kits(&["--trash", "--home-only"]);
+    assert_eq!(stage.trash_names(), ["two"]);
+}
+
+#[test]
+fn a_linked_dir_and_links_in_it() {
+    if !common::have_git() {
+        return;
+    }
+    let stage = Stage::new("links");
+    stage.clone("kit");
+    let away = stage.root.join("away");
+    git(
+        &stage.root,
+        &[
+            "clone",
+            "-q",
+            stage.hub.to_str().unwrap(),
+            away.to_str().unwrap(),
+        ],
+    );
+    std::os::unix::fs::symlink(&away, stage.dir.join("link")).unwrap();
+    let way = stage.root.join("way");
+    std::os::unix::fs::symlink(&stage.dir, &way).unwrap();
+    let args = [
+        "--json",
+        "--older-than=0s",
+        "--trash",
+        way.to_str().unwrap(),
+    ];
+    let (out, json) = report(&mut stage.command(&args));
+    assert!(out.status.success(), "{}", common::stderr_text(&out));
+    assert_eq!(json["totals"]["kits"], 1);
+    assert_eq!(json["totals"]["trashed"], 1);
+    assert!(away.is_dir() && stage.dir.join("link").is_symlink());
+}
+
+#[test]
+fn a_sha256_repository_is_checked_too() {
+    if !common::have_git() {
+        return;
+    }
+    let stage = Stage::new("sha256");
+    let hub = stage.root.join("remotes/wide.git");
+    let kit = stage.dir.join("kit");
+    for (dir, bare) in [(&hub, true), (&kit, false)] {
+        fs::create_dir_all(dir).unwrap();
+        let mut args = vec!["init", "-q", "-b", "main", "--object-format=sha256"];
+        args.extend(bare.then_some("--bare"));
+        git(dir, &args);
+    }
+    commit(&kit, "a.txt", "one\n");
+    git(&kit, &["remote", "add", "origin", hub.to_str().unwrap()]);
+    git(&kit, &["push", "-q", "origin", "main"]);
+    git(&kit, &["commit", "-q", "--amend", "-m", "Rewritten"]);
+    let bundle = stage.dir.join("wide.bundle");
+    git(
+        &kit,
+        &["bundle", "create", "-q", bundle.to_str().unwrap(), "main"],
+    );
+    git(&kit, &["update-ref", "-d", "refs/remotes/origin/main"]);
+    let all = stage.kits(&["--remote", hub.to_str().unwrap()]);
+    all.assert_safe("kit");
+    all.assert_safe("wide.bundle");
+    assert_eq!(
+        all.evidence("wide.bundle", "refs/heads/main"),
+        ("tree", "main")
+    );
+}
+
+#[test]
+fn the_text_report_names_each_kit_and_the_totals() {
+    if !common::have_git() {
+        return;
+    }
+    let stage = Stage::new("text");
+    stage.clone("good");
+    let bad = stage.clone("bad");
+    write(&bad.join("x.txt"), "x\n");
+    let dir = stage.dir.to_str().unwrap();
+    let out = stage.command(&["--older-than=0s", dir]).output().unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8(out.stdout).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 3, "{text}");
+    assert!(lines[0].starts_with("refused ") && lines[0].contains("untracked (x.txt"));
+    assert!(lines[1].starts_with("safe ") && lines[1].ends_with("/good"));
+    assert!(lines[2].starts_with("2 kits: 1 safe ("), "{text}");
+}
+
+#[test]
+fn bad_command_lines_and_directories() {
+    if !common::have_git() {
+        return;
+    }
+    let stage = Stage::new("usage");
+    let repo = stage.clone("kit");
+    let dir = stage.dir.to_str().unwrap();
+    let inside = format!("--state-dir={dir}/state");
+    for (args, code) in [
+        (vec![], 2),
+        (vec![dir, dir], 2),
+        (vec!["--purge", dir], 2),
+        (vec!["-n", "--trash", dir], 2),
+        (vec!["--depth=0", dir], 2),
+        (vec!["--older-than=x", dir], 2),
+        (vec!["--remote=", dir], 2),
+        (vec!["--nope", dir], 2),
+        (vec![&inside, dir], 2),
+        (vec![repo.to_str().unwrap()], 2),
+        (vec!["/nonexistent"], 1),
+        (vec!["--help"], 0),
+    ] {
+        let out = stage.command(&args).output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(code),
+            "{args:?}: {}",
+            common::stderr_text(&out)
+        );
+    }
+    let state = stage.home.join("open");
+    fs::create_dir(&state).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o777)).unwrap();
+    let arg = format!("--state-dir={}", state.display());
+    assert_eq!(stage.json(&[&arg]).0.status.code(), Some(1));
+}

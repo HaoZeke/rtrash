@@ -7,7 +7,7 @@ function __rtrash_seen_subcommand
     set -e cmd[1]
     for c in $cmd
         switch $c
-            case put empty list status trash-stats du restore undo rm who reap scan finder wsl config setup keys completions man
+            case put empty list status trash-stats du restore undo rm who reap scan kits finder wsl config setup keys completions man
                 echo $c
                 return 0
         end
@@ -40,6 +40,7 @@ complete -c rtrash -n 'not __rtrash_seen_subcommand' -f -a 'rm' -d 'permanently 
 complete -c rtrash -n 'not __rtrash_seen_subcommand' -f -a 'who' -d 'list the live processes holding PATH'
 complete -c rtrash -n 'not __rtrash_seen_subcommand' -f -a 'reap' -d 'trash stale temp entries no live process holds'
 complete -c rtrash -n 'not __rtrash_seen_subcommand' -f -a 'scan' -d 'list build and cache directories'
+complete -c rtrash -n 'not __rtrash_seen_subcommand' -f -a 'kits' -d 'list the staged git kits a live remote has'
 complete -c rtrash -n 'not __rtrash_seen_subcommand' -f -a 'finder' -d 'macOS Finder Trash with Put Back'
 complete -c rtrash -n 'not __rtrash_seen_subcommand' -f -a 'wsl' -d 'the Windows Recycle Bin from inside WSL'
 complete -c rtrash -n 'not __rtrash_seen_subcommand' -f -a 'config' -d 'show the config file and the settings it makes'
@@ -444,6 +445,23 @@ complete -c trash-rm -l version
 
 # who
 complete -c rtrash -n '__rtrash_seen_subcommand | string match -q who' -l json -d 'print a JSON object'
+
+# kits
+complete -c rtrash -n '__rtrash_seen_subcommand | string match -q kits' -s n -l dry-run -d 'report only (the default)'
+complete -c rtrash -n '__rtrash_seen_subcommand | string match -q kits' -l trash -d 'move each safe kit to the trash'
+complete -c rtrash -n '__rtrash_seen_subcommand | string match -q kits' -l purge -d 'with --trash, also delete the entries this run made'
+complete -c rtrash -n '__rtrash_seen_subcommand | string match -q kits' -l json -d 'print the report as JSON'
+complete -c rtrash -n '__rtrash_seen_subcommand | string match -q kits' -l depth -d 'how far below DIR a kit may sit (default 3)' -r
+complete -c rtrash -n '__rtrash_seen_subcommand | string match -q kits' -l older-than -d 'refuse a kit changed more recently (default 1h)' -r
+complete -c rtrash -n '__rtrash_seen_subcommand | string match -q kits' -l keep-from -d 'paths to leave alone, one per line' -r
+complete -c rtrash -n '__rtrash_seen_subcommand | string match -q kits' -l remote-map -d 'PATH<TAB>URL lines that name remotes' -r
+complete -c rtrash -n '__rtrash_seen_subcommand | string match -q kits' -l remote -d 'a remote for kits that name none' -r
+complete -c rtrash -n '__rtrash_seen_subcommand | string match -q kits' -l target -d 'a branch that confirms work' -r
+complete -c rtrash -n '__rtrash_seen_subcommand | string match -q kits' -l sidecar -d 'one more metadata file a kit may carry' -r
+complete -c rtrash -n '__rtrash_seen_subcommand | string match -q kits' -l state-dir -d 'where the verdicts and the run lock live' -r
+complete -c rtrash -n '__rtrash_seen_subcommand | string match -q kits' -l no-cache -d 'check every kit again'
+complete -c rtrash -n '__rtrash_seen_subcommand | string match -q kits' -l trash-dir -d 'with --trash, put into this trash root' -r
+complete -c rtrash -n '__rtrash_seen_subcommand | string match -q kits' -l home-only -d 'with --trash, use the home trash'
 
 # scan
 complete -c rtrash -n '__rtrash_seen_subcommand | string match -q scan' -s n -l dry-run -d 'list only (the default)'

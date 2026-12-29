@@ -23,6 +23,7 @@ const SUBCOMMANDS: &[&str] = &[
     "who",
     "reap",
     "scan",
+    "kits",
     "finder",
     "wsl",
     "config",
@@ -875,7 +876,7 @@ fn elvish_script_is_embedded_and_completes() {
         .map(str::to_string)
         .collect();
     // The elvish &restore list has --larger-than= before --latest.
-    assert_eq!(got, ["--dangling", "--larger-than= --latest", "keys"]);
+    assert_eq!(got, ["--dangling", "--larger-than= --latest", "kits keys"]);
 }
 
 /// Long options in each Windows help text of src/win_recycle.rs, keyed by

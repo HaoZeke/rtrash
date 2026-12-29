@@ -289,8 +289,9 @@ fn is_executable(p: &Path) -> bool {
     std::fs::metadata(p).map(|m| m.is_file()).unwrap_or(false)
 }
 
-struct GitConfig {
-    pairs: Vec<(String, String)>,
+/// Config entries for one git run, set through its environment.
+pub(crate) struct GitConfig {
+    pub(crate) pairs: Vec<(String, String)>,
 }
 
 fn config_names(out: &[u8]) -> Vec<String> {
@@ -301,7 +302,7 @@ fn config_names(out: &[u8]) -> Vec<String> {
 }
 
 impl GitConfig {
-    fn fixed() -> Self {
+    pub(crate) fn fixed() -> Self {
         Self {
             pairs: vec![
                 ("core.fsmonitor".to_string(), "false".to_string()),
@@ -335,7 +336,7 @@ impl GitConfig {
         Some(config)
     }
 
-    fn apply(&self, c: &mut Command) {
+    pub(crate) fn apply(&self, c: &mut Command) {
         c.env("GIT_CONFIG_COUNT", self.pairs.len().to_string());
         for (n, (key, value)) in self.pairs.iter().enumerate() {
             c.env(format!("GIT_CONFIG_KEY_{n}"), key);
