@@ -62,17 +62,23 @@ impl Url {
             return Err(BadUrl::NotNetwork);
         }
         let (host, path) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
-        let (user, host) = host
-            .rsplit_once('@')
-            .map_or((None, host), |(u, h)| (Some(u), h));
+        let (user, host) = split_user(host);
         let shown = format!(
             "{scheme}://{host}{}",
             path.split(['?', '#']).next().unwrap_or("")
         );
-        if user.is_some_and(|u| u.contains(':') || u.to_ascii_lowercase().contains("%3a")) {
+        if user.as_ref().is_some_and(|u| decoded(u).contains(':')) {
             return Err(BadUrl::Password(shown));
         }
-        if host.is_empty() || host.starts_with('-') || raw.contains(odd) {
+        let hidden = |part: &str| part.contains(odd) || part.contains(['/', '\\']);
+        let port = host.rsplit(']').next().and_then(|h| h.split_once(':'));
+        if host.is_empty()
+            || host.starts_with('-')
+            || raw.contains(odd)
+            || hidden(&host)
+            || user.as_deref().is_some_and(hidden)
+            || port.is_some_and(|(_, port)| !port.bytes().all(|b| b.is_ascii_digit()))
+        {
             return Err(BadUrl::NotNetwork);
         }
         let connect = match user {
@@ -89,24 +95,59 @@ impl Url {
         if host.contains('/') || path.starts_with(':') || path.is_empty() || drive {
             return None;
         }
-        // `user:password@host:path` splits at the first colon.
-        if let Some((_, rest)) = path.split('/').next()?.rsplit_once('@') {
-            return Some(Err(BadUrl::Password(rest.to_string())));
+        // `user:password@host:path` splits at the first colon. An encoded @
+        // counts when a host and its colon follow, else it is in the path.
+        let first = path.split('/').next()?;
+        if let Some((_, rest)) = decoded(first).rsplit_once('@') {
+            if first.contains('@') || rest.contains(':') {
+                return Some(Err(BadUrl::Password(rest.to_string())));
+            }
         }
-        let shown = host.rsplit_once('@').map_or(host, |(_, h)| h);
-        if shown.is_empty() || shown.starts_with('-') || host.contains("%3") {
+        let (user, name) = split_user(host);
+        let shown = format!("{name}:{path}");
+        if user.as_ref().is_some_and(|u| decoded(u).contains(':')) {
+            return Some(Err(BadUrl::Password(shown)));
+        }
+        if name.is_empty() || name.starts_with('-') || host.contains("%3") {
             return None;
         }
-        Some(Ok(Url {
-            connect: raw.to_string(),
-            shown: format!("{shown}:{path}"),
-        }))
+        let connect = match user {
+            Some(user) => format!("{user}@{shown}"),
+            None => shown.clone(),
+        };
+        Some(Ok(Url { connect, shown }))
     }
 
     /// A name for this URL that does not show it.
     pub fn key(&self) -> String {
         super::hash_text(&self.connect)
     }
+}
+
+/// `text` with each `%XX` decoded until none is left, since a URL can be
+/// encoded more than once.
+fn decoded(text: &str) -> String {
+    let mut now = text.to_string();
+    loop {
+        let next = String::from_utf8_lossy(&crate::util::url_decode(&now)).into_owned();
+        if next.len() >= now.len() {
+            return now;
+        }
+        now = next;
+    }
+}
+
+/// The user part and the host of `authority`, also when the `@` between
+/// them is encoded.
+fn split_user(authority: &str) -> (Option<String>, String) {
+    let part = |(user, host): (&str, &str)| (Some(user.to_string()), host.to_string());
+    let plain = authority.rsplit_once('@');
+    if let Some(found) = plain.filter(|(_, host)| !decoded(host).contains('@')) {
+        return part(found);
+    }
+    decoded(authority)
+        .rsplit_once('@')
+        .map_or((None, authority.to_string()), part)
 }
 
 /// A path below `RTRASH_TEST_KITS_REMOTES` stands for a network remote.
@@ -623,6 +664,13 @@ mod tests {
             ("ssh://git@h:22/a", "ssh://git@h:22/a", "ssh://h:22/a"),
             ("git@h:a/b.git", "git@h:a/b.git", "h:a/b.git"),
             ("HTTPS://h/a", "https://h/a", "https://h/a"),
+            ("https://tok%40h/a", "https://h/a", "https://h/a"),
+            ("https://tok%2540h/a", "https://h/a", "https://h/a"),
+            ("ssh://git%40h:22/a", "ssh://git@h:22/a", "ssh://h:22/a"),
+            ("git%40h:a/b.git", "git@h:a/b.git", "h:a/b.git"),
+            ("https://h/a%40b", "https://h/a%40b", "https://h/a%40b"),
+            ("git@h:a%40b/c", "git@h:a%40b/c", "h:a%40b/c"),
+            ("ssh://[::1]:22/a", "ssh://[::1]:22/a", "ssh://[::1]:22/a"),
         ] {
             let want = (connect.to_string(), shown.to_string());
             assert_eq!(url(raw), Ok(want), "{raw}");
@@ -636,6 +684,13 @@ mod tests {
             ("ssh://me:pw@h/a?x", "ssh://h/a"),
             ("https://me%3Apw@h/a", "https://h/a"),
             ("me:pw@h:a/b", "h:a"),
+            ("https://me:pw%40h/a%40b", "https://h/a%40b"),
+            ("https://me:p%2540w%2540h/a", "https://h/a"),
+            ("https://me:p@w%40h/a", "https://h/a"),
+            ("https://me%253Apw%40h/a", "https://h/a"),
+            ("ssh://me%3apw%40h/a", "ssh://h/a"),
+            ("me:pw%40h:a/b", "h:a"),
+            ("me%3Apw@h:a/b", "h:a/b"),
         ] {
             assert_eq!(url(raw), Err(BadUrl::Password(shown.to_string())), "{raw}");
         }
@@ -650,6 +705,8 @@ mod tests {
             "ssh://-oProxyCommand=x/a",
             "https://h/a?token=x",
             "https://h/a b",
+            "https://me:p/w@h/a",
+            "https://tok%40h%2Fx/a",
             "/srv/x:y",
         ] {
             assert_eq!(url(raw), Err(BadUrl::NotNetwork), "{raw}");

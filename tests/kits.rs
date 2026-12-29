@@ -1301,6 +1301,11 @@ fn a_password_in_a_url_refuses_the_kit_and_is_never_shown() {
     for (name, url) in [
         ("https", format!("https://me:{SECRET}@host.invalid/x.git")),
         ("ssh", format!("ssh://me:{SECRET}@host.invalid/x.git")),
+        (
+            "encoded",
+            format!("https://me:{SECRET}%40host.invalid/x.git"),
+        ),
+        ("twice", format!("ssh://me%253A{SECRET}%2540host.invalid/x")),
     ] {
         let kit = stage.clone(name);
         git(&kit, &["remote", "set-url", "origin", &url]);
@@ -1317,13 +1322,34 @@ fn a_password_in_a_url_refuses_the_kit_and_is_never_shown() {
         dir: stage.dir.clone(),
         json,
     };
-    for name in ["https", "ssh", "mapped"] {
+    for name in ["https", "ssh", "encoded", "twice", "mapped"] {
         assert_eq!(all.codes(name), ["password-url"]);
         assert!(all.detail(name).contains("host.invalid"));
     }
     let text = stage.command(&["--older-than=0s", &arg, stage.dir.to_str().unwrap()]);
     let text = { text }.output().unwrap();
     let said = [out.stdout, out.stderr, text.stdout, text.stderr].concat();
+    assert!(!String::from_utf8_lossy(&said).contains(SECRET));
+    assert!(!holds_text(&stage.home, SECRET));
+}
+
+#[test]
+fn a_user_part_behind_an_encoded_at_is_never_shown() {
+    if !common::have_git() {
+        return;
+    }
+    let stage = Stage::new("encoded-user");
+    let gone = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    let (url, _asked) = serve(Some(gone));
+    let kit = stage.clone("kit");
+    let url = url.replace("http://", &format!("http://{SECRET}%40"));
+    git(&kit, &["remote", "set-url", "origin", &url]);
+    let (out, json) = stage.json(&[]);
+    let reason = &json["kits"][0]["reasons"][0];
+    assert_eq!(reason["code"], "remote-failed", "{json:#}");
+    let detail = reason["detail"].as_str().unwrap();
+    assert!(detail.starts_with("http://127.0.0.1:"), "{detail}");
+    let said = [out.stdout, out.stderr].concat();
     assert!(!String::from_utf8_lossy(&said).contains(SECRET));
     assert!(!holds_text(&stage.home, SECRET));
 }

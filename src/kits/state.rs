@@ -233,11 +233,7 @@ fn hide(field: &str) -> String {
 }
 
 fn show(field: &str) -> String {
-    field
-        .replace("%09", "\t")
-        .replace("%0a", "\n")
-        .replace("%0d", "\r")
-        .replace("%25", "%")
+    String::from_utf8_lossy(&crate::util::url_decode(field)).into_owned()
 }
 
 #[cfg(test)]
@@ -247,7 +243,7 @@ mod tests {
     #[test]
     fn a_verdict_reads_back_as_written() {
         let verdict = Verdict {
-            reasons: vec![Reason::new("other-file", "a\tb\n%09")],
+            reasons: vec![Reason::new("other-file", "a\tb\n%09%250a")],
             evidence: vec![Evidence {
                 repo: ".".to_string(),
                 name: "refs/heads/x".to_string(),
