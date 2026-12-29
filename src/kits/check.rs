@@ -1,7 +1,7 @@
 //! The verdict on one kit: what a run can cache. Holders, age and keep
 //! lists are not looked at here.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -864,6 +864,11 @@ impl Run<'_> {
     fn bundle(&mut self, at: usize) -> Result<(), String> {
         let path = self.tree.path(at);
         let bundle = git::Bundle::read(&path)?;
+        if !self.c.remotes.reads_whole(&path, &bundle)? {
+            let rel = self.rel(at);
+            self.refuse("bundle-unreadable", format!("the pack of {rel} is damaged"));
+            return Ok(());
+        }
         let Some(remotes) = self.remotes_for(&path, None) else {
             return Ok(());
         };
@@ -1023,14 +1028,18 @@ impl Run<'_> {
             .filter(|(_, path)| !path.contains(['\n', '\r', '"']))
             .collect();
         let mut known = Vec::new();
-        let mut look = |repo: &Repo, commits: &[String]| {
+        type Blobs<'a> = &'a dyn Fn(&str) -> Result<HashSet<String>, String>;
+        let mut look = |repo: &Repo, blobs: Blobs, commits: &[String]| {
+            if files.iter().all(|(at, _)| known.contains(at)) {
+                return;
+            }
             let paths: String = files.iter().map(|(_, p)| format!("{p}\n")).collect();
             let hash = ["hash-object", "--no-filters", "--stdin-paths"];
             let Ok(out) = repo.git(&hash, git::Input::Text(paths)) else {
                 return;
             };
             for commit in commits {
-                let Ok(blobs) = git::blobs(repo, commit) else {
+                let Ok(blobs) = blobs(commit) else {
                     continue;
                 };
                 for ((at, _), oid) in files
@@ -1047,7 +1056,7 @@ impl Run<'_> {
             return known;
         }
         for o in &self.opened {
-            look(&o.repo, &o.confirmed);
+            look(&o.repo, &|commit| git::blobs(&o.repo, commit), &o.confirmed);
         }
         let remotes: Vec<Arc<Remote>> = self.used.values().map(|(r, _)| r.clone()).collect();
         for at in self.all().filter(|&at| is_bundle(tree, at)) {
@@ -1060,8 +1069,17 @@ impl Run<'_> {
             }
             let whole = git::Bundle::read(&path)
                 .and_then(|b| self.c.remotes.unpack(&path, &b, &remotes, true));
-            if let Ok((_, repo)) = whole {
-                look(&repo, &commits);
+            let Ok((_, repo)) = whole else {
+                continue;
+            };
+            look(&repo, &|commit| git::blobs(&repo, commit), &commits);
+            // A thin bundle has its trees as deltas of trees it leaves out.
+            for remote in &remotes {
+                let there = self.v.evidence.iter().filter(|e| e.repo == rel);
+                let there = there.filter(|e| e.remote == remote.url.shown);
+                let commits: Vec<String> = there.map(|e| e.found.commit.clone()).collect();
+                let files = |commit: &str| self.c.remotes.blobs(remote, commit);
+                look(&repo, &files, &commits);
             }
         }
         known

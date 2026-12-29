@@ -381,6 +381,13 @@ impl Remotes {
         git::done(git::run(c, Input::None, FETCH)?, "fetch").map(|_| ())
     }
 
+    /// The files in the commit `commit` of `remote`. The history is kept
+    /// without its trees, so git fetches this one on demand.
+    pub fn blobs(&self, remote: &Remote, commit: &str) -> Result<HashSet<String>, String> {
+        self.index(remote)?;
+        git::blobs_by(self.network(&remote.url, &remote.repo), FETCH, commit)
+    }
+
     fn cached(&self, remote: &Remote) -> Command {
         git::local(&self.bin, &remote.repo, &git::guards())
     }
@@ -517,6 +524,24 @@ impl Remotes {
         git::done(git::run(c, Input::None, git::LOCAL)?, "init")?;
         made.insert(dir.to_path_buf());
         Ok(())
+    }
+
+    /// Whether the pack of the bundle at `path` can be read up to its
+    /// checksum. Nothing is unpacked, so a thin pack passes.
+    pub fn reads_whole(&self, path: &Path, bundle: &git::Bundle) -> Result<bool, String> {
+        let width = if bundle.sha256 { 64 } else { 40 };
+        let dir = self.state.join(format!("bundles-{width}.git"));
+        self.make_repo(&dir, width)?;
+        let size = std::fs::symlink_metadata(path)
+            .map_err(|e| e.to_string())?
+            .len();
+        let mut c = git::Repo::ours(&self.bin, dir, OsString::new()).command();
+        c.args(["unpack-objects", "-n", "-q"]);
+        let pack = Input::Part(path, bundle.pack_at, size.saturating_sub(bundle.pack_at));
+        match git::run(c, pack, FETCH)?.code {
+            code if code < 0 => Err("git unpack-objects was killed".to_string()),
+            code => Ok(code == 0),
+        }
     }
 
     /// The commits behind the heads of the bundle at `path`. Its pack

@@ -500,8 +500,13 @@ pub fn status(repo: &Repo, work: &Path) -> Result<Vec<Change>, String> {
 
 /// The blobs in the tree of `commit`.
 pub fn blobs(repo: &Repo, commit: &str) -> Result<HashSet<String>, String> {
-    let list = ["ls-tree", "-r", "-z", "--full-tree", commit];
-    let out = repo.git(&list, Input::None)?.text();
+    blobs_by(repo.command(), LOCAL, commit)
+}
+
+/// [`blobs`] through `c`, a git command that names a repository.
+pub fn blobs_by(mut c: Command, limit: Duration, commit: &str) -> Result<HashSet<String>, String> {
+    c.args(["ls-tree", "-r", "-z", "--full-tree", commit]);
+    let out = done(run(c, Input::None, limit)?, "ls-tree")?.text();
     let oid = |line: &str| {
         let mut words = line.split_whitespace().skip(1);
         (words.next() == Some("blob")).then(|| words.next().map(str::to_string))?

@@ -459,6 +459,8 @@ fn a_bundle_is_checked_head_by_head() {
     let whole = fs::read(stage.dir.join("cut.bundle")).unwrap();
     let cut = whole.windows(4).position(|w| w == b"PACK").unwrap() + 14;
     fs::write(stage.dir.join("cut.bundle"), &whole[..cut]).unwrap();
+    let whole = fs::read(stage.dir.join("exact.bundle")).unwrap();
+    fs::write(stage.dir.join("short.bundle"), &whole[..whole.len() - 30]).unwrap();
     fs::write(stage.dir.join("no.bundle"), "text\n").unwrap();
 
     let hub = format!("--remote={}", stage.hub.display());
@@ -467,6 +469,7 @@ fn a_bundle_is_checked_head_by_head() {
     let main = "refs/heads/main";
     assert_eq!(all.evidence("exact.bundle", main), ("exact", "main"));
     all.assert_safe("thin.bundle");
+    assert_eq!(all.codes("short.bundle"), ["bundle-unreadable"]);
     for name in ["tree.bundle", "v3.bundle"] {
         all.assert_safe(name);
         assert_eq!(all.evidence(name, "refs/heads/again"), ("tree", "main"));
@@ -730,6 +733,81 @@ fn a_file_with_the_content_of_a_bundled_blob_is_known() {
     all.assert_safe("same");
     assert_eq!(all.codes("other"), ["other-file"]);
     all.assert_safe("other/kit.bundle");
+}
+
+/// The tree of a commit in a thin bundle can be a delta of a tree that the
+/// bundle leaves out, so only the commit itself can be read from it.
+#[test]
+fn a_thin_bundle_whose_tree_is_a_delta_is_checked() {
+    if !common::have_git() {
+        return;
+    }
+    let stage = Stage::new("delta");
+    let seed = &stage.seed;
+    for n in 0..200 {
+        write(&seed.join(format!("many/{n}.txt")), &format!("file {n}\n"));
+    }
+    commit(seed, "c.txt", "many\n");
+    commit(seed, "many/7.txt", "changed\n");
+    git(seed, &["push", "-q", stage.hub.to_str().unwrap(), "main"]);
+    git(seed, &["checkout", "-q", "-b", "again"]);
+    git(seed, &["commit", "-q", "--amend", "-m", "Rewritten"]);
+    for name in ["alone.bundle", "same/kit.bundle", "other/kit.bundle"] {
+        let to = stage.dir.join(name);
+        fs::create_dir_all(to.parent().unwrap()).unwrap();
+        let to = to.to_str().unwrap();
+        git(seed, &["bundle", "create", "-q", to, "again", "^main~1"]);
+    }
+    let whole = fs::read(stage.dir.join("alone.bundle")).unwrap();
+    assert!(whole.len() < 1500, "the tree is whole in {}", whole.len());
+    write(&stage.dir.join("same/7.txt"), "changed\n");
+    write(&stage.dir.join("other/7.txt"), "not there\n");
+
+    let hub = format!("--remote={}", stage.hub.display());
+    for cached in [false, true] {
+        let all = stage.kits(&[&hub]);
+        for name in ["alone.bundle", "same"] {
+            all.assert_safe(name);
+            assert_eq!(all.kit(name)["cached"], cached);
+        }
+        let head = all.evidence("alone.bundle", "refs/heads/again");
+        assert_eq!(head, ("tree", "main"));
+        assert_eq!(all.codes("other"), ["other-file"]);
+    }
+}
+
+/// A run over kits that did not change asks the remote and runs no other git.
+#[test]
+fn a_cached_run_starts_git_once() {
+    use std::os::unix::fs::PermissionsExt;
+    if !common::have_git() {
+        return;
+    }
+    let stage = Stage::new("cost");
+    for n in 0..5 {
+        stage.clone(&format!("kit{n}"));
+    }
+    let bin = stage.root.join("bin");
+    let calls = stage.root.join("calls");
+    let path = std::env::var("PATH").unwrap();
+    let script = format!(
+        "#!/bin/sh\necho \"$*\" >> '{}'\nPATH='{path}' exec git \"$@\"\n",
+        calls.display()
+    );
+    write(&bin.join("git"), &script);
+    fs::set_permissions(bin.join("git"), fs::Permissions::from_mode(0o755)).unwrap();
+    for cached in [0, 5] {
+        let _ = fs::remove_file(&calls);
+        let mut c = stage.command(&["--json", "--older-than=0s"]);
+        c.arg(&stage.dir)
+            .env("PATH", format!("{}:{path}", bin.display()));
+        let (out, json) = report(&mut c);
+        assert!(out.status.success(), "{}", common::stderr_text(&out));
+        assert_eq!(json["totals"]["cached"], cached);
+    }
+    let calls = fs::read_to_string(&calls).unwrap();
+    assert_eq!(calls.lines().count(), 1, "{calls}");
+    assert!(calls.contains("ls-remote"), "{calls}");
 }
 
 #[test]
