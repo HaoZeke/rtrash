@@ -100,7 +100,7 @@ impl Cache {
     pub fn load(state: &Path, key: &str, options: &str, read: bool) -> Cache {
         let mut cache = Cache {
             file: state.join(format!("verdicts-{key}")),
-            head: format!("rtrash kits {} {options}", env!("CARGO_PKG_VERSION")),
+            head: format!("rtrash kits 2 {} {options}", env!("CARGO_PKG_VERSION")),
             kept: HashMap::new(),
         };
         if read {

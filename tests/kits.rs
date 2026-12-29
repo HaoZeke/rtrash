@@ -1400,6 +1400,19 @@ fn the_map_names_the_remote_before_the_repository_does() {
     let remote = &all.kit("in")["remotes"][0];
     assert_eq!(remote["remote"], other.to_str().unwrap());
     assert_eq!(remote["targets"][0]["head"], tip.as_str());
+    // More lines of one path are more remotes. A line for another path
+    // leaves the verdict as it is.
+    let far = format!("in/kit\t{hub}\nin/kit\t{}\n", other.display());
+    write(&map, &far);
+    let all = stage.kits(&[&arg]);
+    all.assert_safe("in");
+    assert_eq!(all.kit("in")["cached"], false);
+    let used = all.kit("in")["remotes"].as_array().unwrap();
+    assert_eq!(used.len(), 2, "{used:#?}");
+    write(&map, &format!("{far}elsewhere\t{hub}\n"));
+    assert_eq!(stage.kits(&[&arg]).kit("in")["cached"], true);
+    write(&map, &format!("{far}in\t{hub}\n"));
+    assert_eq!(stage.kits(&[&arg]).kit("in")["cached"], false);
     write(&map, "in kit\n");
     assert_eq!(stage.json(&[&arg]).0.status.code(), Some(1));
     fs::remove_file(&map).unwrap();

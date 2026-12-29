@@ -440,7 +440,7 @@ Nothing is moved unless `--trash` is given.
 | `rtrash kits --json ~/handoff` | Print the same as one JSON object, with the remote commit that confirms each ref |
 | `rtrash kits --trash ~/handoff` | Move each safe kit to the trash |
 | `rtrash kits --trash --purge ~/handoff` | Also delete the trash entries that this run made |
-| `rtrash kits --remote-map=map.tsv --keep-from=keep.txt ~/handoff` | Take remotes from `PATH<TAB>URL` lines, and leave the paths in `keep.txt` alone |
+| `rtrash kits --remote-map=map.tsv --keep-from=keep.txt ~/handoff` | Take remotes from `PATH<TAB>URL` lines, and leave the paths in `keep.txt` alone. Lines with the same `PATH` name several remotes |
 
 A kit is safe when each ref, stash entry, `HEAD` and bundle head is on the live remote, as `git ls-remote` lists it in this run.
 A target branch must have the commit, or a commit with the same root tree.
@@ -457,7 +457,7 @@ A file named `KEEP.txt`, `KEEP.md`, `HOLD.txt` or `HOLD.md`, in any case, holds 
 The man page lists the reason codes.
 
 History is fetched into the state directory (`$XDG_STATE_HOME/rtrash/kits`), never into a kit.
-A cached verdict is reused only when the kit's files, the remote heads and the options are unchanged.
+A cached verdict is reused only when the kit's files, its lines of `--remote-map`, the remote heads and the options are unchanged.
 Holders, age and the keep lists are checked on every run.
 A second run on the same `DIR` exits at once with status 1.
 `--purge` needs a FreeDesktop trash, so it is refused for the Finder Trash and the Recycle Bin.

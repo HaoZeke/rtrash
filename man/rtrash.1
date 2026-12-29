@@ -3897,6 +3897,8 @@ Repeatable.
 Read lines of a path, a tab and a URL.
 The URL is the remote of each kit at or below the path, and the longest path
 wins.
+Several lines with the same path name several remotes, and each may confirm
+the work.
 Repeatable.
 .TP
 .BI \-\-remote =URL
@@ -3958,7 +3960,9 @@ It must lie outside
 .B \-\-no\-cache
 Check every kit again.
 Without it, a verdict is used again while the kit's files, the heads of its
-remotes and the options are the same.
+remotes, its lines of
+.B \-\-remote\-map
+and the options are the same.
 The remotes, holders, age and keep lists are checked on every run.
 .TP
 .BI \-\-trash\-dir =PATH

@@ -1,7 +1,7 @@
 //! `rtrash kits` reports which staged git kits below a directory are
 //! wholly on their live remote. `--trash` removes the safe ones.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -41,7 +41,8 @@ any other commit. A kit with uncommitted or unknown files is refused,
 and so is one that a process holds, that changed within --older-than,
 or that a keep list names. Holders, age, hold markers and the keep lists
 are checked on every run. A cached verdict is reused only when the kit's
-files, the remote heads and the options are unchanged.
+files, its lines of --remote-map, the remote heads and the options are
+unchanged.
 
   -n, --dry-run          report only (the default)
       --trash            move each safe kit to the trash
@@ -56,7 +57,8 @@ files, the remote heads and the options are unchanged.
       --keep-from=FILE   paths to leave alone, one per line, absolute or
                          relative to DIR (repeatable)
       --remote-map=FILE  PATH<TAB>URL lines that name the remote of the kits
-                         at or below PATH (repeatable)
+                         at or below PATH (repeatable; the longest PATH wins,
+                         and more lines with it name more remotes)
       --remote=URL       a remote for kits that name none (repeatable)
       --target=BRANCH    a branch that confirms work (repeatable; default:
                          the default branch of the remote, main and develop)
@@ -274,6 +276,8 @@ struct Kit {
     bytes: u64,
     newest: i64,
     fingerprint: String,
+    /// What the verdict rests on beside the remotes and the options.
+    rests_on: String,
     verdict: Verdict,
     /// Why this run refuses it, for what no cache holds.
     now: Vec<Reason>,
@@ -396,9 +400,11 @@ impl Judge<'_> {
     fn kit(&self, tree: &Tree, at: usize, borrows: &[Borrow]) -> Kit {
         let path = tree.path(at);
         let fingerprint = tree.fingerprint(at, Print::Whole);
+        let mapped = self.checker.rules.mapped_in(&path);
+        let rests_on = hash_text(&format!("{fingerprint} {mapped:?}"));
         let kept = self
             .cache
-            .get(&str_from_os_ref(path.as_os_str()), &fingerprint);
+            .get(&str_from_os_ref(path.as_os_str()), &rests_on);
         let kept = kept.filter(|v| self.checker.still_holds(tree, at, v));
         let verdict = match kept {
             Some(v) => v.clone(),
@@ -429,6 +435,7 @@ impl Judge<'_> {
             bytes: tree.bytes(at),
             newest,
             fingerprint,
+            rests_on,
             cached: kept.is_some(),
             verdict,
             now,
@@ -605,7 +612,7 @@ fn read_lists(
     args: &Args,
     dirs: &[&Path; 2],
     stores: &Stores,
-) -> Result<(Keeps, Vec<(PathBuf, String)>), i32> {
+) -> Result<(Keeps, BTreeMap<PathBuf, Vec<String>>), i32> {
     let mut from = Vec::new();
     for file in &args.keep_from {
         for line in read_list(prog, file)? {
@@ -613,19 +620,20 @@ fn read_lists(
             from.extend(places(line.trim(), dirs, stores));
         }
     }
-    let mut map = Vec::new();
+    let mut map: BTreeMap<PathBuf, Vec<String>> = BTreeMap::new();
     for file in &args.remote_map {
         for line in read_list(prog, file)? {
             let Some((path, url)) = line.split_once('\t') else {
                 eprintln!("{prog}: {}: a line is not PATH<TAB>URL", err_path(file));
                 return Err(1);
             };
-            let url = url.trim();
-            map.extend(
-                places(path, dirs, stores)
-                    .into_iter()
-                    .map(|p| (p, url.to_string())),
-            );
+            let url = url.trim().to_string();
+            for place in places(path, dirs, stores) {
+                let urls = map.entry(place).or_default();
+                if !urls.contains(&url) {
+                    urls.push(url.clone());
+                }
+            }
         }
     }
     let file = crate::keep::Keep::load().map_err(|e| {
@@ -710,15 +718,12 @@ fn fence(dir: &Path, args: &Args, stores: Stores) -> io::Result<Fence> {
     Fence::new(dir, mounts, trash, stores)
 }
 
-/// What the verdicts rest on beside the kits and the remotes.
-fn options_key(args: &Args, map: &[(PathBuf, String)]) -> String {
+/// What every verdict rests on beside its kit and the remotes.
+fn options_key(args: &Args) -> String {
     let mut text = String::new();
     for list in [&args.targets, &args.sidecars, &args.remotes] {
         list.iter().for_each(|v| text.push_str(&format!("{v:?},")));
         text.push('\n');
-    }
-    for (path, url) in map {
-        text.push_str(&format!("{path:?} {url:?}\n"));
     }
     hash_text(&text)
 }
@@ -764,7 +769,7 @@ fn run_inner(prog: &str, args: &Args) -> Result<i32, i32> {
         1
     };
     let fence = fence(&dir, args, stores).map_err(unread)?;
-    let options = options_key(args, &map);
+    let options = options_key(args);
     let rules = Rules {
         map,
         remotes: args.remotes.clone(),
@@ -818,7 +823,7 @@ fn run_inner(prog: &str, args: &Args) -> Result<i32, i32> {
     kits.sort_by(|a, b| a.path.cmp(&b.path));
     let lasting = kits.iter().filter(|k| !k.verdict.passing).map(|k| {
         let path = str_from_os_ref(k.path.as_os_str());
-        (path, k.fingerprint.as_str(), &k.verdict)
+        (path, k.rests_on.as_str(), &k.verdict)
     });
     if let Err(e) = judge.cache.store(lasting) {
         eprintln!("{prog}: warning: the verdicts were not kept: {e}");

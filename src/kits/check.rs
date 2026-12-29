@@ -69,9 +69,25 @@ impl Verdict {
 
 /// What the options say about remotes and files.
 pub struct Rules {
-    pub map: Vec<(PathBuf, String)>,
+    /// The URLs of each path of `--remote-map`.
+    pub map: BTreeMap<PathBuf, Vec<String>>,
     pub remotes: Vec<String>,
     pub sidecars: Vec<String>,
+}
+
+impl Rules {
+    /// The longest path in the map at or above `path`, and its URLs.
+    fn mapped(&self, path: &Path) -> Option<(&PathBuf, &Vec<String>)> {
+        path.ancestors().find_map(|p| self.map.get_key_value(p))
+    }
+
+    /// The part of the map that speaks for the kit at `path` and what is in
+    /// it.
+    pub fn mapped_in(&self, path: &Path) -> BTreeMap<&PathBuf, &Vec<String>> {
+        let below = self.map.range(path.to_path_buf()..);
+        let below = below.take_while(|(p, _)| p.starts_with(path));
+        self.mapped(path).into_iter().chain(below).collect()
+    }
 }
 
 pub struct Checker<'a> {
@@ -189,9 +205,11 @@ impl Checker<'_> {
     /// heads they had then.
     pub fn still_holds(&self, tree: &Tree, top: usize, v: &Verdict) -> bool {
         let mut urls: Vec<Url> = Vec::new();
-        let given = self.rules.map.iter().map(|(_, url)| url);
+        let given = self.rules.mapped_in(&tree.path(top));
         urls.extend(
             given
+                .into_values()
+                .flatten()
                 .chain(&self.rules.remotes)
                 .filter_map(|u| Url::parse(u).ok()),
         );
@@ -713,15 +731,11 @@ impl Run<'_> {
     /// The remotes that may confirm the work at `path`.
     fn remotes_for(&mut self, path: &Path, own: Option<&Repo>) -> Option<Vec<Arc<Remote>>> {
         let rules = self.c.rules;
-        let mapped = rules
-            .map
-            .iter()
-            .filter(|(p, _)| path.starts_with(p))
-            .max_by_key(|(p, _)| p.components().count());
+        let mapped = rules.mapped(path);
         let mut raw: Vec<&str> = Vec::new();
         let mut found = Vec::new();
-        if let Some((_, url)) = mapped {
-            raw.push(url);
+        if let Some((_, urls)) = mapped {
+            raw.extend(urls.iter().map(String::as_str));
         } else if let Some(repo) = own {
             let urls = repo
                 .own
