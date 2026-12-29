@@ -29,7 +29,7 @@ Commands:
   who [OPTION]... PATH...     list the live processes holding PATH
   reap [OPTION]... [DIR]...   trash stale temp entries no live process holds
   scan [OPTION]... [DIR]...   list build and cache directories; trash with --trash
-  kits [OPTION]... DIR        find git kits whose work is on the live remote
+  kits [OPTION]... DIR        report which staged git kits a live remote has
   finder put|list|restore     macOS Finder Trash with Put Back
   wsl list|restore|rm|empty   the Windows Recycle Bin from inside WSL
   config [--path|--default]   show the config file and the settings it makes

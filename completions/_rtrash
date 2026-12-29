@@ -439,7 +439,7 @@ _rtrash_dispatch() {
     'who:list the live processes holding PATH'
     'reap:trash stale temp entries no live process holds'
     'scan:list build and cache directories'
-    'kits:list the staged git kits a live remote has'
+    'kits:report which staged git kits a live remote has'
     'finder:macOS Finder Trash with Put Back'
     'wsl:the Windows Recycle Bin from inside WSL'
     'config:show the config file and the settings it makes'

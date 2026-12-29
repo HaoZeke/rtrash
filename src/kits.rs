@@ -1,9 +1,5 @@
-//! `rtrash kits`: which staged git kits below a directory are wholly on
-//! their live remote, and with `--trash` the removal of those.
-//!
-//! [`walk`] takes one lstat of every entry, [`check`] judges a kit with
-//! [`git`] and [`remote`], [`state`] keeps the verdicts, and [`remove`]
-//! moves the safe kits.
+//! `rtrash kits` reports which staged git kits below a directory are
+//! wholly on their live remote. `--trash` removes the safe ones.
 
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
@@ -35,12 +31,16 @@ a live remote. A kit is a repository, a *.bundle file, or a directory of
 those with only metadata files beside them. Nothing is moved unless
 --trash is given.
 
-A kit is safe when every ref, stash entry, HEAD and bundle head has its
-commit, or a commit with the same root tree, on a target branch of the
-remote as git ls-remote lists it in this run. Remote-tracking refs do
-not count. A kit with uncommitted or unknown files is refused, and so is
-one that a process holds, that changed within --older-than, or that a
-keep list names.
+A kit is safe when every ref, stash entry, HEAD and bundle head is on
+the live remote, as git ls-remote lists it in this run. A target branch
+must have the commit, or a commit with the same root tree. A
+remote-tracking ref or a tag is also confirmed when any live branch or
+tag has that same commit. refs/remotes in the kit is not evidence for
+any other commit. A kit with uncommitted or unknown files is refused,
+and so is one that a process holds, that changed within --older-than,
+or that a keep list names. Holders, age and the keep lists are checked
+on every run. A cached verdict is reused only when the kit's files, the
+remote heads and the options are unchanged.
 
   -n, --dry-run          report only (the default)
       --trash            move each safe kit to the trash

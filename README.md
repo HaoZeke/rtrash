@@ -430,7 +430,9 @@ Lists every regenerable build and cache directory under `DIR` (default: the curr
 
 ### `rtrash kits DIR`
 
-Reports the staged git kits under `DIR` and whether all of their work is on a live remote. A kit is a repository, a `*.bundle` file, or a directory of those with only metadata files beside them. Nothing is moved unless `--trash` is given.
+Reports the staged git kits under `DIR` and whether all of their work is on a live remote.
+A kit is a repository, a `*.bundle` file, or a directory of those with only metadata files beside them.
+Nothing is moved unless `--trash` is given.
 
 | Invocation | Behavior |
 |------------|----------|
@@ -440,11 +442,24 @@ Reports the staged git kits under `DIR` and whether all of their work is on a li
 | `rtrash kits --trash --purge ~/handoff` | Also delete the trash entries that this run made |
 | `rtrash kits --remote-map=map.tsv --keep-from=keep.txt ~/handoff` | Take remotes from `PATH<TAB>URL` lines, and leave the paths in `keep.txt` alone |
 
-A kit is safe when each ref, stash entry, `HEAD` and bundle head has its commit, or a commit with the same root tree, on a target branch as `git ls-remote` lists it in this run. The target branches are the ones `--target` names, or the remote's default branch, `main` and `develop`. Local remote-tracking refs do not count. Uncommitted, untracked or unknown files refuse a kit, and so does an unfinished rebase or merge. A kit that a process uses, that changed within `--older-than` (1 hour), that a keep list names, or whose remote does not answer is refused as well. The man page lists the reason codes.
+A kit is safe when each ref, stash entry, `HEAD` and bundle head is on the live remote, as `git ls-remote` lists it in this run.
+A target branch must have the commit, or a commit with the same root tree.
+The target branches are the ones `--target` names, or the remote's default branch, `main` and `develop`.
+A remote-tracking ref or a tag is also confirmed when any live branch or tag has that same commit.
+The kit's `refs/remotes` is not evidence for any other commit.
+Uncommitted, untracked or unknown files refuse a kit, and so does an unfinished rebase or merge.
+A kit that a process uses, that changed within `--older-than` (1 hour), that a keep list names, or whose remote does not answer is refused as well.
+The man page lists the reason codes.
 
-History is fetched into the state directory (`$XDG_STATE_HOME/rtrash/kits`), never into a kit. A kit that has not changed is not checked again while the heads of its remotes stay where they were. A second run on the same `DIR` exits at once with status 1. `--purge` needs a FreeDesktop trash, so it is refused for the Finder Trash and the Recycle Bin.
+History is fetched into the state directory (`$XDG_STATE_HOME/rtrash/kits`), never into a kit.
+A cached verdict is reused only when the kit's files, the remote heads and the options are unchanged.
+Holders, age and the keep lists are checked on every run.
+A second run on the same `DIR` exits at once with status 1.
+`--purge` needs a FreeDesktop trash, so it is refused for the Finder Trash and the Recycle Bin.
 
-A kit that a process uses is refused. A plain user cannot inspect the processes of others, so the run prints how many it could not inspect, once, and does not refuse kits for them. It cannot see that one of those holds a kit; root can. When the scan itself fails, for example because `/proc` cannot be listed, each kit is refused with `holder-check`.
+A plain user cannot inspect the processes of others.
+The run prints once how many it could not inspect and refuses no kit for them, so a kit that one of those uses can move.
+When the scan itself fails, for example because `/proc` cannot be listed, each kit is refused with `holder-check`.
 
 ### `rtrash restore [PATH]` (also `trash-restore`)
 

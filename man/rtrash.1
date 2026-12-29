@@ -3784,11 +3784,11 @@ A kit is safe when each of its refs, stash entries, HEADs and bundle heads
 is confirmed.
 A commit is confirmed when a target branch of the remote has it, or has a
 commit with the same root tree.
-A remote\-tracking ref or a tag is confirmed by any branch or tag of the
-remote as well.
+A remote\-tracking ref or a tag is also confirmed when any branch or tag
+of the remote has the same commit.
 The kit's own
 .I refs/remotes
-do not count.
+is not evidence for any other commit.
 .PP
 The history of the target branches is fetched into the state directory,
 never into a kit.

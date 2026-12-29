@@ -40,7 +40,7 @@ complete -c rtrash -n 'not __rtrash_seen_subcommand' -f -a 'rm' -d 'permanently 
 complete -c rtrash -n 'not __rtrash_seen_subcommand' -f -a 'who' -d 'list the live processes holding PATH'
 complete -c rtrash -n 'not __rtrash_seen_subcommand' -f -a 'reap' -d 'trash stale temp entries no live process holds'
 complete -c rtrash -n 'not __rtrash_seen_subcommand' -f -a 'scan' -d 'list build and cache directories'
-complete -c rtrash -n 'not __rtrash_seen_subcommand' -f -a 'kits' -d 'list the staged git kits a live remote has'
+complete -c rtrash -n 'not __rtrash_seen_subcommand' -f -a 'kits' -d 'report which staged git kits a live remote has'
 complete -c rtrash -n 'not __rtrash_seen_subcommand' -f -a 'finder' -d 'macOS Finder Trash with Put Back'
 complete -c rtrash -n 'not __rtrash_seen_subcommand' -f -a 'wsl' -d 'the Windows Recycle Bin from inside WSL'
 complete -c rtrash -n 'not __rtrash_seen_subcommand' -f -a 'config' -d 'show the config file and the settings it makes'

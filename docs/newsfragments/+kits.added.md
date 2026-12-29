@@ -1,1 +1,6 @@
-`rtrash kits DIR` finds the staged git kits under `DIR` (repositories, `*.bundle` files and directories of those) and reports whether all of their work is on a live remote. It asks each remote with `git ls-remote` and accepts a commit that a target branch has, or whose root tree a commit there has. It moves nothing unless `--trash` is given, and `--purge` deletes only the trash entries that the run made. `--json` prints the reasons and the evidence for each kit. The verdict of a kit that did not change is kept while the heads of its remotes stay the same.
+`rtrash kits DIR` finds the staged git kits under `DIR` (repositories, `*.bundle` files and directories of those) and reports whether all of their work is on a live remote.
+It asks each remote with `git ls-remote` and accepts a commit that a target branch has, or whose root tree a commit there has.
+A remote-tracking ref or a tag is also accepted when any live branch or tag has the same commit.
+It moves nothing unless `--trash` is given, and `--purge` deletes only the trash entries that the run made.
+`--json` prints the reasons and the evidence for each kit.
+The verdict of a kit that did not change is kept while the remote heads and the options stay the same.
