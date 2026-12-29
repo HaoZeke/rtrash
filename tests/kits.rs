@@ -394,6 +394,26 @@ fn stashes_detached_heads_and_linked_work_trees_are_checked() {
     all.assert_refused("linked-bad/tree", "outside-repository");
 }
 
+/// Once the deletion of its file is stashed, the stash commit and its index
+/// have the tree of a live commit, and only the entry still names the commit
+/// it was made on.
+#[test]
+fn a_commit_left_only_as_the_base_of_a_stash_is_refused() {
+    if !common::have_git() {
+        return;
+    }
+    let stage = Stage::new("stash-base");
+    let kit = stage.clone("kit");
+    commit(&kit, "only.txt", "only here\n");
+    git(&kit, &["rm", "-q", "only.txt"]);
+    git(&kit, &["stash", "push", "-q"]);
+    git(&kit, &["reset", "-q", "--hard", "HEAD~1"]);
+    let all = stage.kits(&[]);
+    assert_eq!(all.codes("kit"), ["unconfirmed"]);
+    assert_eq!(all.evidence("kit", "refs/stash@{0}"), ("tree", "main"));
+    assert!(all.detail("kit").contains("refs/stash@{0}^1"));
+}
+
 /// The first bundles of a run share one new repository in the state
 /// directory, and each of several threads needs it at once.
 #[test]

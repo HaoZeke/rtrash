@@ -675,22 +675,19 @@ impl Run<'_> {
             let log = ["log", "-g", "--format=%H %P", "refs/stash", "--"];
             let log = repo.git(&log, git::Input::None)?.text();
             for (n, line) in log.lines().enumerate() {
-                let mut oids = line.split(' ');
-                let name = format!("refs/stash@{{{n}}}");
-                // The index is the second parent of a stash entry, and the
-                // untracked files are the third.
-                let parts = std::iter::once((name.clone(), oids.next()));
-                let more = [(format!("{name}^2"), 1), (format!("{name}^3"), 2)];
-                let parents: Vec<&str> = oids.collect();
-                let more = more.map(|(name, n)| (name, parents.get(n).copied()));
-                for (name, oid) in parts.chain(more) {
-                    if let Some(oid) = oid {
-                        items.push(Item {
-                            name,
-                            ask: oid.to_string(),
-                            any: false,
-                        });
-                    }
+                // The parents are the HEAD the stash was made on, the index
+                // and the untracked files. A tree match of the entry itself
+                // says nothing about them.
+                for (parent, oid) in line.split(' ').enumerate() {
+                    let entry = format!("refs/stash@{{{n}}}");
+                    items.push(Item {
+                        name: match parent {
+                            0 => entry,
+                            _ => format!("{entry}^{parent}"),
+                        },
+                        ask: oid.to_string(),
+                        any: false,
+                    });
                 }
             }
         } else {
