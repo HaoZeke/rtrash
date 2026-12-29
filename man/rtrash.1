@@ -3868,6 +3868,8 @@ is at 1.
 Refuse a kit whose newest modification or change time is less than
 .I AGE
 ago.
+The change time of a git object does not count, since it changes when a clone
+that shares the object by hard link is deleted.
 The default is 1h.
 A bare number is days.
 .TP

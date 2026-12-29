@@ -177,6 +177,10 @@ pub struct Node {
     disk: u64,
     /// A hash of the content, for the files that hold refs and pointers.
     content: u64,
+    /// A file in the object store of a git directory. Clones on one file
+    /// system share these by hard link, so a sibling that goes changes the
+    /// ctime. Git writes each under a new name, which changes the directory.
+    object: bool,
 }
 
 /// What a fingerprint covers.
@@ -298,6 +302,7 @@ impl Tree {
             stat: Stat::default(),
             disk: 0,
             content: 0,
+            object: false,
         };
         if fence.stores.covers(&path) {
             self.nodes.push(node);
@@ -433,11 +438,15 @@ impl Tree {
             .fold(0, |sum, n| sum.saturating_add(n.disk))
     }
 
-    /// The newest mtime or ctime below `at`, in seconds since the epoch.
+    /// The newest mtime or ctime below `at`, in seconds since the epoch. A
+    /// git object counts with its mtime alone.
     pub fn newest(&self, at: usize) -> i64 {
         self.nodes[at..self.nodes[at].end]
             .iter()
-            .map(|n| n.stat.mtime.0.max(n.stat.ctime.0))
+            .map(|n| match n.object {
+                true => n.stat.mtime.0,
+                false => n.stat.mtime.0.max(n.stat.ctime.0),
+            })
             .max()
             .unwrap_or(0)
     }
@@ -457,7 +466,7 @@ impl Tree {
                 node.name.hash(&mut a);
                 node.name.hash(&mut b);
             }
-            if node.kind == Kind::File && what == Print::Unlinked {
+            if node.object || (node.kind == Kind::File && what == Print::Unlinked) {
                 stat.ctime = (0, 0);
                 stat.links = 0;
             }
@@ -473,6 +482,11 @@ impl Tree {
         for at in 0..self.nodes.len() {
             if self.is_git_dir(at) {
                 git_dirs.push(at);
+                if let Some(objects) = self.child(at, "objects") {
+                    for n in objects..self.nodes[objects].end {
+                        self.nodes[n].object = self.nodes[n].kind == Kind::File;
+                    }
+                }
             } else if self.nodes[at].name == ".git" && self.is(at, Kind::File) {
                 self.read_text(at, true);
             }

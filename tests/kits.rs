@@ -924,6 +924,36 @@ fn a_process_of_another_user_refuses_no_kit() {
     }
 }
 
+/// A clone from a path shares its objects by hard link, so the purge of one
+/// clone changes the ctime of files in the other.
+#[test]
+fn a_purge_leaves_the_age_and_verdict_of_a_clone_that_shares_objects() {
+    use std::os::unix::fs::MetadataExt;
+    if !common::have_git() {
+        return;
+    }
+    let stage = Stage::new("shared-objects");
+    let stays = stage.clone("stays");
+    stage.clone("goes");
+    let object = |dir: &Path| {
+        let oid = git(dir, &["rev-parse", "main"]);
+        dir.join(".git/objects").join(&oid[..2]).join(&oid[2..])
+    };
+    let object = object(&stays);
+    let links = || fs::metadata(&object).unwrap().nlink();
+    let before = links();
+    assert!(before > 2, "the clones share no objects");
+    let keep = stage.root.join("keep");
+    write(&keep, "stays\n");
+    let first = stage.kits(&["--trash", "--purge", "--keep-from", keep.to_str().unwrap()]);
+    assert_eq!(first.kit("goes")["action"], "purged");
+    assert_eq!(links(), before - 1);
+    let second = stage.kits(&[]);
+    second.assert_safe("stays");
+    assert_eq!(second.kit("stays")["cached"], true);
+    assert_eq!(second.kit("stays")["newest"], first.kit("stays")["newest"]);
+}
+
 #[test]
 fn a_young_kit_is_refused() {
     if !common::have_git() {
