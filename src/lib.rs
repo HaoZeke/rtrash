@@ -146,8 +146,17 @@ pub mod list {
 #[cfg(windows)]
 pub mod put {
     pub fn run(prog: &str, args: &[String]) -> i32 {
+        logged(prog, args, true)
+    }
+
+    /// [`run`] that trims no other entry to the retention budget.
+    pub(crate) fn run_unpruned(prog: &str, args: &[String]) -> i32 {
+        logged(prog, args, false)
+    }
+
+    fn logged(prog: &str, args: &[String], prune: bool) -> i32 {
         let bins = crate::trash_history::bin_snapshot();
-        let code = crate::win_recycle::put_run(prog, args);
+        let code = crate::win_recycle::put_run(prog, args, prune);
         crate::trash_history::log_bins("put", &bins);
         code
     }

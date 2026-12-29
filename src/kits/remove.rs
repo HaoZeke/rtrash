@@ -35,6 +35,7 @@ pub fn run(prog: &str, args: &Args, judge: &Judge, kits: &mut [Kit]) -> i32 {
 }
 
 /// Move the safe ones of `kits` to the Recycle Bin, which names no entry.
+/// The other entries stay, whatever the retention budget is.
 #[cfg(windows)]
 pub fn run(prog: &str, args: &Args, judge: &Judge, kits: &mut [Kit]) -> i32 {
     let mut code = 0;
@@ -56,7 +57,7 @@ pub fn run(prog: &str, args: &Args, judge: &Judge, kits: &mut [Kit]) -> i32 {
         }
         put.push("--".to_string());
         put.push(crate::util::str_from_os_ref(kit.path.as_os_str()));
-        kit.action = if crate::put::run(prog, &put) == 0 {
+        kit.action = if crate::put::run_unpruned(prog, &put) == 0 {
             Action::Moved {
                 entry: None,
                 purged: false,
