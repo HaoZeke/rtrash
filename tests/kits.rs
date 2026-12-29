@@ -704,6 +704,18 @@ fn only_known_files_may_sit_beside_a_repository() {
     };
     write(&new("sidecars").join("HEAD.txt"), "x\n");
     write(&stage.dir.join("sidecars/logs/SHA256SUMS"), "x\n");
+    for name in [
+        "PROGRESS.md",
+        "LJOS-NOTES.org",
+        "LAND.md",
+        "STATUS",
+        "BASE.txt",
+    ] {
+        write(&stage.dir.join("sidecars").join(name), "x\n");
+    }
+    for name in ["TIP", "SHA256SUMS.old", "test.log", "test.log.zst"] {
+        write(&stage.dir.join("sidecars").join(name), "x\n");
+    }
     write(&new("large").join("BODY.md"), &"x".repeat((1 << 20) + 1));
     write(&new("loose").join("notes.txt"), "x\n");
     write(&new("blob").join("copy.txt"), "one\n");
@@ -907,7 +919,8 @@ fn a_file_with_the_content_of_a_bundled_blob_is_known() {
     let all = stage.kits(&["--remote", stage.hub.to_str().unwrap()]);
     all.assert_safe("same");
     assert_eq!(all.codes("other"), ["other-file"]);
-    all.assert_safe("other/kit.bundle");
+    // A bundle in a refused directory is no kit of its own.
+    assert!(all.find("other/kit.bundle").is_none());
 }
 
 /// The tree of a commit in a thin bundle can be a delta of a tree that the
@@ -1265,17 +1278,101 @@ fn what_a_repository_around_it_tracks_is_no_kit_of_its_own() {
     }
     let stage = Stage::new("around");
     let outer = stage.clone("outer");
-    let bundle = outer.join("tracked.bundle");
+    let bundle = outer.join("tracked/kit.bundle");
+    fs::create_dir(outer.join("tracked")).unwrap();
     git(
         &stage.seed,
         &["bundle", "create", "-q", bundle.to_str().unwrap(), "main"],
     );
     commit(&outer, "c.txt", "c\n");
-    fs::copy(&bundle, outer.join("loose.bundle")).unwrap();
+    fs::create_dir(outer.join("loose")).unwrap();
+    fs::copy(&bundle, outer.join("loose/kit.bundle")).unwrap();
     let all = stage.kits(&["--remote", stage.hub.to_str().unwrap()]);
     all.assert_refused("outer", "unconfirmed");
-    assert_eq!(all.codes("outer/tracked.bundle"), ["enclosing-repository"]);
-    all.assert_safe("outer/loose.bundle");
+    assert_eq!(all.codes("outer/tracked"), ["enclosing-repository"]);
+    all.assert_safe("outer/loose");
+}
+
+#[test]
+fn a_hold_marker_keeps_all_that_is_around_and_below_it() {
+    if !common::have_git() {
+        return;
+    }
+    let stage = Stage::new("hold");
+    for name in ["top/a/kit", "top/b/kit", "free/kit", "own/kit"] {
+        stage.clone(name);
+    }
+    write(&stage.dir.join("top/a/Keep.TXT"), "x\n");
+    write(&stage.dir.join("own/WAIT-1"), "x\n");
+    // Neither a directory nor a branch is a marker.
+    fs::create_dir(stage.dir.join("KEEP.md")).unwrap();
+    git(&stage.dir.join("free/kit"), &["branch", "HOLD.md"]);
+    let held = ["top", "top/a", "top/a/kit"];
+    let check = |args: &[&str], held: &[&str], free: &[&str]| {
+        let all = stage.kits(args);
+        for name in held {
+            assert_eq!(all.codes(name), ["hold-marker"], "{name} {args:?}");
+        }
+        free.iter().for_each(|name| all.assert_safe(name));
+    };
+    check(&["--sidecar=*"], &held, &["top/b", "free", "own"]);
+    // From the cache as well.
+    let own = ["--sidecar=*", "--hold-marker=wait-*"];
+    check(&own, &["top", "top/a/kit", "own", "own/kit"], &["top/b"]);
+    write(&stage.dir.join("HOLD.md"), "x\n");
+    check(&["--sidecar=*"], &["free", "free/kit", "top/b"], &[]);
+    fs::remove_file(stage.dir.join("HOLD.md")).unwrap();
+    let (out, _) = stage.json(&["--hold-marker=a/b"]);
+    assert_eq!(out.status.code(), Some(2));
+
+    // One that comes after the scan.
+    let run = paused(&stage, "move", &[]);
+    write(&stage.dir.join("hold.txt"), "x\n");
+    let (out, all) = go_on(&stage, run);
+    assert_eq!(out.status.code(), Some(1));
+    all.assert_refused("free", "hold-marker");
+    assert!(stage.dir.join("free/kit").is_dir());
+}
+
+#[test]
+fn the_age_of_a_whole_entry_counts_when_asked() {
+    if !common::have_git() {
+        return;
+    }
+    let stage = Stage::new("entry-age");
+    for name in ["entry/kit", "other/kit"] {
+        stage.clone(name);
+    }
+    let note = stage.dir.join("entry/BODY.md");
+    write(&note, "x\n");
+    let later = std::time::SystemTime::now() + Duration::from_secs(3600);
+    let file = fs::File::options().write(true).open(&note).unwrap();
+    file.set_modified(later).unwrap();
+    drop(file);
+    let all = stage.kits(&[]);
+    assert_eq!(all.codes("entry"), ["young"]);
+    all.assert_safe("entry/kit");
+    let all = stage.kits(&["--whole-entry-age"]);
+    assert_eq!(all.codes("entry/kit"), ["young"]);
+    assert_eq!(all.kit("entry/kit")["cached"], true);
+    all.assert_safe("other");
+
+    // A change that comes after the scan counts, and the move of the first
+    // kit does not.
+    fs::remove_file(&note).unwrap();
+    for name in ["entry/draft", "other/draft"] {
+        write(&stage.dir.join(name), "x\n");
+    }
+    stage.clone("other/more");
+    let run = paused(&stage, "move", &["--whole-entry-age"]);
+    common::next_trash_second();
+    write(&stage.dir.join("entry/draft"), "y\n");
+    let (out, all) = go_on(&stage, run);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(all.codes("entry/kit"), ["young"]);
+    for name in ["other/kit", "other/more"] {
+        assert_eq!(all.kit(name)["action"], "trashed", "{name}");
+    }
 }
 
 #[test]

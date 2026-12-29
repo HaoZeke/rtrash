@@ -431,7 +431,7 @@ Lists every regenerable build and cache directory under `DIR` (default: the curr
 ### `rtrash kits DIR`
 
 Reports the staged git kits under `DIR` and whether all of their work is on a live remote.
-A kit is a repository, a `*.bundle` file, or a directory of those with only metadata files beside them.
+A kit is a repository, a `*.bundle` file directly in `DIR`, or a directory of those with only metadata files beside them.
 Nothing is moved unless `--trash` is given.
 
 | Invocation | Behavior |
@@ -451,6 +451,9 @@ A `git format-patch --stdout` file, also as `*.mbox.zst`, may sit beside a repos
 The lines of its hunks are not compared.
 Uncommitted, untracked or unknown files refuse a kit, and so does an unfinished rebase or merge.
 A kit that a process uses, that changed within `--older-than` (1 hour), that a keep list names, or whose remote does not answer is refused as well.
+With `--whole-entry-age`, a change anywhere in the entry of `DIR` that holds the kit counts for that age.
+A file named `KEEP.txt`, `KEEP.md`, `HOLD.txt` or `HOLD.md`, in any case, holds its directory: each kit in, below or around it is refused.
+`--hold-marker=GLOB` adds a name.
 The man page lists the reason codes.
 
 History is fetched into the state directory (`$XDG_STATE_HOME/rtrash/kits`), never into a kit.

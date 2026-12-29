@@ -435,11 +435,13 @@ impl Tree {
             .fold(0, |sum, n| sum.saturating_add(n.disk))
     }
 
-    /// The newest mtime or ctime below `at`, in seconds since the epoch. A
-    /// git object counts with its mtime alone.
-    pub fn newest(&self, at: usize) -> i64 {
-        self.nodes[at..self.nodes[at].end]
-            .iter()
+    /// The newest mtime or ctime below `at`, in seconds since the epoch,
+    /// but for the directories in `skip`. A git object counts with its mtime
+    /// alone.
+    pub fn newest(&self, at: usize, skip: &HashSet<PathBuf>) -> i64 {
+        (at..self.nodes[at].end)
+            .filter(|&n| skip.is_empty() || !self.is(n, Kind::Dir) || !skip.contains(&self.path(n)))
+            .map(|n| &self.nodes[n])
             .map(|n| match n.object {
                 true => n.stat.mtime.0,
                 false => n.stat.mtime.0.max(n.stat.ctime.0),

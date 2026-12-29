@@ -1,7 +1,8 @@
 //! The removal of the safe kits: a last check of each one, put's own move,
 //! and with `--purge` the deletion of the entry that move made.
 
-use std::path::Path;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 
 #[cfg(windows)]
 use super::Action;
@@ -39,13 +40,15 @@ pub fn run(prog: &str, args: &Args, judge: &Judge, kits: &mut [Kit]) -> i32 {
 #[cfg(windows)]
 pub fn run(prog: &str, args: &Args, judge: &Judge, kits: &mut [Kit]) -> i32 {
     let mut code = 0;
+    let mut emptied = HashSet::new();
     for kit in kits.iter_mut().filter(|k| k.is_safe()) {
-        if let Err(why) = judge.still_safe(kit) {
+        if let Err(why) = judge.still_safe(kit, &emptied) {
             kit.now.push(why);
             kit.action = Action::Failed("not moved".to_string(), None);
             code = 1;
             continue;
         }
+        emptied.extend(kit.path.parent().map(Path::to_path_buf));
         let mut put = vec!["-r".to_string(), "--plain".to_string()];
         put.push("--in-use=refuse".to_string());
         if args.home_only {
@@ -73,8 +76,13 @@ pub fn run(prog: &str, args: &Args, judge: &Judge, kits: &mut [Kit]) -> i32 {
 impl Judge<'_> {
     /// Whether the live heads and the kit are the ones the verdict is of.
     /// The result is the kit's fingerprint for after the move, and whether
-    /// a remote was asked on the way.
-    fn still_safe(&self, kit: &Kit) -> Result<(String, bool), super::Reason> {
+    /// a remote was asked on the way. This run moved a kit out of each
+    /// directory in `emptied`, so those times say nothing.
+    fn still_safe(
+        &self,
+        kit: &Kit,
+        emptied: &HashSet<PathBuf>,
+    ) -> Result<(String, bool), super::Reason> {
         let changed = |what: String| super::Reason::new("changed", what);
         let mut asked = false;
         for used in &kit.verdict.uses {
@@ -83,9 +91,20 @@ impl Judge<'_> {
             let now = self.checker.remotes.recheck(&remote, used.all.is_some());
             asked |= now.map_err(changed)?;
         }
+        if let Some(marker) = self.marker_above(&kit.path) {
+            return Err(marker);
+        }
         let (Some(base), Some(name)) = (kit.path.parent(), kit.path.file_name()) else {
             return Err(changed("it has no name".to_string()));
         };
+        let entry = kit.path.strip_prefix(self.dir).ok();
+        let entry = entry.and_then(|rel| rel.iter().next());
+        if let Some(entry) = entry.filter(|_| self.whole_entry_age) {
+            let entry = super::Tree::walk(self.dir, entry, self.fence);
+            if let Some(young) = self.young_entry(&entry, emptied) {
+                return Err(young);
+            }
+        }
         let tree = super::Tree::walk(base, name, self.fence);
         if tree.fingerprint(0, Print::Whole) != kit.fingerprint {
             let what = "its files changed since it was checked";
@@ -97,6 +116,7 @@ impl Judge<'_> {
 
 #[cfg(unix)]
 mod unix {
+    use std::collections::HashSet;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
@@ -149,6 +169,7 @@ mod unix {
         }
         let finder = crate::finder_total::snapshot();
         let mut moved = Vec::new();
+        let mut emptied = HashSet::new();
         let mut holders: Option<(Instant, Arc<Snapshot>)> = None;
         let mut code = 0;
         let mut left = safe;
@@ -163,7 +184,7 @@ mod unix {
             }
             left -= 1;
             let mut seen = None;
-            let checked = judge.still_safe(kit).and_then(|(print, asked)| {
+            let checked = judge.still_safe(kit, &emptied).and_then(|(print, asked)| {
                 pause("holders");
                 // A remote may take a minute to answer, so a scan from before
                 // that says nothing about the kit now.
@@ -186,6 +207,7 @@ mod unix {
                     continue;
                 }
             };
+            emptied.extend(kit.path.parent().map(Path::to_path_buf));
             let opts = put::Opts {
                 recursive: true,
                 quiet: true,

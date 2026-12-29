@@ -393,11 +393,13 @@ export extern "rtrash kits" [
     --json  # print the report as JSON
     --depth: int  # how far below DIR a kit may sit (default 3)
     --older-than: string  # refuse a kit changed more recently (default 1h)
+    --whole-entry-age  # take the age from the whole entry of DIR
     --keep-from: path  # paths to leave alone, one per line (repeatable)
     --remote-map: path  # PATH<TAB>URL lines that name remotes (repeatable)
     --remote: string  # a remote for kits that name none (repeatable)
     --target: string  # a branch that confirms work (repeatable)
     --sidecar: string  # one more metadata file a kit may carry (repeatable)
+    --hold-marker: string  # one more file name that holds its directory (repeatable)
     --state-dir: path  # where the verdicts and the run lock live
     --no-cache  # check every kit again
     --trash-dir: string  # with --trash, put into this trash root

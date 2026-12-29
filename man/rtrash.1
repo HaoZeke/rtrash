@@ -3763,10 +3763,12 @@ Nothing is moved unless
 is given.
 A kit is a repository with or without a work tree, a
 .I *.bundle
-file, or a directory of those with only metadata files beside them.
+file that is an entry of
+.IR DIR ,
+or a directory of those with only metadata files beside them.
 The search starts at each entry of
 .IR DIR .
-Below a refused entry it goes on, at most
+Below a refused entry the search goes on, at most
 .B \-\-depth
 levels below
 .IR DIR .
@@ -3876,6 +3878,13 @@ that shares the object by hard link is deleted.
 The default is 1h.
 A bare number is days.
 .TP
+.B \-\-whole\-entry\-age
+Take that age from everything in the entry of
+.I DIR
+that the kit is in, so a change to a file beside the kit counts too.
+That is looked at again before each move, but for the time of a directory that
+this run took another kit from.
+.TP
 .BI \-\-keep\-from =FILE
 Refuse a kit at, below or above a path in
 .IR FILE .
@@ -3908,13 +3917,36 @@ with a slash is matched against the path in the kit.
 Repeatable.
 .IR HEAD.txt ,
 .IR SHA256SUMS ,
+.IR SHA256SUMS.* ,
 .IR BODY.md ,
 .IR RESULT.md ,
-.I MSG.txt
+.IR MSG.txt ,
+.IR PROGRESS.md ,
+.IR LJOS\-NOTES.org ,
+.IR LAND.md ,
+.IR STATUS ,
+.IR BASE.txt ,
+.IR TIP ,
+.IR manifest.toml ,
+.I *.log
 and
-.I manifest.toml
+.I *.log.zst
 need no
 .BR \-\-sidecar .
+.TP
+.BI \-\-hold\-marker =GLOB
+One more name of a file that holds the directory it is in.
+Repeatable.
+.IR KEEP.txt ,
+.IR KEEP.md ,
+.I HOLD.txt
+and
+.I HOLD.md
+always do.
+Case does not matter.
+A kit in, below or around a held directory is refused, whatever
+.B \-\-sidecar
+says.
 .TP
 .BI \-\-state\-dir =PATH
 Where the verdicts, the fetched history and the run lock live.
@@ -4000,6 +4032,10 @@ A repository around the kit tracks files in it, or another one under
 .I DIR
 reads its objects through
 .IR objects/info/alternates .
+.TP
+.B hold\-marker
+A hold marker is in the kit, beside it or in a directory above it up to
+.IR DIR .
 .TP
 .BR young ", " in\-use ", " holder\-check ", " keep\-from ", " keep\-file ", " protected
 The kit changed within

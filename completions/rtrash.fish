@@ -453,11 +453,13 @@ complete -c rtrash -n '__rtrash_seen_subcommand | string match -q kits' -l purge
 complete -c rtrash -n '__rtrash_seen_subcommand | string match -q kits' -l json -d 'print the report as JSON'
 complete -c rtrash -n '__rtrash_seen_subcommand | string match -q kits' -l depth -d 'how far below DIR a kit may sit (default 3)' -r
 complete -c rtrash -n '__rtrash_seen_subcommand | string match -q kits' -l older-than -d 'refuse a kit changed more recently (default 1h)' -r
+complete -c rtrash -n '__rtrash_seen_subcommand | string match -q kits' -l whole-entry-age -d 'take the age from the whole entry of DIR'
 complete -c rtrash -n '__rtrash_seen_subcommand | string match -q kits' -l keep-from -d 'paths to leave alone, one per line' -r
 complete -c rtrash -n '__rtrash_seen_subcommand | string match -q kits' -l remote-map -d 'PATH<TAB>URL lines that name remotes' -r
 complete -c rtrash -n '__rtrash_seen_subcommand | string match -q kits' -l remote -d 'a remote for kits that name none' -r
 complete -c rtrash -n '__rtrash_seen_subcommand | string match -q kits' -l target -d 'a branch that confirms work' -r
 complete -c rtrash -n '__rtrash_seen_subcommand | string match -q kits' -l sidecar -d 'one more metadata file a kit may carry' -r
+complete -c rtrash -n '__rtrash_seen_subcommand | string match -q kits' -l hold-marker -d 'one more file name that holds its directory' -r
 complete -c rtrash -n '__rtrash_seen_subcommand | string match -q kits' -l state-dir -d 'where the verdicts and the run lock live' -r
 complete -c rtrash -n '__rtrash_seen_subcommand | string match -q kits' -l no-cache -d 'check every kit again'
 complete -c rtrash -n '__rtrash_seen_subcommand | string match -q kits' -l trash-dir -d 'with --trash, put into this trash root' -r

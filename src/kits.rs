@@ -1,7 +1,7 @@
 //! `rtrash kits` reports which staged git kits below a directory are
 //! wholly on their live remote. `--trash` removes the safe ones.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -23,14 +23,14 @@ mod state;
 mod walk;
 
 use check::{Checker, Reason, Rules, Verdict};
-use walk::{Blocked, Fence, Print, Stores, Tree};
+use walk::{Blocked, Fence, Kind, Print, Stores, Tree};
 
 const HELP: &str = "\
 Usage: {prog} [OPTION]... DIR
 Report the staged git kits under DIR and whether all of their work is on
-a live remote. A kit is a repository, a *.bundle file, or a directory of
-those with only metadata files beside them. Nothing is moved unless
---trash is given.
+a live remote. A kit is a repository, a *.bundle file directly in DIR, or
+a directory of those with only metadata files beside them. Nothing is
+moved unless --trash is given.
 
 A kit is safe when every ref, stash entry, HEAD and bundle head is on
 the live remote, as git ls-remote lists it in this run. A target branch
@@ -39,9 +39,9 @@ remote-tracking ref or a tag is also confirmed when any live branch or
 tag has that same commit. refs/remotes in the kit is not evidence for
 any other commit. A kit with uncommitted or unknown files is refused,
 and so is one that a process holds, that changed within --older-than,
-or that a keep list names. Holders, age and the keep lists are checked
-on every run. A cached verdict is reused only when the kit's files, the
-remote heads and the options are unchanged.
+or that a keep list names. Holders, age, hold markers and the keep lists
+are checked on every run. A cached verdict is reused only when the kit's
+files, the remote heads and the options are unchanged.
 
   -n, --dry-run          report only (the default)
       --trash            move each safe kit to the trash
@@ -51,6 +51,8 @@ remote heads and the options are unchanged.
       --depth=N          how far below DIR a kit may sit (default 3)
       --older-than=AGE   refuse a kit changed more recently than AGE
                          (default 1h; a bare number is days)
+      --whole-entry-age  take that age from everything in the entry of DIR
+                         that the kit is in
       --keep-from=FILE   paths to leave alone, one per line, absolute or
                          relative to DIR (repeatable)
       --remote-map=FILE  PATH<TAB>URL lines that name the remote of the kits
@@ -60,6 +62,8 @@ remote heads and the options are unchanged.
                          the default branch of the remote, main and develop)
       --sidecar=GLOB     one more metadata file a kit may carry, at most
                          1 MiB (repeatable)
+      --hold-marker=GLOB one more file name that holds the directory it is
+                         in, in any case (repeatable)
       --state-dir=PATH   where the verdicts, the fetched history and the run
                          lock live (default: rtrash/kits in the user's state
                          directory)
@@ -69,10 +73,15 @@ remote heads and the options are unchanged.
       --help             display this help and exit
       --version          output version information and exit
 
-Metadata files that need no --sidecar: HEAD.txt, SHA256SUMS, BODY.md,
-RESULT.md, MSG.txt and manifest.toml. A git format-patch file, also as
-*.mbox.zst, is known when its commits are confirmed and its messages, paths
-and blob ids are theirs. The lines of its hunks are not compared.
+Metadata files that need no --sidecar: HEAD.txt, SHA256SUMS, SHA256SUMS.*,
+BODY.md, RESULT.md, MSG.txt, PROGRESS.md, LJOS-NOTES.org, LAND.md, STATUS,
+BASE.txt, TIP, manifest.toml, *.log and *.log.zst. A git format-patch file,
+also as *.mbox.zst, is known when its commits are confirmed and its
+messages, paths and blob ids are theirs. The lines of its hunks are not
+compared.
+
+A file named KEEP.txt, KEEP.md, HOLD.txt or HOLD.md, in any case, holds the
+directory it is in. A kit in, below or around that directory is refused.
 
 Exit status is 0 when the report is done, also when kits are refused. It is
 1 when DIR or a list cannot be read, another run works on DIR, or a safe
@@ -83,11 +92,23 @@ kit could not be removed, 2 on a usage error, and 130 after Ctrl-C.
 const SIDECARS: &[&str] = &[
     "HEAD.txt",
     "SHA256SUMS",
+    "SHA256SUMS.*",
     "BODY.md",
     "RESULT.md",
     "MSG.txt",
+    "PROGRESS.md",
+    "LJOS-NOTES.org",
+    "LAND.md",
+    "STATUS",
+    "BASE.txt",
+    "TIP",
     "manifest.toml",
+    "*.log",
+    "*.log.zst",
 ];
+
+/// The files that hold the directory they are in, in lower case.
+const MARKERS: &[&str] = &["keep.txt", "keep.md", "hold.txt", "hold.md"];
 
 struct Args {
     dir: PathBuf,
@@ -96,11 +117,14 @@ struct Args {
     json: bool,
     depth: usize,
     older_than: i64,
+    whole_entry_age: bool,
     keep_from: Vec<PathBuf>,
     remote_map: Vec<PathBuf>,
     remotes: Vec<String>,
     targets: Vec<String>,
     sidecars: Vec<String>,
+    /// In lower case.
+    markers: Vec<String>,
     state_dir: Option<PathBuf>,
     no_cache: bool,
     trash_dir: Option<PathBuf>,
@@ -121,11 +145,13 @@ fn parse(prog: &str, args: &[String]) -> Result<Option<Args>, i32> {
         json: false,
         depth: 3,
         older_than: 3600,
+        whole_entry_age: false,
         keep_from: Vec::new(),
         remote_map: Vec::new(),
         remotes: Vec::new(),
         targets: Vec::new(),
         sidecars: SIDECARS.iter().map(|s| s.to_string()).collect(),
+        markers: MARKERS.iter().map(|s| s.to_string()).collect(),
         state_dir: None,
         no_cache: false,
         trash_dir: None,
@@ -151,6 +177,7 @@ fn parse(prog: &str, args: &[String]) -> Result<Option<Args>, i32> {
             "--json" => parsed.json = true,
             "--no-cache" => parsed.no_cache = true,
             "--home-only" => parsed.home_only = true,
+            "--whole-entry-age" => parsed.whole_entry_age = true,
             "--" => dirs.extend(args_left.by_ref()),
             other if !other.starts_with('-') || other == "-" => dirs.push(arg),
             other => {
@@ -166,6 +193,7 @@ fn parse(prog: &str, args: &[String]) -> Result<Option<Args>, i32> {
                     "--remote",
                     "--target",
                     "--sidecar",
+                    "--hold-marker",
                     "--state-dir",
                     "--trash-dir",
                 ];
@@ -193,6 +221,10 @@ fn parse(prog: &str, args: &[String]) -> Result<Option<Args>, i32> {
                         parsed.targets.push(name.to_string());
                     }
                     "--sidecar" => parsed.sidecars.push(value.to_string()),
+                    "--hold-marker" if value.contains('/') => {
+                        return bad("--hold-marker wants a file name or a glob of one");
+                    }
+                    "--hold-marker" => parsed.markers.push(value.to_lowercase()),
                     "--state-dir" => parsed.state_dir = Some(arg_path(value)),
                     _ => parsed.trash_dir = Some(arg_path(value)),
                 }
@@ -311,6 +343,9 @@ struct Judge<'a> {
     holders: Snapshot,
     /// A kit changed after this time is too young.
     cutoff: i64,
+    /// Whether everything in an entry of DIR counts for the age of its kits.
+    whole_entry_age: bool,
+    markers: &'a [String],
     depth: usize,
 }
 
@@ -347,7 +382,10 @@ impl Judge<'_> {
             kit.now.extend(self.enclosing(&tree, at, &opens));
             opens.insert(at, !kit.verdict.stops_git());
             if !kit.is_safe() && depth < self.depth && !tree.is_git_dir(at) {
-                let below = tree.children(at).filter(|&c| tree.nodes[c].name != ".git");
+                // A bundle here is part of what was refused, not a kit.
+                let below = tree
+                    .children(at)
+                    .filter(|&c| tree.nodes[c].name != ".git" && !check::is_bundle(&tree, c));
                 todo.extend(below.map(|c| (c, depth + 1)));
             }
             entry.kits.push(kit);
@@ -367,10 +405,14 @@ impl Judge<'_> {
             None => self.checker.check(tree, at),
         };
         let mut now = self.keeps.reasons(tree, at, &path);
-        let newest = tree.newest(at);
+        now.extend(self.marker_in(tree, at));
+        now.extend(self.marker_above(&path));
+        let newest = tree.newest(at, &HashSet::new());
         if newest > self.cutoff {
             let when = crate::platform::epoch_to_iso_utc(newest);
             now.push(Reason::new("young", format!("changed at {when}")));
+        } else {
+            now.extend(self.young_entry(tree, &HashSet::new()));
         }
         now.extend(holder(&self.holders, &path));
         let lent = borrows
@@ -393,6 +435,62 @@ impl Judge<'_> {
             action: Action::None,
             path,
         }
+    }
+
+    /// Why the age of the whole entry `tree` of DIR keeps the kits in it.
+    /// The directories in `emptied` do not count.
+    fn young_entry(&self, tree: &Tree, emptied: &HashSet<PathBuf>) -> Option<Reason> {
+        if !self.whole_entry_age {
+            return None;
+        }
+        let newest = tree.newest(0, emptied);
+        let name = tree.nodes[0].name.to_string_lossy();
+        let when = crate::platform::epoch_to_iso_utc(newest);
+        (newest > self.cutoff).then(|| Reason::new("young", format!("{name} changed at {when}")))
+    }
+
+    fn is_marker(&self, name: &OsStr) -> bool {
+        let name = name.to_string_lossy().to_lowercase();
+        let mut globs = self.markers.iter();
+        globs.any(|glob| crate::util::fnmatch(glob, &name))
+    }
+
+    /// Why a hold marker at or below `at` keeps it.
+    fn marker_in(&self, tree: &Tree, at: usize) -> Option<Reason> {
+        let file = [Kind::File, Kind::Link, Kind::Special];
+        let git_dirs = || -> Vec<usize> {
+            let all = 0..tree.nodes.len();
+            all.filter(|&n| tree.is_git_dir(n)).collect()
+        };
+        let found = (at..tree.nodes[at].end)
+            .filter(|&n| file.contains(&tree.nodes[n].kind) && self.is_marker(&tree.nodes[n].name))
+            .find(|&n| !check::in_refs(tree, n, &git_dirs()))?;
+        Some(Reason::new("hold-marker", tree.rel(0, found)))
+    }
+
+    /// Why a hold marker beside `path`, or in a directory above it up to
+    /// DIR, keeps it. The names are read anew each time.
+    fn marker_above(&self, path: &Path) -> Option<Reason> {
+        let above = path.ancestors().skip(1);
+        for dir in above.take_while(|d| d.starts_with(self.dir)) {
+            let names = std::fs::read_dir(dir).and_then(|d| {
+                d.map(|e| e.and_then(|e| Ok((e.file_name(), e.file_type()?.is_dir()))))
+                    .collect::<Result<Vec<_>, _>>()
+            });
+            let names = match names {
+                Ok(names) => names,
+                Err(e) => {
+                    let what = format!("{}: {e}", str_from_os_ref(dir.as_os_str()));
+                    return Some(Reason::new("unreadable", what));
+                }
+            };
+            let mut names = names.iter();
+            if let Some((name, _)) = names.find(|(n, is_dir)| !is_dir && self.is_marker(n)) {
+                let place = str_from_os_ref(dir.join(name).as_os_str());
+                return Some(Reason::new("hold-marker", place));
+            }
+        }
+        None
     }
 
     /// Why `at` cannot go on its own: a repository around it tracks it, or
@@ -694,6 +792,8 @@ fn run_inner(prog: &str, args: &Args) -> Result<i32, i32> {
         keeps,
         holders,
         cutoff: crate::util::now_epoch().saturating_sub(args.older_than),
+        whole_entry_age: args.whole_entry_age,
+        markers: &args.markers,
         depth: args.depth,
     };
     let names: Vec<OsString> = std::fs::read_dir(&dir)

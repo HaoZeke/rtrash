@@ -80,9 +80,9 @@ _rtrash_scan_opts=(
 )
 
 _rtrash_kits_opts=(
-  -n --dry-run --trash --purge --json --depth= --older-than= --keep-from=
-  --remote-map= --remote= --target= --sidecar= --state-dir= --no-cache --trash-dir
-  --trash-dir= --home-only --help --version
+  -n --dry-run --trash --purge --json --depth= --older-than= --whole-entry-age
+  --keep-from= --remote-map= --remote= --target= --sidecar= --hold-marker=
+  --state-dir= --no-cache --trash-dir --trash-dir= --home-only --help --version
 )
 
 _rtrash_reap_opts=(

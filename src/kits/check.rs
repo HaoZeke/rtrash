@@ -1218,8 +1218,8 @@ pub fn is_bundle(tree: &Tree, at: usize) -> bool {
     tree.is(at, Kind::File) && name.ends_with(".bundle")
 }
 
-/// Whether `at` is a ref or a ref log, which may be named like a bundle.
-fn in_refs(tree: &Tree, at: usize, git_dirs: &[usize]) -> bool {
+/// Whether `at` is a ref or a ref log, whose name says nothing of its content.
+pub fn in_refs(tree: &Tree, at: usize, git_dirs: &[usize]) -> bool {
     git_dirs.iter().any(|&g| {
         ["refs", "logs"]
             .iter()
