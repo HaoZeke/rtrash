@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 
 use rayon::prelude::*;
 
+use crate::holders::Snapshot;
 use crate::util::{
     arg_path, err_path, err_text, format_bytes, json_escape, plural, str_from_os_ref, term_path,
     term_text,
@@ -306,7 +307,7 @@ struct Judge<'a> {
     fence: &'a Fence,
     cache: state::Cache,
     keeps: Keeps,
-    holders: crate::holders::Snapshot,
+    holders: Snapshot,
     /// A kit changed after this time is too young.
     cutoff: i64,
     depth: usize,
@@ -370,16 +371,7 @@ impl Judge<'_> {
             let when = crate::platform::epoch_to_iso_utc(newest);
             now.push(Reason::new("young", format!("changed at {when}")));
         }
-        let probe = self.holders.probe(&path);
-        if !probe.holds.is_empty() {
-            now.push(Reason::new(
-                "in-use",
-                crate::holders::describe(&probe.holds),
-            ));
-        } else if let Some(gap) = self.holders.gap_of(usize::from(probe.unchecked)) {
-            let root = if as_root() { "" } else { "; root can" };
-            now.push(Reason::new("holder-check", format!("{gap}{root}")));
-        }
+        now.extend(holder(&self.holders, &path));
         let lent = borrows
             .iter()
             .find(|(by, from)| from.starts_with(&path) && !by.starts_with(&path));
@@ -428,6 +420,26 @@ impl Judge<'_> {
         }
         None
     }
+}
+
+/// The processes that hold something in `dir`, and how many could not be
+/// inspected. Every machine has some that a plain user cannot, so they are
+/// counted apart and refuse no kit.
+fn holders_in(dir: &Path) -> (Snapshot, usize) {
+    let mut seen = Snapshot::take_under(&[dir.to_path_buf()]);
+    let hidden = std::mem::take(&mut seen.unreadable);
+    (seen, hidden)
+}
+
+/// Why `path` counts as held: a process holds it, or nobody could look.
+fn holder(seen: &Snapshot, path: &Path) -> Option<Reason> {
+    let probe = seen.probe(path);
+    if !probe.holds.is_empty() {
+        let who = crate::holders::describe(&probe.holds);
+        return Some(Reason::new("in-use", who));
+    }
+    let gap = seen.gap_of(usize::from(probe.unchecked))?;
+    Some(Reason::new("holder-check", gap))
 }
 
 /// Whether there is a repository or a bundle at or below `at`, or a place
@@ -661,6 +673,14 @@ fn run_inner(prog: &str, args: &Args) -> Result<i32, i32> {
         sidecars: args.sidecars.clone(),
     };
     let remotes = remote::Remotes::new(&bin, &state, &args.targets);
+    let (holders, hidden) = holders_in(&dir);
+    if hidden > 0 {
+        let hint = if as_root() { "" } else { "; root can" };
+        eprintln!(
+            "{prog}: note: {} could not be inspected, so a kit that one holds is not refused{hint}",
+            plural(hidden as u64, "process", "processes")
+        );
+    }
     let judge = Judge {
         dir: &dir,
         checker: Checker {
@@ -672,7 +692,7 @@ fn run_inner(prog: &str, args: &Args) -> Result<i32, i32> {
         fence: &fence,
         cache: state::Cache::load(&state, &key, &options, !args.no_cache),
         keeps,
-        holders: crate::holders::Snapshot::take_under(std::slice::from_ref(&dir)),
+        holders,
         cutoff: crate::util::now_epoch().saturating_sub(args.older_than),
         depth: args.depth,
     };
@@ -709,7 +729,7 @@ fn run_inner(prog: &str, args: &Args) -> Result<i32, i32> {
     }
     remotes.tidy();
     if args.json {
-        println!("{}", json(&dir, args, &kits, other));
+        println!("{}", json(&dir, args, &kits, other, hidden));
     } else {
         print_report(&kits, other);
     }
@@ -759,11 +779,12 @@ fn list<T>(items: impl IntoIterator<Item = T>, item: impl Fn(T) -> String) -> St
     format!("[{}]", items.join(","))
 }
 
-fn json(dir: &Path, args: &Args, kits: &[Kit], other: usize) -> String {
+fn json(dir: &Path, args: &Args, kits: &[Kit], other: usize, hidden: usize) -> String {
     let t = totals(kits);
     format!(
-        "{{\"dir\":{},\"dry_run\":{},\"totals\":{{\"kits\":{},\"safe\":{},\"refused\":{},\
-         \"cached\":{},\"trashed\":{},\"purged\":{},\"failed\":{},\"bytes\":{},\
+        "{{\"dir\":{},\"dry_run\":{},\"unreadable\":{hidden},\
+         \"totals\":{{\"kits\":{},\"safe\":{},\"refused\":{},\"cached\":{},\
+         \"trashed\":{},\"purged\":{},\"failed\":{},\"bytes\":{},\
          \"safe_bytes\":{},\"other_entries\":{other}}},\"kits\":{}}}",
         text(&str_from_os_ref(dir.as_os_str())),
         !args.trash,

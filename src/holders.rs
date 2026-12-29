@@ -210,7 +210,7 @@ impl Snapshot {
             return Some("cannot tell which processes hold files on this platform".to_string());
         }
         let mut parts = Vec::new();
-        if self.unreadable > 0 && !test_sees_all() {
+        if self.unreadable > 0 {
             parts.push(format!(
                 "{} could not be inspected",
                 crate::util::plural(self.unreadable as u64, "process", "processes")
@@ -224,12 +224,6 @@ impl Snapshot {
         }
         (!parts.is_empty()).then(|| parts.join(", "))
     }
-}
-
-/// Debug builds only: a test that is not root takes the processes it could
-/// not inspect for ones it did.
-fn test_sees_all() -> bool {
-    cfg!(debug_assertions) && std::env::var_os("RTRASH_TEST_HOLDERS_SEEN").is_some()
 }
 
 /// The path made absolute; Windows keeps it as given, since the Restart

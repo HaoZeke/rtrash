@@ -444,7 +444,7 @@ A kit is safe when each ref, stash entry, `HEAD` and bundle head has its commit,
 
 History is fetched into the state directory (`$XDG_STATE_HOME/rtrash/kits`), never into a kit. A kit that has not changed is not checked again while the heads of its remotes stay where they were. A second run on the same `DIR` exits at once with status 1. `--purge` needs a FreeDesktop trash, so it is refused for the Finder Trash and the Recycle Bin.
 
-Without root, Linux hides the open files of other users' processes, and each kit is then refused with `holder-check`. Run the cleanup job as root on a shared machine.
+A kit that a process uses is refused. A plain user cannot inspect the processes of others, so the run prints how many it could not inspect, once, and does not refuse kits for them. It cannot see that one of those holds a kit; root can. When the scan itself fails, for example because `/proc` cannot be listed, each kit is refused with `holder-check`.
 
 ### `rtrash restore [PATH]` (also `trash-restore`)
 

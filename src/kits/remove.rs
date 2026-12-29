@@ -106,7 +106,7 @@ mod unix {
     use crate::put::{self, InUse, Trashed};
     use crate::trashdir::TrashDir;
 
-    use super::super::{Action, Args, Judge, Kit, Print, Tree};
+    use super::super::{holder, holders_in, Action, Args, Judge, Kit, Print, Tree};
 
     /// Debug builds only: `RTRASH_TEST_KITS_PAUSE=PLACE=FILE` makes FILE when
     /// the run reaches `place` and goes on once it is removed.
@@ -167,10 +167,8 @@ mod unix {
             let recent = holders
                 .take()
                 .filter(|(at, _)| at.elapsed() < Duration::from_secs(2));
-            let (at, seen) = recent.unwrap_or_else(|| {
-                let dir = [judge.dir.to_path_buf()];
-                (Instant::now(), Arc::new(Snapshot::take_under(&dir)))
-            });
+            let (at, seen) =
+                recent.unwrap_or_else(|| (Instant::now(), Arc::new(holders_in(judge.dir).0)));
             holders = Some((at, seen.clone()));
             let print = match judge.still_safe(kit, purged) {
                 Ok(print) => print,
@@ -259,9 +257,8 @@ mod unix {
             .relock()
             .map_err(|why| why.reason(&entry).to_string())?;
         let (payload, record) = (held.payload(), held.record());
-        let users = Snapshot::take_under(std::slice::from_ref(&payload)).under(&payload);
-        if !users.is_empty() {
-            return Err(format!("in use by {}", crate::holders::describe(&users)));
+        if let Some(why) = holder(&holders_in(&payload).0, &payload) {
+            return Err(format!("{}: {}", why.code, why.detail));
         }
         let (Some(base), Some(name)) = (payload.parent(), payload.file_name()) else {
             return Err("its trash entry has no name".to_string());

@@ -121,7 +121,6 @@ impl Stage {
         c.env("XDG_STATE_HOME", self.home.join("state"))
             .env("RTRASH_TEST_KITS_REMOTES", self.root.join("remotes"))
             .env("RTRASH_TEST_STORES", self.root.join("stores"))
-            .env("RTRASH_TEST_HOLDERS_SEEN", "1")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .arg("kits")
             .args(args);
@@ -875,6 +874,54 @@ fn a_held_kit_is_refused() {
     let mut c = stage.command(&args);
     let (_, unsure) = report(c.env("RTRASH_TEST_PARTIAL", "kit"));
     assert_eq!(unsure["kits"][0]["reasons"][0]["code"], "holder-check");
+}
+
+/// A plain user cannot inspect the processes of others, and some always
+/// run. They are counted once and refuse nothing.
+#[test]
+fn a_process_of_another_user_refuses_no_kit() {
+    if !common::have_git() {
+        return;
+    }
+    let stage = Stage::new("others");
+    stage.clone("one");
+    stage.clone("two");
+    let dir = stage.dir.to_str().unwrap();
+    let args = ["--json", "--older-than=0s", "--trash", dir];
+
+    // The processes of this machine: the first one is another user's here.
+    let (out, json) = report(&mut stage.command(&["--json", "--older-than=0s", dir]));
+    assert_eq!(json["totals"]["safe"], 2, "{json:#}");
+    if cfg!(target_os = "linux") && fs::read_dir("/proc/1/fd").is_err() {
+        assert!(json["unreadable"].as_u64().unwrap() > 0);
+        let said = common::stderr_text(&out);
+        assert_eq!(said.matches("could not be inspected").count(), 1, "{said}");
+    }
+
+    if cfg!(target_os = "linux") {
+        // A /proc that cannot be listed says nothing about any kit.
+        let mut c = stage.command(&args);
+        let (_, json) = report(c.env("RTRASH_TEST_PROC", stage.root.join("no-proc")));
+        for kit in json["kits"].as_array().unwrap() {
+            assert_eq!(kit["reasons"][0]["code"], "holder-check");
+            assert_eq!(kit["action"], "none");
+        }
+        // 2 processes that this user may not inspect.
+        for pid in ["4100001", "4100002"] {
+            write(&stage.root.join("proc").join(pid).join("denied"), "");
+        }
+        let mut c = stage.command(&args);
+        let (out, json) = report(c.env("RTRASH_TEST_PROC", stage.root.join("proc")));
+        let said = common::stderr_text(&out);
+        assert!(out.status.success(), "{said}");
+        assert_eq!(json["unreadable"], 2);
+        assert_eq!(json["totals"]["trashed"], 2, "{json:#}");
+        assert_eq!(
+            said.matches("2 processes could not be inspected").count(),
+            1,
+            "{said}"
+        );
+    }
 }
 
 #[test]

@@ -3835,6 +3835,7 @@ is refused for the Finder Trash and the Recycle Bin.
 Print one object with
 .IR dir ,
 .IR dry_run ,
+.IR unreadable ,
 .I totals
 and
 .IR kits .
@@ -3981,7 +3982,7 @@ reads its objects through
 .BR young ", " in\-use ", " holder\-check ", " keep\-from ", " keep\-file ", " protected
 The kit changed within
 .BR \-\-older\-than ,
-a process holds it, not every process could be asked, or a keep list or
+a process holds it, the scan for such a process failed, or a keep list or
 .B protect.paths
 names it.
 .TP
@@ -4000,10 +4001,17 @@ is no repository, a bundle cannot be read, or Git LFS objects are there.
 A read or a git call failed, or the kit or its remote changed before the
 move.
 .PP
-Without root, Linux hides the open files of other users' processes, so
+Without root, the open files of other users' processes cannot be read.
+The run prints once, on stderr, how many processes it could not inspect and
+refuses no kit for them, so a kit that one of those uses can move.
+.B \-\-json
+has the count as
+.IR unreadable .
+When the scan itself fails, for example because
+.I /proc
+cannot be listed,
 .B holder\-check
-refuses every kit while another user has a process whose files are hidden.
-A cleanup job over kits of several users runs as root.
+refuses every kit.
 .PP
 A second run on the same
 .I DIR
