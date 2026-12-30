@@ -3263,19 +3263,20 @@ fn a_verdict_of_an_earlier_check_is_not_used_again() {
     let arg = format!("--state-dir={}", state.display());
     assert_eq!(cached(&stage.kits(&[&arg]), &["kit"]), [false]);
     assert_eq!(cached(&stage.kits(&[&arg]), &["kit"]), [true]);
-    let mut changed = 0;
-    for entry in fs::read_dir(&state).unwrap() {
-        let path = entry.unwrap().path();
-        let text = fs::read(&path).unwrap_or_default();
-        let text = String::from_utf8(text).unwrap_or_default();
-        let rest = text.strip_prefix("rtrash kits ");
-        if let Some((_, rest)) = rest.and_then(|t| t.split_once(' ')) {
-            write(&path, &format!("rtrash kits 3 {rest}"));
-            changed += 1;
+    for version in 3..=4 {
+        let mut changed = 0;
+        for entry in fs::read_dir(&state).unwrap() {
+            let path = entry.unwrap().path();
+            let text = fs::read(&path).unwrap_or_default();
+            let text = String::from_utf8(text).unwrap_or_default();
+            if let Some(rest) = text.strip_prefix("rtrash kits 5 ") {
+                write(&path, &format!("rtrash kits {version} {rest}"));
+                changed += 1;
+            }
         }
+        assert_eq!(changed, 1);
+        let all = stage.kits(&[&arg]);
+        all.assert_safe("kit");
+        assert_eq!(cached(&all, &["kit"]), [false], "{version}");
     }
-    assert_eq!(changed, 1);
-    let all = stage.kits(&[&arg]);
-    all.assert_safe("kit");
-    assert_eq!(cached(&all, &["kit"]), [false]);
 }

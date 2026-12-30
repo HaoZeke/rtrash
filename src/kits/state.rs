@@ -149,7 +149,7 @@ impl Cache {
     /// Read `file`, the verdicts on the entries `names` of `dir`. `options`
     /// is a hash of what else the verdicts depend on.
     pub fn load(file: PathBuf, options: &str, dir: &Path, names: &[OsString], read: bool) -> Cache {
-        let head = format!("rtrash kits 4 {} {options}", env!("CARGO_PKG_VERSION"));
+        let head = format!("rtrash kits 5 {} {options}", env!("CARGO_PKG_VERSION"));
         let mut text = Vec::new();
         let took = crate::util::open_regular_nofollow(&file)
             .and_then(|f| f.take(FILE_CAP as u64).read_to_end(&mut text));
