@@ -2901,3 +2901,170 @@ fn two_git_files_for_one_gitdir_refuse_the_kit() {
     }
     assert_eq!(all.codes("one-more"), ["untracked"]);
 }
+
+/// Give the hub a submodule `sub`, which has a submodule `inner`.
+fn publish_submodules(stage: &Stage) {
+    let add = |to: &Path, name: &str, work: &str| {
+        let hub = stage.bare(name);
+        let seed = stage.root.join(format!("seed-{name}"));
+        fs::create_dir_all(&seed).unwrap();
+        git(&seed, &["init", "-q", "-b", "main"]);
+        commit(&seed, "s.txt", &format!("{name}\n"));
+        let hub = hub.to_str().unwrap().to_string();
+        git(&seed, &["push", "-q", &hub, "HEAD:refs/heads/main"]);
+        let allow = "protocol.file.allow=always";
+        git(to, &["-c", allow, "submodule", "add", "-q", &hub, work]);
+        git(to, &["commit", "-q", "-m", &format!("Add {name}")]);
+        (seed, hub)
+    };
+    let (sub, hub) = add(&stage.seed, "sub", "sub");
+    add(&sub, "inner", "inner");
+    git(&sub, &["push", "-q", &hub, "HEAD:refs/heads/main"]);
+    let work = stage.seed.join("sub");
+    git(&work, &["pull", "-q", &hub, "main"]);
+    git(&stage.seed, &["commit", "-q", "-a", "-m", "Move sub"]);
+    stage.publish("main");
+}
+
+/// Initialize the submodule `sub` of `work`, but not the one inside it.
+fn init_sub(work: &Path) -> PathBuf {
+    let allow = "protocol.file.allow=always";
+    git(work, &["-c", allow, "submodule", "update", "-q", "--init"]);
+    work.join("sub")
+}
+
+#[test]
+fn a_file_in_an_uninitialized_submodule_refuses_the_kit() {
+    if !common::have_git() {
+        return;
+    }
+    let stage = Stage::new("uninit-submodule");
+    publish_submodules(&stage);
+    let sub = |kit: &str| stage.clone(kit).join("sub");
+
+    assert!(sub("empty").is_dir());
+    fs::create_dir_all(sub("empty-dirs").join("a/b")).unwrap();
+    init_sub(&stage.clone("init"));
+    write(&init_sub(&stage.clone("init-new")).join("new.txt"), "x\n");
+
+    write(&sub("file").join("new.txt"), "x\n");
+    write(&sub("deep").join("a/b/new.txt"), "x\n");
+    std::os::unix::fs::symlink("gone", sub("link").join("to")).unwrap();
+    sub("repo");
+    stage.clone("repo/sub/nested");
+    let inner = init_sub(&stage.clone("inner")).join("inner");
+    write(&inner.join("new.txt"), "x\n");
+    link_tree(&stage.clone("tree/repo"), "work");
+    write(&stage.dir.join("tree/work/sub/new.txt"), "x\n");
+    link_tree(&stage.clone("tree-empty/repo"), "work");
+
+    // What only looks like a repository is no submodule either.
+    let odd = sub("git-dir");
+    fs::create_dir(odd.join(".git")).unwrap();
+    write(&odd.join("new.txt"), "x\n");
+    let odd = sub("git-file");
+    write(&odd.join(".git"), "");
+    write(&odd.join("new.txt"), "x\n");
+    let odd = sub("git-gone");
+    write(&odd.join(".git"), "gitdir: ../.git/modules/sub\n");
+    write(&odd.join("new.txt"), "x\n");
+    let odd = sub("bare-like");
+    for name in ["objects", "refs"] {
+        fs::create_dir(odd.join(name)).unwrap();
+    }
+    write(&odd.join("HEAD"), "x\n");
+    write(&odd.join("new.txt"), "x\n");
+
+    let all = stage.kits(&[]);
+    for name in ["empty", "empty-dirs", "init", "tree-empty"] {
+        all.assert_safe(name);
+    }
+    for (name, place) in [
+        ("file", "sub/new.txt in ."),
+        ("deep", "sub/a/b/new.txt in ."),
+        ("link", "sub/to in ."),
+        ("repo", "sub/nested/"),
+        ("inner", "inner/new.txt in sub"),
+        ("tree", "sub/new.txt in work"),
+        ("init-new", "new.txt in sub"),
+    ] {
+        assert_eq!(all.codes(name), ["untracked"], "{name}");
+        assert!(all.detail(name).contains(place), "{}", all.detail(name));
+    }
+    for (name, code) in [
+        ("git-dir", "broken-repository"),
+        ("git-file", "broken-repository"),
+        ("git-gone", "outside-repository"),
+        ("bare-like", "git-error"),
+    ] {
+        all.assert_refused(name, code);
+    }
+}
+
+/// Git finds the directory by the name in the index, and the walk has the
+/// name on the disk.
+#[test]
+fn a_submodule_directory_in_another_case_refuses_the_kit() {
+    if !common::have_git() {
+        return;
+    }
+    let stage = Stage::new("case-submodule");
+    if !stage.root.join("SEED").exists() {
+        common::skip("file names differ by case here; skipping");
+        return;
+    }
+    publish_submodules(&stage);
+    let kit = stage.clone("kit");
+    // A rename straight to the other case does nothing on some file systems.
+    fs::rename(kit.join("sub"), kit.join("moved")).unwrap();
+    fs::rename(kit.join("moved"), kit.join("Sub")).unwrap();
+    write(&kit.join("Sub/new.txt"), "x\n");
+    stage.kits(&[]).assert_refused("kit", "untracked");
+}
+
+#[test]
+fn submodules_with_more_work_trees_are_checked() {
+    if !common::have_git() {
+        return;
+    }
+    let stage = Stage::new("submodule-trees");
+    publish_submodules(&stage);
+    let dir = |name: &str| stage.dir.join(name);
+
+    // Two `.git` files for the repository of one submodule.
+    init_sub(&stage.clone("pair/repo"));
+    write(&dir("pair/a/.git"), "gitdir: ../repo/.git/modules/sub\n");
+    write(&dir("pair/a/new.txt"), "x\n");
+
+    // A copied work tree with a file in its submodule.
+    for name in ["copy", "copy-empty"] {
+        let repo = stage.clone(&format!("{name}/repo"));
+        let to = dir(name).join("a");
+        copy_tree(&repo, &to, "../repo/.git");
+        fs::copy(repo.join(".gitmodules"), to.join(".gitmodules")).unwrap();
+        fs::create_dir(to.join("sub")).unwrap();
+    }
+    write(&dir("copy/a/sub/new.txt"), "x\n");
+
+    // A ref of a linked work tree of a submodule.
+    for name in ["ref", "ref-live"] {
+        let sub = init_sub(&stage.clone(&format!("{name}/repo")));
+        let tree = dir(name).join("tree");
+        let to = tree.to_str().unwrap();
+        git(&sub, &["worktree", "add", "-q", "--detach", to, "HEAD"]);
+        git(&sub, &["update-ref", "refs/worktree/x", "HEAD"]);
+        let lone = lone_commit(&tree);
+        let at = if name == "ref" { &*lone } else { "HEAD" };
+        git(&tree, &["update-ref", "refs/worktree/x", at]);
+    }
+
+    let all = stage.kits(&[]);
+    all.assert_refused("pair", "broken-repository");
+    assert_eq!(all.codes("copy"), ["untracked"]);
+    assert!(all.detail("copy").contains("sub/new.txt in a"));
+    assert_eq!(all.codes("ref"), ["unconfirmed"]);
+    let name = "worktrees/tree/refs/worktree/x";
+    assert!(all.detail("ref").contains(name), "{}", all.detail("ref"));
+    all.assert_safe("copy-empty");
+    all.assert_safe("ref-live");
+}

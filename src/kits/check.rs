@@ -676,6 +676,9 @@ impl Run<'_> {
             return Ok(());
         }
         for (work, git_dir) in &trees_of {
+            if self.stops() {
+                return Ok(());
+            }
             self.work_tree(*work, git_dir, &repo)?;
         }
         if trees_of.is_empty() && tree.child(at, "index").is_some() {
@@ -738,13 +741,34 @@ impl Run<'_> {
                 self.refuse(code, format!("{path} in {place}"));
             }
         }
-        let flags = repo.in_work_tree(&root, &["ls-files", "-v", "-z"])?.text();
-        for line in flags.split('\0').filter(|l| !l.is_empty()) {
-            let (flag, path) = line.split_once(' ').unwrap_or(("", line));
-            let there = || tree.find(&root.join(crate::util::arg_path(path))).is_some();
-            if flag.chars().any(|c| c.is_ascii_lowercase()) || (flag == "S" && there()) {
+        let listed = repo.in_work_tree(&root, &["ls-files", "-s", "-v", "-z"])?;
+        for line in listed.text().split('\0').filter(|l| !l.is_empty()) {
+            let (entry, path) = line.split_once('\t').unwrap_or(("", line));
+            let (flag, mode) = entry.split_once(' ').unwrap_or(("", entry));
+            let full = root.join(crate::util::arg_path(path));
+            let is_lower = flag.chars().any(|c| c.is_ascii_lowercase());
+            if is_lower || (flag == "S" && tree.find(&full).is_some()) {
                 let what = format!("git status skips {path}");
                 self.refuse("hidden-changes", what);
+            }
+            // Git status leaves out what is in a submodule with no repository.
+            if !mode.starts_with("160000 ") {
+                continue;
+            }
+            if self.stops() {
+                return Ok(());
+            }
+            let file = match tree.find(&full) {
+                Some(sub) if self.is_repository(sub) => None,
+                Some(sub) => (sub..tree.nodes[sub].end)
+                    .find(|&n| !tree.is(n, Kind::Dir))
+                    .map(|n| tree.rel(work, n)),
+                // The disk can have the name in another case or Unicode form.
+                None => (!crate::util::is_gone(&full)).then(|| path.to_string()),
+            };
+            if let Some(file) = file {
+                let place = tree.rel(self.top, work);
+                self.refuse("untracked", format!("{file} in {place}"));
             }
         }
         Ok(())
