@@ -771,14 +771,25 @@ impl Run<'_> {
                 ask: format!("worktrees/{name}/HEAD"),
                 any: false,
             });
-            let own = tree.child(x, "refs");
-            if own.is_some_and(|r| (r..tree.nodes[r].end).any(|n| tree.is(n, Kind::File))) {
-                let there = Repo::open(self.c.bin, &tree.path(x))?;
-                for item in refs(&there)? {
-                    if !items.iter().any(|i| i.name == item.name) {
-                        items.push(item);
-                    }
+            let has_files = |dir| {
+                let dir = tree.child(x, dir);
+                dir.is_some_and(|d| (d..tree.nodes[d].end).any(|n| tree.is(n, Kind::File)))
+            };
+            if !has_files("refs") && !has_files("reftable") {
+                continue;
+            }
+            let there = Repo::open(self.c.bin, &tree.path(x))?;
+            for mut item in refs(&there)? {
+                let of_name = || items.iter().filter(|i| i.name == item.name);
+                if of_name().any(|i| i.ask == item.ask) {
+                    continue;
                 }
+                // Each work tree has its own `refs/worktree`, `refs/bisect` and
+                // `refs/rewritten`.
+                if of_name().next().is_some() {
+                    item.name = format!("worktrees/{name}/{}", item.name);
+                }
+                items.push(item);
             }
         }
         if let Some(tip) = items.iter().find(|i| i.name == STASH) {

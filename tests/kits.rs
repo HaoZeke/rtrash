@@ -111,6 +111,15 @@ impl Stage {
         to
     }
 
+    /// The same with its refs in a reftable, when git has that format.
+    fn reftable_clone(&self, name: &str) -> Option<PathBuf> {
+        let to = self.dir.join(name);
+        let mut c = Command::new("git");
+        c.args(["clone", "-q", "--ref-format=reftable"]);
+        let out = c.arg(&self.hub).arg(&to).output().unwrap();
+        out.status.success().then_some(to)
+    }
+
     fn command(&self, args: &[&str]) -> Command {
         let mut c = common::rtrash(&self.home);
         for (key, _) in std::env::vars_os() {
@@ -483,13 +492,7 @@ fn the_base_of_a_stash_is_checked_in_a_reftable_repository() {
         return;
     }
     let stage = Stage::new("stash-reftable");
-    let clone = |name: &str| {
-        let to = stage.dir.join(name);
-        let mut c = Command::new("git");
-        c.args(["clone", "-q", "--ref-format=reftable"]);
-        let out = c.arg(&stage.hub).arg(&to).output().unwrap();
-        out.status.success().then_some(to)
-    };
+    let clone = |name: &str| stage.reftable_clone(name);
     let (Some(log), Some(none), Some(_)) = (clone("log"), clone("none"), clone("clean")) else {
         common::skip("git has no reftable here; skipping");
         return;
@@ -2740,4 +2743,95 @@ fn bad_command_lines_and_directories() {
     fs::set_permissions(&state, fs::Permissions::from_mode(0o777)).unwrap();
     let arg = format!("--state-dir={}", state.display());
     assert_eq!(stage.json(&[&arg]).0.status.code(), Some(1));
+}
+
+/// Add a linked work tree of `repo` beside it, at the live tip.
+fn link_tree(repo: &Path, name: &str) -> PathBuf {
+    let to = repo.parent().unwrap().join(name);
+    let to_text = to.to_str().unwrap();
+    git(
+        repo,
+        &["worktree", "add", "-q", "--detach", to_text, "main"],
+    );
+    to
+}
+
+/// A commit on no branch and on no remote, that `work` does not have checked
+/// out.
+fn lone_commit(work: &Path) -> String {
+    let tree = git(work, &["hash-object", "-w", "-t", "tree", "/dev/null"]);
+    git(work, &["commit-tree", "-m", "Only here", &tree])
+}
+
+/// Kits below `kind` in which a ref of a linked work tree has the name of
+/// another ref: with a commit that only that ref names, and with a live one.
+fn share_ref_names(stage: &Stage, kind: &str, clone: &dyn Fn(&str) -> PathBuf) {
+    for (n, of) in ["worktree", "bisect", "rewritten"].iter().enumerate() {
+        let name = format!("refs/{of}/x");
+        let repo = clone(&format!("{kind}-{n}/repo"));
+        let tree = link_tree(&repo, "tree");
+        git(&repo, &["update-ref", &name, "main"]);
+        git(&tree, &["update-ref", &name, &lone_commit(&tree)]);
+        git(&repo, &["pack-refs", "--all"]);
+    }
+    let repo = clone(&format!("{kind}-two/repo"));
+    let (one, two) = (link_tree(&repo, "one"), link_tree(&repo, "two"));
+    git(&one, &["update-ref", "refs/worktree/x", "main"]);
+    git(&two, &["update-ref", "refs/worktree/x", &lone_commit(&two)]);
+    let repo = clone(&format!("{kind}-only/repo"));
+    let tree = link_tree(&repo, "tree");
+    git(
+        &tree,
+        &["update-ref", "refs/worktree/x", &lone_commit(&tree)],
+    );
+    let repo = clone(&format!("{kind}-live/repo"));
+    let (one, two) = (link_tree(&repo, "one"), link_tree(&repo, "two"));
+    git(&repo, &["update-ref", "refs/worktree/x", "main"]);
+    git(&one, &["update-ref", "refs/worktree/x", "main"]);
+    git(&two, &["update-ref", "refs/worktree/x", "main~1"]);
+
+    let all = stage.kits(&[]);
+    for (kit, name) in [
+        ("0", "worktrees/tree/refs/worktree/x"),
+        ("1", "worktrees/tree/refs/bisect/x"),
+        ("2", "worktrees/tree/refs/rewritten/x"),
+        ("two", "worktrees/two/refs/worktree/x"),
+        ("only", "refs/worktree/x"),
+    ] {
+        let kit = format!("{kind}-{kit}");
+        assert_eq!(all.codes(&kit), ["unconfirmed"], "{kit}");
+        assert!(all.detail(&kit).contains(name), "{}", all.detail(&kit));
+    }
+    let live = format!("{kind}-live");
+    all.assert_safe(&live);
+    let own = "worktrees/two/refs/worktree/x";
+    assert_eq!(all.evidence(&live, own), ("exact", "main"));
+}
+
+#[test]
+fn a_linked_worktree_ref_with_a_shared_name_is_checked() {
+    if !common::have_git() {
+        return;
+    }
+    let stage = Stage::new("worktree-refs");
+    share_ref_names(&stage, "files", &|name| stage.clone(name));
+}
+
+#[test]
+fn a_linked_worktree_ref_in_a_reftable_is_checked() {
+    if !common::have_git() {
+        return;
+    }
+    let stage = Stage::new("worktree-reftable");
+    if stage.reftable_clone("plain").is_none() {
+        common::skip("git has no reftable here; skipping");
+        return;
+    }
+    let clone = |name: &str| stage.reftable_clone(name).unwrap();
+    share_ref_names(&stage, "reftable", &clone);
+    // Git reads the reftable without the `refs/heads` file that it writes.
+    let refs = "reftable-only/repo/.git/worktrees/tree/refs";
+    fs::remove_dir_all(stage.dir.join(refs)).unwrap();
+    let all = stage.kits(&[]);
+    assert_eq!(all.codes("reftable-only"), ["unconfirmed"]);
 }
