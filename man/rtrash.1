@@ -3963,7 +3963,21 @@ Without it, a verdict is used again while the kit's files, the heads of its
 remotes, its lines of
 .B \-\-remote\-map
 and the options are the same.
-The remotes, holders, age and keep lists are checked on every run.
+The remotes, holders, age, hold markers and keep lists are checked on every
+run.
+The verdicts are written about every 5 seconds and at the end, so a run that
+is stopped or killed keeps them for the next one.
+.TP
+.BI \-\-time\-budget =DURATION
+Start no new check after this long, such as 90s, 30m or 2h.
+A check that is under way ends first.
+When an entry of
+.I DIR
+is left, nothing is moved, the exit status is 3, and the count is on stderr
+and in the totals as
+.IR not_reached .
+The next run starts with the entries that have no verdict yet.
+Once every entry is checked, the budget does not cut the moves short.
 .TP
 .BI \-\-trash\-dir =PATH
 With
@@ -4083,8 +4097,9 @@ It is 1 when
 .I DIR
 or a list cannot be read, another run works on
 .IR DIR ,
-or a safe kit could not be removed, 2 on a usage error, and 130 after
-Ctrl\-C.
+or a safe kit could not be removed, 2 on a usage error, 3 when
+.B \-\-time\-budget
+ended the run before every entry was checked, and 130 after Ctrl\-C.
 .SS reap
 .B rtrash reap
 [\fIOPTION\fR]... [\fIDIR\fR]...

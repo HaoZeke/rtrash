@@ -8,7 +8,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
@@ -1831,6 +1831,108 @@ fn go_on(stage: &Stage, (run, mark): (Child, PathBuf)) -> (Output, Report) {
     let json = serde_json::from_slice(&out.stdout).unwrap();
     let dir = stage.dir.clone();
     (out, Report { dir, json })
+}
+
+/// Whether each of `names` had a verdict from an earlier run.
+fn cached(all: &Report, names: &[&str]) -> Vec<bool> {
+    let cached = |name: &&str| all.find(name).is_some_and(|k| k["cached"] == true);
+    names.iter().map(cached).collect()
+}
+
+/// A run in one thread that stops each time it has saved a verdict.
+fn saving(stage: &Stage, args: &[&str]) -> (Child, PathBuf) {
+    let mark = stage.root.join("pause-saved");
+    let mut all = vec!["--json", "--older-than=0s"];
+    all.extend(args);
+    all.push(stage.dir.to_str().unwrap());
+    let mut run = stage
+        .command(&all)
+        .env("RAYON_NUM_THREADS", "1")
+        .env(
+            "RTRASH_TEST_KITS_PAUSE",
+            format!("saved={}", mark.display()),
+        )
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for(&mark, &mut run);
+    (run, mark)
+}
+
+#[test]
+fn a_run_that_is_killed_or_stopped_keeps_its_verdicts() {
+    if !common::have_git() {
+        return;
+    }
+    let stage = Stage::new("killed");
+    let names = ["a", "b", "c"];
+    for name in names {
+        stage.clone(name);
+    }
+    let (mut run, mark) = saving(&stage, &[]);
+    run.kill().unwrap();
+    run.wait().unwrap();
+    fs::remove_file(&mark).unwrap();
+    // The next run starts with the entries that have no verdict.
+    let (run, mark) = saving(&stage, &[]);
+    let pid = run.id().to_string();
+    assert!(Command::new("kill")
+        .args(["-INT", &pid])
+        .status()
+        .unwrap()
+        .success());
+    // The run takes the signal while it waits for the file to go.
+    std::thread::sleep(Duration::from_millis(200));
+    fs::remove_file(&mark).unwrap();
+    let out = run.wait_with_output().unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(130),
+        "{}",
+        common::stderr_text(&out)
+    );
+    let all = stage.kits(&[]);
+    assert_eq!(cached(&all, &names), [true, true, false]);
+    assert_eq!(cached(&stage.kits(&[]), &names), [true; 3]);
+}
+
+#[test]
+fn a_run_past_its_time_budget_moves_nothing_and_the_next_goes_on() {
+    if !common::have_git() {
+        return;
+    }
+    let stage = Stage::new("budget");
+    let names = ["a", "b", "c"];
+    for name in names {
+        stage.clone(name);
+    }
+    let run = saving(&stage, &["--time-budget=10s", "--trash"]);
+    let budget = Instant::now() + Duration::from_secs(10);
+    while Instant::now() <= budget {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let (out, all) = go_on(&stage, run);
+    let err = common::stderr_text(&out);
+    assert_eq!(out.status.code(), Some(3), "{err}");
+    assert!(err.contains("2 entries not reached"), "{err}");
+    assert_eq!(all.json["totals"]["not_reached"], 2);
+    assert_eq!(all.json["totals"]["kits"], 1);
+    assert_eq!(all.json["totals"]["other_entries"], 0);
+    all.assert_safe("a");
+    assert!(names.iter().all(|name| stage.dir.join(name).is_dir()));
+    let all = stage.kits(&["--time-budget=10m"]);
+    assert_eq!(cached(&all, &names), [true, false, false]);
+    assert_eq!(all.json["totals"]["not_reached"], 0);
+    // A run that reaches nothing drops no verdict.
+    let (out, json) = stage.json(&["--time-budget=0s"]);
+    assert_eq!(out.status.code(), Some(3));
+    assert_eq!(json["totals"]["not_reached"], 3);
+    assert_eq!(cached(&stage.kits(&[]), &names), [true; 3]);
+    for bad in ["30", "x", "5q"] {
+        let (out, _) = stage.json(&[&format!("--time-budget={bad}")]);
+        assert_eq!(out.status.code(), Some(2), "{bad}");
+    }
 }
 
 #[test]

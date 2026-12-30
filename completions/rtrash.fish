@@ -462,6 +462,7 @@ complete -c rtrash -n '__rtrash_seen_subcommand | string match -q kits' -l sidec
 complete -c rtrash -n '__rtrash_seen_subcommand | string match -q kits' -l hold-marker -d 'one more file name that holds its directory' -r
 complete -c rtrash -n '__rtrash_seen_subcommand | string match -q kits' -l state-dir -d 'where the verdicts and the run lock live' -r
 complete -c rtrash -n '__rtrash_seen_subcommand | string match -q kits' -l no-cache -d 'check every kit again'
+complete -c rtrash -n '__rtrash_seen_subcommand | string match -q kits' -l time-budget -d 'start no new check after this long' -r
 complete -c rtrash -n '__rtrash_seen_subcommand | string match -q kits' -l trash-dir -d 'with --trash, put into this trash root' -r
 complete -c rtrash -n '__rtrash_seen_subcommand | string match -q kits' -l home-only -d 'with --trash, use the home trash'
 

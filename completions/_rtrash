@@ -120,6 +120,7 @@ kits_opts=(
   '*--hold-marker=[one more file name that holds its directory]:glob:'
   '--state-dir=[where the verdicts and the run lock live]:dir:_files -/'
   '--no-cache[check every kit again]'
+  '--time-budget=[start no new check after this long]:duration:'
   '--trash-dir=[with --trash, put into this trash root]:dir:_files -/'
   '--home-only[with --trash, use the home trash]'
   '(- *)'--help'[display help and exit]'

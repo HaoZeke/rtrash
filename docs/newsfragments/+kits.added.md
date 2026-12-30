@@ -5,3 +5,4 @@ A `KEEP.txt`, `KEEP.md`, `HOLD.txt` or `HOLD.md` file, or one that `--hold-marke
 It moves nothing unless `--trash` is given, and `--purge` deletes only the trash entries that the run made.
 `--json` prints the reasons and the evidence for each kit.
 The verdict of a kit that did not change is kept while its map lines, the remote heads and the options stay the same.
+Verdicts are saved during the run, and `--time-budget` ends a long run with status 3 for the next one to go on.

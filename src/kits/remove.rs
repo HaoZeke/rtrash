@@ -125,32 +125,8 @@ mod unix {
     use crate::put::{self, InUse, Trashed};
     use crate::trashdir::TrashDir;
 
+    use super::super::pause::pause;
     use super::super::{holder, holders_in, Action, Args, Judge, Kit, Print, Tree};
-
-    /// Debug builds only: `RTRASH_TEST_KITS_PAUSE=PLACE=FILE` makes FILE when
-    /// the run reaches `place` and goes on once it is removed.
-    fn pause(place: &str) {
-        if !cfg!(debug_assertions) {
-            return;
-        }
-        let Ok(v) = std::env::var("RTRASH_TEST_KITS_PAUSE") else {
-            return;
-        };
-        let Some((at, file)) = v.split_once('=') else {
-            return;
-        };
-        if at != place {
-            return;
-        }
-        let file = Path::new(file);
-        let _ = crate::file_replace::write_own(file, b"");
-        for _ in 0..3000 {
-            if crate::util::is_gone(file) {
-                return;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-    }
 
     pub fn run(prog: &str, args: &Args, judge: &Judge, kits: &mut [Kit]) -> i32 {
         let safe = kits.iter().filter(|k| k.is_safe()).count();

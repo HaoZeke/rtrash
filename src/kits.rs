@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use rayon::prelude::*;
 
@@ -17,6 +18,7 @@ use crate::util::{
 mod check;
 mod git;
 mod mbox;
+mod pause;
 mod remote;
 mod remove;
 mod state;
@@ -70,6 +72,10 @@ unchanged.
                          lock live (default: rtrash/kits in the user's state
                          directory)
       --no-cache         check every kit again
+      --time-budget=DURATION
+                         start no new check after this long (90s, 30m, 2h).
+                         When an entry is left, keep the verdicts and move
+                         nothing
       --trash-dir=PATH   with --trash, put into this trash root
       --home-only        with --trash, use the home trash
       --help             display this help and exit
@@ -87,7 +93,9 @@ directory it is in. A kit in, below or around that directory is refused.
 
 Exit status is 0 when the report is done, also when kits are refused. It is
 1 when DIR or a list cannot be read, another run works on DIR, or a safe
-kit could not be removed, 2 on a usage error, and 130 after Ctrl-C.
+kit could not be removed, 2 on a usage error, 3 when the time budget ended
+the run before every entry was checked, and 130 after Ctrl-C. A run that
+ends early keeps its verdicts, and the next one goes on from them.
 ";
 
 /// The metadata files a kit may carry.
@@ -129,6 +137,7 @@ struct Args {
     markers: Vec<String>,
     state_dir: Option<PathBuf>,
     no_cache: bool,
+    time_budget: Option<Duration>,
     trash_dir: Option<PathBuf>,
     home_only: bool,
 }
@@ -156,6 +165,7 @@ fn parse(prog: &str, args: &[String]) -> Result<Option<Args>, i32> {
         markers: MARKERS.iter().map(|s| s.to_string()).collect(),
         state_dir: None,
         no_cache: false,
+        time_budget: None,
         trash_dir: None,
         home_only: false,
     };
@@ -197,6 +207,7 @@ fn parse(prog: &str, args: &[String]) -> Result<Option<Args>, i32> {
                     "--sidecar",
                     "--hold-marker",
                     "--state-dir",
+                    "--time-budget",
                     "--trash-dir",
                 ];
                 if !known.contains(&name) {
@@ -227,6 +238,17 @@ fn parse(prog: &str, args: &[String]) -> Result<Option<Args>, i32> {
                         return bad("--hold-marker wants a file name or a glob of one");
                     }
                     "--hold-marker" => parsed.markers.push(value.to_lowercase()),
+                    "--time-budget" => {
+                        // A bare number is days for an age, and a guess here.
+                        let unit = value.contains(|c: char| c.is_ascii_alphabetic());
+                        let secs = crate::filters::parse_age_secs(value).ok();
+                        match secs.and_then(|s| u64::try_from(s).ok()).filter(|_| unit) {
+                            Some(secs) => parsed.time_budget = Some(Duration::from_secs(secs)),
+                            None => {
+                                return bad("--time-budget wants a duration such as 90s or 30m")
+                            }
+                        }
+                    }
                     "--state-dir" => parsed.state_dir = Some(arg_path(value)),
                     _ => parsed.trash_dir = Some(arg_path(value)),
                 }
@@ -276,8 +298,6 @@ struct Kit {
     bytes: u64,
     newest: i64,
     fingerprint: String,
-    /// What the verdict rests on beside the remotes and the options.
-    rests_on: String,
     verdict: Verdict,
     /// Why this run refuses it, for what no cache holds.
     now: Vec<Reason>,
@@ -351,6 +371,8 @@ struct Judge<'a> {
     whole_entry_age: bool,
     markers: &'a [String],
     depth: usize,
+    /// No check starts after this.
+    deadline: Option<Instant>,
 }
 
 /// An objects directory and another one it borrows from.
@@ -361,22 +383,29 @@ struct Entry {
     name: OsString,
     kits: Vec<Kit>,
     borrows: Vec<Borrow>,
+    /// The run ended before all in it was judged.
+    cut: bool,
 }
 
 impl Judge<'_> {
     /// Judge the entry `name` of DIR, and what it holds when it is refused.
     fn entry(&self, name: &OsStr, borrows: &[Borrow]) -> Entry {
-        let tree = Tree::walk(self.dir, name, self.fence);
         let mut entry = Entry {
             name: name.to_owned(),
-            kits: Vec::new(),
-            borrows: self.checker.borrowed(&tree),
+            cut: self.ends(),
+            ..Entry::default()
         };
+        if entry.cut {
+            return entry;
+        }
+        let tree = Tree::walk(self.dir, name, self.fence);
+        entry.borrows = self.checker.borrowed(&tree);
         // Whether git may run in the work tree of each kit judged so far.
         let mut opens: HashMap<usize, bool> = HashMap::new();
         let mut todo = vec![(0, 1)];
         while let Some((at, depth)) = todo.pop() {
-            if stopped() {
+            if self.ends() {
+                entry.cut = true;
                 break;
             }
             if !holds_work(&tree, at) {
@@ -394,7 +423,15 @@ impl Judge<'_> {
             }
             entry.kits.push(kit);
         }
+        if !entry.cut && !stopped() {
+            self.cache.finish(name);
+        }
         entry
+    }
+
+    /// Whether no further check may start.
+    fn ends(&self) -> bool {
+        stopped() || self.deadline.is_some_and(|d| Instant::now() >= d)
     }
 
     fn kit(&self, tree: &Tree, at: usize, borrows: &[Borrow]) -> Kit {
@@ -402,14 +439,14 @@ impl Judge<'_> {
         let fingerprint = tree.fingerprint(at, Print::Whole);
         let mapped = self.checker.rules.mapped_in(&path);
         let rests_on = hash_text(&format!("{fingerprint} {mapped:?}"));
-        let kept = self
-            .cache
-            .get(&str_from_os_ref(path.as_os_str()), &rests_on);
-        let kept = kept.filter(|v| self.checker.still_holds(tree, at, v));
-        let verdict = match kept {
-            Some(v) => v.clone(),
-            None => self.checker.check(tree, at),
-        };
+        let name = str_from_os_ref(path.as_os_str());
+        let kept = self.cache.get(&name, &rests_on);
+        let kept = kept.filter(|(v, _)| self.checker.still_holds(tree, at, v));
+        let (verdict, cached) = kept.unwrap_or_else(|| (self.checker.check(tree, at), false));
+        // Ctrl-C makes the git runs of a check fail.
+        if !verdict.passing && !stopped() {
+            self.cache.note(name, rests_on, &verdict);
+        }
         let mut now = self.keeps.reasons(tree, at, &path);
         now.extend(self.marker_in(tree, at));
         now.extend(self.marker_above(&path));
@@ -435,8 +472,7 @@ impl Judge<'_> {
             bytes: tree.bytes(at),
             newest,
             fingerprint,
-            rests_on,
-            cached: kept.is_some(),
+            cached,
             verdict,
             now,
             action: Action::None,
@@ -737,6 +773,9 @@ pub fn run(prog: &str, args: &[String]) -> i32 {
 }
 
 fn run_inner(prog: &str, args: &Args) -> Result<i32, i32> {
+    let deadline = args
+        .time_budget
+        .and_then(|budget| Instant::now().checked_add(budget));
     let stores = Stores::new();
     let typed = walk::lexical(&args.dir).map_err(|e| {
         eprintln!("{prog}: {}: {e}", err_path(&args.dir));
@@ -768,6 +807,9 @@ fn run_inner(prog: &str, args: &Args) -> Result<i32, i32> {
         eprintln!("{prog}: cannot read {}: {e}", err_path(&dir));
         1
     };
+    let mut names: Vec<OsString> = std::fs::read_dir(&dir)
+        .and_then(|d| d.map(|e| e.map(|e| e.file_name())).collect())
+        .map_err(unread)?;
     let fence = fence(&dir, args, stores).map_err(unread)?;
     let options = options_key(args);
     let rules = Rules {
@@ -793,18 +835,26 @@ fn run_inner(prog: &str, args: &Args) -> Result<i32, i32> {
             rules: &rules,
         },
         fence: &fence,
-        cache: state::Cache::load(&state, &key, &options, !args.no_cache),
+        cache: state::Cache::load(
+            state.join(format!("verdicts-{key}")),
+            &options,
+            &dir,
+            &names,
+            !args.no_cache,
+        ),
         keeps,
         holders,
         cutoff: crate::util::now_epoch().saturating_sub(args.older_than),
         whole_entry_age: args.whole_entry_age,
         markers: &args.markers,
         depth: args.depth,
+        deadline,
     };
-    let names: Vec<OsString> = std::fs::read_dir(&dir)
-        .and_then(|d| d.map(|e| e.map(|e| e.file_name())).collect())
-        .map_err(unread)?;
-    let mut entries: Vec<Entry> = names.par_iter().map(|n| judge.entry(n, &[])).collect();
+    // A run that is cut again and again must still reach every entry, so
+    // those without a verdict come first, in the order par_bridge keeps.
+    names.sort_by_cached_key(|name| (judge.cache.knows(name), name.clone()));
+    let names = names.into_iter().par_bridge();
+    let mut entries: Vec<Entry> = names.map(|n| judge.entry(&n, &[])).collect();
     let borrows: Vec<Borrow> = entries.iter().flat_map(|e| e.borrows.clone()).collect();
     if !borrows.is_empty() {
         let lends = |e: &Entry| {
@@ -814,29 +864,36 @@ fn run_inner(prog: &str, args: &Args) -> Result<i32, i32> {
         let again = entries.par_iter_mut().filter(|e| lends(e));
         again.for_each(|e| *e = judge.entry(&e.name, &borrows));
     }
+    if let Err(e) = judge.cache.save() {
+        eprintln!("{prog}: warning: the verdicts were not kept: {e}");
+    }
     if stopped() {
         eprintln!("{prog}: stopped by Ctrl-C; nothing was moved");
         return Err(130);
     }
-    let other = entries.iter().filter(|e| e.kits.is_empty()).count();
+    let missed = entries.iter().filter(|e| e.cut).count();
+    let other = entries
+        .iter()
+        .filter(|e| e.kits.is_empty() && !e.cut)
+        .count();
     let mut kits: Vec<Kit> = entries.into_iter().flat_map(|e| e.kits).collect();
     kits.sort_by(|a, b| a.path.cmp(&b.path));
-    let lasting = kits.iter().filter(|k| !k.verdict.passing).map(|k| {
-        let path = str_from_os_ref(k.path.as_os_str());
-        (path, k.rests_on.as_str(), &k.verdict)
-    });
-    if let Err(e) = judge.cache.store(lasting) {
-        eprintln!("{prog}: warning: the verdicts were not kept: {e}");
-    }
     let mut code = 0;
-    if args.trash {
+    if missed > 0 {
+        let entries = plural(missed as u64, "entry", "entries");
+        eprintln!(
+            "{prog}: the time budget ran out with {entries} not reached; nothing was moved, \
+             and the next run goes on from here"
+        );
+        code = 3;
+    } else if args.trash {
         code = remove::run(prog, args, &judge, &mut kits);
     }
     remotes.tidy();
     if args.json {
-        println!("{}", json(&dir, args, &kits, other, hidden));
+        println!("{}", json(&dir, args, &kits, (other, missed), hidden));
     } else {
-        print_report(&kits, other);
+        print_report(&kits, other, missed);
     }
     Ok(code)
 }
@@ -884,13 +941,19 @@ fn list<T>(items: impl IntoIterator<Item = T>, item: impl Fn(T) -> String) -> St
     format!("[{}]", items.join(","))
 }
 
-fn json(dir: &Path, args: &Args, kits: &[Kit], other: usize, hidden: usize) -> String {
+fn json(
+    dir: &Path,
+    args: &Args,
+    kits: &[Kit],
+    (other, missed): (usize, usize),
+    hidden: usize,
+) -> String {
     let t = totals(kits);
     format!(
         "{{\"dir\":{},\"dry_run\":{},\"unreadable\":{hidden},\
          \"totals\":{{\"kits\":{},\"safe\":{},\"refused\":{},\"cached\":{},\
          \"trashed\":{},\"purged\":{},\"failed\":{},\"bytes\":{},\
-         \"safe_bytes\":{},\"other_entries\":{other}}},\"kits\":{}}}",
+         \"safe_bytes\":{},\"other_entries\":{other},\"not_reached\":{missed}}},\"kits\":{}}}",
         text(&str_from_os_ref(dir.as_os_str())),
         !args.trash,
         kits.len(),
@@ -960,7 +1023,7 @@ fn kit_json(kit: &Kit) -> String {
 /// The most reasons a line of the text report gives.
 const SHOWN: usize = 3;
 
-fn print_report(kits: &[Kit], other: usize) {
+fn print_report(kits: &[Kit], other: usize, missed: usize) {
     for kit in kits {
         let word = match kit.action {
             Action::None if kit.is_safe() => "safe",
@@ -1007,6 +1070,10 @@ fn print_report(kits: &[Kit], other: usize) {
     if other > 0 {
         let entries = plural(other as u64, "other entry", "other entries");
         line.push_str(&format!("; {entries} without git work"));
+    }
+    if missed > 0 {
+        let entries = plural(missed as u64, "entry", "entries");
+        line.push_str(&format!("; {entries} not reached"));
     }
     println!("{line}");
 }

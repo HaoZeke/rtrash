@@ -1,8 +1,11 @@
 //! The state directory: the run lock and the verdicts of the last run.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use super::check::{Evidence, Reason, Use, Verdict};
 use super::remote::Match;
@@ -87,47 +90,124 @@ impl Lock {
 /// The most the verdict file of one DIR may take.
 const FILE_CAP: usize = 64 << 20;
 
+/// How often the file is written while a run goes on, and how much longer
+/// than one write the wait for the next is.
+const SAVE_GAP: Duration = Duration::from_secs(5);
+const SAVE_SHARE: u32 = 20;
+
 /// The verdicts of one DIR: a line for each kit, reason, ref and remote.
-/// Only the kits of the last run are kept, so the file stays bounded.
+/// Only the entries that DIR has now are kept, so the file stays bounded.
 pub struct Cache {
     file: PathBuf,
     head: String,
-    kept: HashMap<String, (String, Verdict)>,
+    /// The verdicts of earlier runs, and whether this one may use them.
+    kept: HashMap<String, Kept>,
+    read: bool,
+    now: Mutex<Now>,
+}
+
+struct Kept {
+    /// The entry of DIR that the kit is in.
+    entry: OsString,
+    of: String,
+    verdict: Verdict,
+}
+
+/// What this run has judged.
+struct Now {
+    made: BTreeMap<String, (String, Verdict)>,
+    /// The entries whose earlier verdicts are replaced.
+    finished: HashSet<OsString>,
+    next_save: Instant,
 }
 
 impl Cache {
-    /// `options` is a hash of what else the verdicts depend on.
-    pub fn load(state: &Path, key: &str, options: &str, read: bool) -> Cache {
-        let mut cache = Cache {
-            file: state.join(format!("verdicts-{key}")),
-            head: format!("rtrash kits 2 {} {options}", env!("CARGO_PKG_VERSION")),
-            kept: HashMap::new(),
-        };
-        if read {
-            let mut text = Vec::new();
-            let file = crate::util::open_regular_nofollow(&cache.file);
-            let took = file.and_then(|f| f.take(FILE_CAP as u64).read_to_end(&mut text));
-            if took.is_ok() {
-                cache.kept = parse(&String::from_utf8_lossy(&text), &cache.head);
+    /// Read `file`, the verdicts on the entries `names` of `dir`. `options`
+    /// is a hash of what else the verdicts depend on.
+    pub fn load(file: PathBuf, options: &str, dir: &Path, names: &[OsString], read: bool) -> Cache {
+        let head = format!("rtrash kits 2 {} {options}", env!("CARGO_PKG_VERSION"));
+        let mut text = Vec::new();
+        let took = crate::util::open_regular_nofollow(&file)
+            .and_then(|f| f.take(FILE_CAP as u64).read_to_end(&mut text));
+        let mut kept = HashMap::new();
+        if took.is_ok() {
+            let names: HashSet<&OsString> = names.iter().collect();
+            for (path, (of, verdict)) in parse(&String::from_utf8_lossy(&text), &head) {
+                let below = crate::util::arg_path(&path);
+                let below = below.strip_prefix(dir).ok();
+                let entry = below.and_then(|p| Some(p.iter().next()?.to_owned()));
+                if let Some(entry) = entry.filter(|e| names.contains(e)) {
+                    let one = Kept { entry, of, verdict };
+                    kept.insert(path, one);
+                }
             }
         }
-        cache
+        Cache {
+            file,
+            head,
+            kept,
+            read,
+            now: Mutex::new(Now {
+                made: BTreeMap::new(),
+                finished: HashSet::new(),
+                next_save: Instant::now() + SAVE_GAP,
+            }),
+        }
     }
 
-    /// The verdict on the kit at `path`, when it is of `fingerprint`.
-    pub fn get(&self, path: &str, fingerprint: &str) -> Option<&Verdict> {
-        let (of, verdict) = self.kept.get(path)?;
-        (of == fingerprint).then_some(verdict)
+    /// Whether an earlier run judged a kit in `entry`.
+    pub fn knows(&self, entry: &OsStr) -> bool {
+        self.kept.values().any(|k| k.entry == entry)
     }
 
-    /// Replace the file with the verdicts of this run.
-    pub fn store<'a>(
-        &self,
-        kits: impl Iterator<Item = (String, &'a str, &'a Verdict)>,
-    ) -> io::Result<()> {
+    /// The verdict on the kit at `path`, when it rests on `of`, and whether
+    /// it is of an earlier run.
+    pub fn get(&self, path: &str, of: &str) -> Option<(Verdict, bool)> {
+        let now = self.now.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, verdict)) = now.made.get(path).filter(|(made, _)| made == of) {
+            return Some((verdict.clone(), false));
+        }
+        let kept = self.kept.get(path).filter(|k| self.read && k.of == of)?;
+        Some((kept.verdict.clone(), true))
+    }
+
+    /// Take in a verdict of this run, and write the file now and then, so
+    /// that a run that is killed keeps most of them.
+    pub fn note(&self, path: String, of: String, verdict: &Verdict) {
+        let pauses = super::pause::file("saved").is_some();
+        let mut now = self.now.lock().unwrap_or_else(|e| e.into_inner());
+        now.made.insert(path, (of, verdict.clone()));
+        if pauses || Instant::now() >= now.next_save {
+            let start = Instant::now();
+            // The save at the end of the run tells of an error.
+            let _ = self.write(&now);
+            now.next_save = Instant::now() + SAVE_GAP.max(start.elapsed() * SAVE_SHARE);
+        }
+        drop(now);
+        super::pause::pause("saved");
+    }
+
+    /// Everything in `entry` is judged, so its earlier verdicts can go.
+    pub fn finish(&self, entry: &OsStr) {
+        let mut now = self.now.lock().unwrap_or_else(|e| e.into_inner());
+        now.finished.insert(entry.to_owned());
+    }
+
+    /// Replace the file with the verdicts of this run and the earlier ones
+    /// on what it did not reach.
+    pub fn save(&self) -> io::Result<()> {
+        self.write(&self.now.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    fn write(&self, now: &Now) -> io::Result<()> {
+        let made = now.made.iter().map(|(path, (of, v))| (path, of, v));
+        let earlier = self.kept.iter();
+        let earlier = earlier
+            .filter(|(path, k)| !now.made.contains_key(*path) && !now.finished.contains(&k.entry))
+            .map(|(path, k)| (path, &k.of, &k.verdict));
         let mut text = format!("{}\n", self.head);
-        for (path, fingerprint, verdict) in kits {
-            let record = record(&path, fingerprint, verdict);
+        for (path, of, verdict) in made.chain(earlier) {
+            let record = record(path, of, verdict);
             if text.len() + record.len() < FILE_CAP {
                 text.push_str(&record);
             }

@@ -20,7 +20,7 @@ var opts = [
   &rm=[--trash-dir= --home-only --older-than= --newer-than= --larger-than= --smaller-than= --batch= --max-count= --refuse-in-use --drm --glob --prefix --substring --regex -m --match= --id= --all-matches -n --dry-run -i --interactive -y --yes -f --force -v --verbose --json --help --version]
   &who=[--json --help --version]
   &reap=[-p --profile= --list-profiles --roots= --depth= --tool --older-than= --age-by= -n --dry-run --permanent --trash --trash-dir= --home-only -v --verbose --shared --install-timer --watch --watch= --remove-timer --timer-status --when-below= --purge-trash --until= --json --help --version]
-  &kits=[-n --dry-run --trash --purge --json --depth= --older-than= --whole-entry-age --keep-from= --remote-map= --remote= --target= --sidecar= --hold-marker= --state-dir= --no-cache --trash-dir= --home-only --help --version]
+  &kits=[-n --dry-run --trash --purge --json --depth= --older-than= --whole-entry-age --keep-from= --remote-map= --remote= --target= --sidecar= --hold-marker= --state-dir= --no-cache --time-budget= --trash-dir= --home-only --help --version]
   &scan=[-n --dry-run --trash --xdev --no-xdev --exclude= -0 --zero --json --trash-dir= --home-only --allow-cross-device --help --version]
   &wsl=[--older-than= --all --json --format= --glob= --regex= --name= -m --match= -n --dry-run -f --force --help]
   &finder=[--trash-dir= --all -f --force --conflict= -v --verbose --json --help]
