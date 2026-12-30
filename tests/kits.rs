@@ -2835,3 +2835,69 @@ fn a_linked_worktree_ref_in_a_reftable_is_checked() {
     let all = stage.kits(&[]);
     assert_eq!(all.codes("reftable-only"), ["unconfirmed"]);
 }
+
+/// Copy the files of the work tree `from`, with `git_file` as its `.git`.
+fn copy_tree(from: &Path, to: &Path, git_file: &str) {
+    for name in ["a.txt", "b.txt"] {
+        write(
+            &to.join(name),
+            &fs::read_to_string(from.join(name)).unwrap(),
+        );
+    }
+    write(&to.join(".git"), &format!("gitdir: {git_file}\n"));
+}
+
+#[test]
+fn two_git_files_for_one_gitdir_refuse_the_kit() {
+    if !common::have_git() {
+        return;
+    }
+    let stage = Stage::new("duplicate-gitdir");
+    let dir = |name: &str| stage.dir.join(name);
+    let unsaved = |name: &str| write(&dir(name).join("unsaved.txt"), "only here\n");
+
+    link_tree(&stage.clone("linked/repo"), "tree");
+    let to = "../repo/.git/worktrees/tree";
+    copy_tree(&dir("linked/tree"), &dir("linked/a-copy"), to);
+    unsaved("linked/a-copy");
+
+    let (hub, bare) = (stage.hub.to_str().unwrap(), dir("bare/repo.git"));
+    let bare_text = bare.to_str().unwrap();
+    git(&stage.root, &["clone", "-q", "--bare", hub, bare_text]);
+    git(&bare, &["read-tree", "main"]);
+    for name in ["bare/a", "bare/b"] {
+        copy_tree(&stage.seed, &dir(name), "../repo.git");
+    }
+    unsaved("bare/a");
+
+    // One path is relative and the other is absolute.
+    let repo = stage.clone("main/repo");
+    copy_tree(&repo, &dir("main/a"), "../repo/.git");
+    let git_dir = repo.join(".git");
+    copy_tree(&repo, &dir("main/b"), git_dir.to_str().unwrap());
+    unsaved("main/a");
+
+    // One of them alone is checked as one more work tree.
+    for name in ["one", "one-more"] {
+        let repo = stage.clone(&format!("{name}/repo"));
+        copy_tree(&repo, &dir(name).join("a"), "../repo/.git");
+    }
+    unsaved("one-more/a");
+    link_tree(&stage.clone("plain/repo"), "tree");
+    stage.clone("clone");
+
+    let all = stage.kits(&[]);
+    for (name, one, two) in [
+        ("linked", "a-copy", "tree"),
+        ("bare", "a", "b"),
+        ("main", "a", "b"),
+    ] {
+        all.assert_refused(name, "broken-repository");
+        let what = format!("{one} and {two} name the same git directory");
+        assert!(all.detail(name).contains(&what), "{}", all.detail(name));
+    }
+    for name in ["one", "plain", "clone"] {
+        all.assert_safe(name);
+    }
+    assert_eq!(all.codes("one-more"), ["untracked"]);
+}

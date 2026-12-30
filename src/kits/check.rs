@@ -572,7 +572,12 @@ impl Run<'_> {
             });
             match known {
                 Some(g) => {
-                    works.insert(g, work);
+                    // A check of `g` looks at one of its work trees only.
+                    if let Some(other) = works.insert(g, work) {
+                        let (one, two) = (self.rel(other), self.rel(work));
+                        let what = format!("{one} and {two} name the same git directory");
+                        self.refuse("broken-repository", what);
+                    }
                 }
                 None => {
                     let to = crate::util::str_from_os_ref(to.as_os_str());
