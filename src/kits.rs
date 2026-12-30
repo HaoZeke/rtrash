@@ -418,7 +418,7 @@ impl Judge<'_> {
                 break;
             };
             kit.now.extend(self.enclosing(&tree, at, &opens));
-            opens.insert(at, !kit.verdict.stops_git());
+            opens.insert(at, !kit.verdict.stops_git);
             if !kit.is_safe() && depth < self.depth && !tree.is_git_dir(at) {
                 // A bundle here is part of what was refused, not a kit.
                 let below = tree
@@ -476,7 +476,7 @@ impl Judge<'_> {
             kept
         } else if let Some(why) = given_up {
             let mut verdict = Verdict::default();
-            verdict.reasons.push(Reason::new("time-budget", why));
+            verdict.push(Reason::new("time-budget", why));
             (verdict, false)
         } else if let Some(verdict) = self.checker.check(tree, at) {
             (verdict, false)

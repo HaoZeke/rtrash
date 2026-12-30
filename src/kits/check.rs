@@ -26,6 +26,12 @@ impl Reason {
             detail: detail.into(),
         }
     }
+
+    /// Whether git must not run in a kit with this reason: its files lead
+    /// git to a place that is not read, or nobody looked where they lead.
+    fn stops_git(&self) -> bool {
+        ["stores-link", "unreadable", "config-include", "time-budget"].contains(&&*self.code)
+    }
 }
 
 /// One checked ref or bundle head that a remote has.
@@ -52,7 +58,12 @@ pub struct Use {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Verdict {
+    /// What the report lists. A long list is cut, so nothing but whether it
+    /// is empty may be decided from it.
     pub reasons: Vec<Reason>,
+    /// Whether any reason, also one that the list leaves out, keeps git from
+    /// running in the kit.
+    pub stops_git: bool,
     pub evidence: Vec<Evidence>,
     pub uses: Vec<Use>,
     /// A failure that may be over by the next run, so nothing to cache.
@@ -60,11 +71,9 @@ pub struct Verdict {
 }
 
 impl Verdict {
-    /// Whether git must not run in the kit: its files lead git to a place
-    /// that is not read, or nobody looked where they lead.
-    pub fn stops_git(&self) -> bool {
-        let stop = ["stores-link", "unreadable", "config-include", "time-budget"];
-        self.reasons.iter().any(|r| stop.contains(&&*r.code))
+    pub fn push(&mut self, reason: Reason) {
+        self.stops_git |= reason.stops_git();
+        self.reasons.push(reason);
     }
 }
 
@@ -274,7 +283,7 @@ impl Checker<'_> {
         run.structure();
         // Git opens what the pointers name, so none runs while one names a
         // store or could not be read.
-        if !run.v.stops_git() {
+        if !run.v.stops_git {
             run.contents();
         }
         (!run.cut).then(|| run.finish())
@@ -388,9 +397,11 @@ impl Checker<'_> {
 
 impl Run<'_> {
     fn refuse(&mut self, code: &str, detail: impl Into<String>) {
+        let reason = Reason::new(code, detail);
         if self.v.reasons.len() < REASON_CAP {
-            self.v.reasons.push(Reason::new(code, detail));
+            self.v.push(reason);
         } else {
+            self.v.stops_git |= reason.stops_git();
             self.left_out += 1;
         }
     }
@@ -1440,7 +1451,7 @@ impl Run<'_> {
     fn finish(mut self) -> Verdict {
         if self.left_out > 0 {
             let more = Reason::new("more", format!("{} more reasons", self.left_out));
-            self.v.reasons.push(more);
+            self.v.push(more);
         }
         for (remote, all) in self.used.values() {
             if let Ok(heads) = &remote.heads {

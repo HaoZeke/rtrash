@@ -324,6 +324,9 @@ fn record(path: &str, fingerprint: &str, v: &Verdict) -> String {
     for r in &v.reasons {
         line(&["reason", &r.code, &r.detail]);
     }
+    if v.stops_git {
+        line(&["stops-git"]);
+    }
     for e in &v.evidence {
         let kind = if e.found.exact { "exact" } else { "tree" };
         let (branch, commit) = (&e.found.branch, &e.found.commit);
@@ -365,8 +368,9 @@ fn parse(text: &str, head: &str) -> (Verdicts, Cuts) {
                 now = Some((path.to_string(), of.to_string(), Verdict::default()));
             }
             (["reason", code, detail], Some((_, _, v))) => {
-                v.reasons.push(Reason::new(code, *detail));
+                v.push(Reason::new(code, *detail));
             }
+            (["stops-git"], Some((_, _, v))) => v.stops_git = true,
             (["ref", repo, name, local, remote, kind, branch, commit], Some((_, _, v))) => {
                 v.evidence.push(Evidence {
                     repo: repo.to_string(),
@@ -432,6 +436,7 @@ mod tests {
     fn a_verdict_reads_back_as_written() {
         let verdict = Verdict {
             reasons: vec![Reason::new("other-file", "a\tb\n%09%250a")],
+            stops_git: true,
             evidence: vec![Evidence {
                 repo: ".".to_string(),
                 name: "refs/heads/x".to_string(),

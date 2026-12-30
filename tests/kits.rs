@@ -1146,6 +1146,111 @@ fn a_cached_run_starts_git_once() {
     assert!(calls[0].contains("ls-remote"), "{calls:?}");
 }
 
+/// The reasons before it fill the list of the report, so only a count tells
+/// of the one that keeps git out.
+#[test]
+fn a_reason_past_the_most_that_are_listed_still_keeps_git_out() {
+    if !common::have_git() {
+        return;
+    }
+    let stage = Stage::new("past-the-cap");
+    let store = stage.root.join("stores/x");
+    let fill = |kit: &Path| {
+        for n in 0..40 {
+            let path = std::ffi::CString::new(kit.join(format!("p{n}")).to_str().unwrap()).unwrap();
+            // SAFETY: `path` is NUL-terminated.
+            assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        }
+    };
+    let config = |kit: &Path, text: &str| {
+        let mut file = fs::OpenOptions::new()
+            .append(true)
+            .open(kit.join(".git/config"))
+            .unwrap();
+        file.write_all(text.as_bytes()).unwrap();
+    };
+    let include = "[include]\n\tpath = other\n".to_string();
+    let link = format!("[core]\n\texcludesFile = {}\n", store.display());
+    let unread = "[core]\n\texcludesFile = \"a;b\"\n".to_string();
+    let stops = [("include", include), ("link", link), ("unread", unread)];
+    for (name, text) in &stops {
+        // The repository in it is a kit of its own, and git is asked in the
+        // one around it whether that tracks the inner one.
+        let kit = stage.clone(name);
+        stage.clone(&format!("{name}/inner"));
+        fill(&kit);
+        config(&kit, text);
+    }
+    let full = stage.clone("full");
+    stage.clone("full/inner");
+    fill(&full);
+
+    // A verdict with a passing failure is not kept, so `unread` is new twice.
+    for kept in [false, true] {
+        let (json, calls) = counted(&stage, &[]);
+        let dir = stage.dir.clone();
+        let all = Report { dir, json };
+        let runs_in = |kit: &str| {
+            let place = format!("{}/", stage.dir.join(kit).join(".git").display());
+            let calls = calls.iter().map(|c| c.replace(' ', "/ "));
+            calls.filter(|c| c.contains(&place)).count()
+        };
+        for (name, _) in &stops {
+            assert_eq!(runs_in(name), 0, "{name}: {calls:#?}");
+            assert_eq!(all.codes(name), ["special-file", "more"], "{name}");
+            assert_eq!(all.kit(name)["reasons"].as_array().unwrap().len(), 41);
+            assert!(all.detail(name).contains("\"1 more reasons\""));
+            assert_eq!(all.kit(name)["cached"], kept && *name != "unread");
+            let inner = format!("{name}/inner");
+            assert_eq!(all.codes(&inner), ["enclosing-repository"], "{inner}");
+            assert!(all.detail(&inner).contains("cannot be asked"), "{inner}");
+        }
+        // 40 reasons that say nothing of git do not keep it out.
+        assert_eq!(all.kit("full")["cached"], kept);
+        assert!(kept || runs_in("full") > 0, "{calls:#?}");
+        all.assert_safe("full/inner");
+    }
+}
+
+/// The verdict of a kit that is given up comes from no check, and git is not
+/// asked in that kit whether it tracks the one in it.
+#[test]
+fn a_kit_that_is_given_up_keeps_git_out() {
+    if !common::have_git() {
+        return;
+    }
+    let stage = Stage::new("given-up");
+    stage.clone("outer");
+    stage.clone("outer/inner");
+    let calls = stage.root.join("calls");
+    let first = format!(
+        "echo \"$*\" >> '{}'\ncase \"$*\" in *'/outer '*status*) sleep 4 ;; esac",
+        calls.display()
+    );
+    let mut cuts = 0;
+    let all = loop {
+        write(&calls, "");
+        let mut run = with_git(&stage, &first, &["--time-budget=2s"]);
+        let (out, json) = report(run.env("RAYON_NUM_THREADS", "1"));
+        if out.status.success() {
+            let dir = stage.dir.clone();
+            break Report { dir, json };
+        }
+        assert_eq!(out.status.code(), Some(3), "{}", common::stderr_text(&out));
+        cuts += 1;
+        assert!(cuts < 10, "{json:#}");
+    };
+    assert_eq!(all.codes("outer"), ["time-budget"]);
+    assert_eq!(all.codes("outer/inner"), ["enclosing-repository"]);
+    assert!(all.detail("outer/inner").contains("cannot be asked"));
+    let calls = fs::read_to_string(&calls).unwrap();
+    let outer = stage.dir.join("outer").display().to_string();
+    let mut in_outer = calls
+        .lines()
+        .filter(|c| c.contains(&format!("{outer} ")) || c.contains(&format!("{outer}/.git")));
+    assert_eq!(in_outer.next(), None);
+}
+
 /// A kit of 2 clones and 3 bundles, with 2 remotes that have none of them.
 /// `known` has only copies of files that the first clone has.
 #[test]
