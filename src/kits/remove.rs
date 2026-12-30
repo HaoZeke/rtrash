@@ -41,6 +41,7 @@ pub fn run(prog: &str, args: &Args, judge: &Judge, kits: &mut [Kit]) -> i32 {
 pub fn run(prog: &str, args: &Args, judge: &Judge, kits: &mut [Kit]) -> i32 {
     let mut code = 0;
     let mut emptied = HashSet::new();
+    super::pause::pause("move");
     for kit in kits.iter_mut().filter(|k| k.is_safe()) {
         if let Err(why) = judge.still_safe(kit, &emptied) {
             kit.now.push(why);

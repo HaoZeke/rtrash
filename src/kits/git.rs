@@ -8,7 +8,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use crate::du_git::GitConfig;
 
@@ -298,11 +298,84 @@ impl Repo {
 
     /// Run in the work tree `work`, with its index.
     pub fn in_work_tree(&self, work: &Path, args: &[&str]) -> Result<Out, String> {
-        let mut c = local(&self.bin, work, &self.config);
-        c.env("GIT_DIR", &self.dir)
-            .env("GIT_WORK_TREE", work)
-            .args(args);
+        let mut c = self.work_tree_command(work);
+        c.args(args);
         done(run(c, Input::None, LOCAL)?, args[0])
+    }
+
+    fn work_tree_command(&self, work: &Path) -> Command {
+        let mut c = local(&self.bin, work, &self.config);
+        c.env("GIT_DIR", &self.dir).env("GIT_WORK_TREE", work);
+        c
+    }
+
+    /// [`Repo::in_work_tree`] with a copy of the index, at `copy`, that is
+    /// older than each file. Git then trusts no time in it and compares the
+    /// content of each tracked file.
+    fn in_work_tree_by_content(
+        &self,
+        work: &Path,
+        args: &[&str],
+        copy: &Path,
+        limit: Duration,
+    ) -> Result<Out, String> {
+        let mut c = self.work_tree_command(work);
+        for ending in self.line_endings(work)? {
+            c.arg("-c").arg(ending);
+        }
+        c.args(args);
+        let copied = self.copy_index(copy);
+        if matches!(copied, Ok(true)) {
+            c.env("GIT_INDEX_FILE", copy);
+        }
+        let out = copied
+            .map_err(|e| format!("the index was not copied: {e}"))
+            .and_then(|_| run(c, Input::None, limit));
+        let _ = fs::remove_file(copy);
+        done(out?, args[0])
+    }
+
+    /// The config that content is compared with, as `-c` takes it. Git for
+    /// Windows sets `core.autocrlf` in the system config, which [`local`]
+    /// leaves out.
+    fn line_endings(&self, work: &Path) -> Result<Vec<String>, String> {
+        let mut c = self.work_tree_command(work);
+        c.env_remove("GIT_CONFIG_NOSYSTEM");
+        c.args(["config", "--null", "--get-regexp"]);
+        c.arg(r"^core\.(autocrlf|eol)$");
+        let mut out = run(c, Input::None, LOCAL)?;
+        // No such key.
+        if out.code == 1 {
+            out.code = 0;
+        }
+        let text = done(out, "config")?.text();
+        let entries = text.split('\0').filter(|e| !e.is_empty());
+        Ok(entries.map(|e| e.replacen('\n', "=", 1)).collect())
+    }
+
+    /// Copy the index to `to`, dated before every file. `false` when there is
+    /// no index.
+    fn copy_index(&self, to: &Path) -> io::Result<bool> {
+        let mut from = match crate::util::open_regular_nofollow(&self.dir.join("index")) {
+            Ok(f) => f,
+            Err(e) if crate::util::is_missing(&e) => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        if let Some(dir) = to.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        let mut copy = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(to)?;
+        io::copy(&mut from, &mut copy)?;
+        // Git takes the second 0 for no date.
+        let date = UNIX_EPOCH + Duration::from_secs(1);
+        copy.set_modified(date)?;
+        if copy.metadata()?.modified()? != date {
+            return Err(io::Error::other("the copy does not keep its date"));
+        }
+        Ok(true)
     }
 
     /// The commit or object each name leads to, `None` where the
@@ -541,19 +614,26 @@ pub enum Change {
     Ignored(String),
 }
 
-pub fn status(repo: &Repo, work: &Path) -> Result<Vec<Change>, String> {
-    let out = repo.in_work_tree(
-        work,
-        &[
-            "status",
-            "--porcelain=v2",
-            "-z",
-            "--untracked-files=all",
-            "--ignored=matching",
-            "--ignore-submodules=dirty",
-            "--no-renames",
-        ],
-    )?;
+/// What git status says of `work`. With `reads`, a place for a copy of the
+/// index and a time limit, it reads each tracked file and trusts no time.
+pub fn status(
+    repo: &Repo,
+    work: &Path,
+    reads: Option<(&Path, Duration)>,
+) -> Result<Vec<Change>, String> {
+    let args = [
+        "status",
+        "--porcelain=v2",
+        "-z",
+        "--untracked-files=all",
+        "--ignored=matching",
+        "--ignore-submodules=dirty",
+        "--no-renames",
+    ];
+    let out = match reads {
+        None => repo.in_work_tree(work, &args)?,
+        Some((copy, limit)) => repo.in_work_tree_by_content(work, &args, copy, limit)?,
+    };
     if !out.err.trim().is_empty() {
         return Err(format!("git status: {}", said(&out.err, 0)));
     }
@@ -651,6 +731,82 @@ mod tests {
         }
         let cut = &text.as_bytes()[..body.len()];
         assert_eq!(commit_parents(&mut &cut[..]), None);
+    }
+
+    /// `core.trustctime=false` stands for Git for Windows, whose ctime is the
+    /// creation time.
+    #[cfg(unix)]
+    #[test]
+    fn status_can_read_each_file_whatever_its_times_are() {
+        let git = Path::new("git");
+        if !Command::new(git)
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            crate::test_skip::skip("git is not on PATH; skipping");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("rtrash-kits-status-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let (main, linked) = (dir.join("main"), dir.join("linked"));
+        fs::create_dir_all(&main).unwrap();
+        let ask = |work: &Path, args: &[&str]| {
+            let mut c = Command::new(git);
+            clear(&mut c);
+            for who in ["AUTHOR", "COMMITTER"] {
+                c.env(format!("GIT_{who}_NAME"), "Kit Test")
+                    .env(format!("GIT_{who}_EMAIL"), "kit@test.invalid");
+            }
+            c.env("GIT_CONFIG_NOSYSTEM", "1").arg("-C").arg(work);
+            let out = c.args(args).output().unwrap();
+            let err = String::from_utf8_lossy(&out.stderr).into_owned();
+            assert!(out.status.success(), "{args:?}: {err}");
+        };
+        let date = |path: &Path, secs: u64| {
+            let file = fs::File::options().write(true).open(path).unwrap();
+            file.set_modified(UNIX_EPOCH + Duration::from_secs(secs))
+                .unwrap();
+        };
+        const OLD: u64 = 1_000_000_000;
+        ask(&main, &["init", "-q", "-b", "main"]);
+        ask(&main, &["config", "core.autocrlf", "true"]);
+        for name in ["a", "b"] {
+            fs::write(main.join(name), "one\r\n").unwrap();
+        }
+        ask(&main, &["add", "."]);
+        ask(&main, &["commit", "-q", "-m", "one"]);
+        let to = linked.to_str().unwrap();
+        ask(&main, &["worktree", "add", "-q", "--detach", to]);
+        let copy = dir.join("own").join("index");
+        let changed = |work: &Path, git_dir: &Path, reads: bool| {
+            let mut repo = Repo::open(git, git_dir).unwrap();
+            repo.config
+                .pairs
+                .push(("core.trustctime".to_string(), "false".to_string()));
+            let reads = reads.then_some((&*copy, LOCAL));
+            let found = status(&repo, work, reads).unwrap();
+            assert!(!crate::util::is_there(&copy));
+            found
+        };
+        let git_dirs = [main.join(".git"), main.join(".git/worktrees/linked")];
+        for (work, git_dir) in [&main, &linked].into_iter().zip(&git_dirs) {
+            date(&work.join("a"), OLD);
+            date(&work.join("b"), 0);
+            ask(work, &["update-index", "--split-index", "--refresh"]);
+            let index = fs::read(git_dir.join("index")).unwrap();
+            assert_eq!(changed(work, git_dir, true), []);
+            for (name, secs) in [("a", OLD), ("b", 0)] {
+                fs::write(work.join(name), "two\r\n").unwrap();
+                date(&work.join(name), secs);
+            }
+            assert_eq!(changed(work, git_dir, false), []);
+            // A file of the first second of 1970 is never read.
+            let a = Change::Tracked("a".to_string());
+            assert_eq!(changed(work, git_dir, true), [a]);
+            assert_eq!(fs::read(git_dir.join("index")).unwrap(), index);
+        }
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

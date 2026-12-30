@@ -459,6 +459,7 @@ The man page lists the reason codes.
 History is fetched into the state directory (`$XDG_STATE_HOME/rtrash/kits`), never into a kit.
 A cached verdict is reused only when the kit's files, its lines of `--remote-map`, the remote heads and the options are unchanged.
 Holders, age, hold markers and the keep lists are checked on every run.
+On Windows, a kit on a file system without change times, such as FAT or exFAT, is refused with `no-change-time`, since an edit there could stay unseen.
 Verdicts are saved while the run goes on, so a run that is stopped or killed keeps them.
 With `--time-budget=30m`, the checks end after 30 minutes.
 When entries are left then, nothing moves, the exit status is 3, and the next run goes on from the saved verdicts.

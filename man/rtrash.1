@@ -4037,7 +4037,12 @@ The work tree has such a file.
 .B hidden\-changes
 is a file that the index tells
 .B git status
-to skip.
+to skip, or on Windows a tracked file whose modification time is in the first
+second of 1970.
+On Windows, the content of each other tracked file is compared, and one with a
+clean filter is
+.BR uncommitted ,
+since no filter runs.
 .B untracked
 is also a file in a submodule that has no repository.
 An ignored directory of the kinds
@@ -4079,6 +4084,11 @@ The kit leads into
 .IR /cursor/stores ,
 has a symbolic link in a git directory, or holds a socket, pipe, device,
 mount or trash.
+.TP
+.B no\-change\-time
+On Windows, the file system has no change time for a file of the kit, so an
+edit could stay unseen.
+NTFS and ReFS have one, FAT, exFAT and most network shares do not.
 .TP
 .BR config\-include ", " broken\-repository ", " bundle\-unreadable ", " lfs\-objects
 The repository's configuration includes a file, a

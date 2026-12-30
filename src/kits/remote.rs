@@ -284,6 +284,11 @@ pub struct Remotes {
 pub struct Scratch(PathBuf);
 
 impl Scratch {
+    /// A place for a copy of an index.
+    pub fn index(&self) -> PathBuf {
+        self.0.join("index")
+    }
+
     /// Remove it, but nothing in a mount: with one below it, all of it stays
     /// until a run after the unmount.
     fn clear(&self) {

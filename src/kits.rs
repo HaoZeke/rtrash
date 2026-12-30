@@ -15,6 +15,7 @@ use crate::util::{
     term_text,
 };
 
+mod change;
 mod check;
 mod git;
 mod mbox;
@@ -454,6 +455,13 @@ impl Judge<'_> {
         } else {
             now.extend(self.young_entry(tree, &HashSet::new()));
         }
+        // An edit could leave the fingerprint as it is, so no verdict on it is
+        // used again and nothing moves on it.
+        let guess = tree.guess(at);
+        now.extend(guess.map(|n| {
+            let what = format!("the file system has no change time for {}", tree.rel(at, n));
+            Reason::new("no-change-time", what)
+        }));
         now.extend(holder(&self.holders, &path));
         let lent = borrows
             .iter()
@@ -466,6 +474,7 @@ impl Judge<'_> {
             ));
         }
         let kept = self.cache.get(&name, &rests_on);
+        let kept = kept.filter(|_| guess.is_none());
         let kept = kept.filter(|(v, _)| self.checker.still_holds(tree, at, v));
         let budget = self.time_budget.map(|b| b.as_secs());
         let given_up = budget.filter(|_| kept.is_none());

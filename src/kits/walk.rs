@@ -134,6 +134,8 @@ struct Stat {
     mode: u32,
     mtime: (i64, i64),
     ctime: (i64, i64),
+    /// An edit may leave `ctime` as it is.
+    is_guess: bool,
 }
 
 impl Stat {
@@ -148,6 +150,7 @@ impl Stat {
             mode: m.mode(),
             mtime: (m.mtime(), m.mtime_nsec()),
             ctime: (m.ctime(), m.ctime_nsec()),
+            is_guess: false,
         }
     }
 
@@ -162,8 +165,18 @@ impl Stat {
             mode: m.file_attributes(),
             mtime: at(m.last_write_time()),
             ctime: at(m.creation_time().max(m.last_write_time())),
+            is_guess: true,
             ..Stat::default()
         }
+    }
+
+    /// With `raw`, the change time that Windows gives, as the ctime.
+    #[cfg(any(windows, test))]
+    fn changed_at(mut self, raw: Option<i64>) -> Stat {
+        let at = super::change::since_epoch(raw);
+        self.is_guess = at.is_none();
+        self.ctime = at.unwrap_or(self.ctime);
+        self
     }
 }
 
@@ -194,6 +207,8 @@ pub enum Print {
 /// What the walk must not enter.
 pub struct Fence {
     dev: u64,
+    /// Whether an edit moves the ctime of a file.
+    keeps_ctime: bool,
     mounts: HashSet<PathBuf>,
     trash: Vec<PathBuf>,
     pub stores: Stores,
@@ -210,6 +225,7 @@ impl Fence {
         let dev = Stat::of(&fs::symlink_metadata(dir)?).dev;
         Ok(Fence {
             dev,
+            keeps_ctime: super::change::is_kept_in(dir),
             mounts,
             trash,
             stores,
@@ -315,6 +331,11 @@ impl Tree {
             }
         };
         node.stat = Stat::of(&meta);
+        #[cfg(windows)]
+        {
+            node.stat = node.stat.changed_at(super::change::time(&path));
+        }
+        node.stat.is_guess |= !fence.keeps_ctime;
         node.disk = crate::du_fs::disk_bytes(&path, &meta);
         let kind = meta.file_type();
         node.kind = if kind.is_symlink() {
@@ -435,6 +456,17 @@ impl Tree {
             .fold(0, |sum, n| sum.saturating_add(n.disk))
     }
 
+    /// The first entry at or below `at` whose ctime says nothing of an edit.
+    pub fn guess(&self, at: usize) -> Option<usize> {
+        (at..self.nodes[at].end).find(|&n| self.nodes[n].stat.is_guess)
+    }
+
+    /// Whether the file `at` is of the first second of 1970, as an index
+    /// tells it, which has 32 bits for the seconds.
+    pub fn is_undated(&self, at: usize) -> bool {
+        self.is(at, Kind::File) && self.nodes[at].stat.mtime.0 as u32 == 0
+    }
+
     /// The newest mtime or ctime below `at`, in seconds since the epoch,
     /// but for the directories in `skip`. A git object counts with its mtime
     /// alone.
@@ -542,6 +574,86 @@ impl Tree {
     }
 }
 
+#[cfg(test)]
+mod time_tests {
+    use super::*;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    fn walk(base: &Path, name: &str) -> Tree {
+        let fence = Fence {
+            dev: Stat::of(&fs::symlink_metadata(base).unwrap()).dev,
+            keeps_ctime: true,
+            mounts: HashSet::new(),
+            trash: Vec::new(),
+            stores: Stores(Vec::new()),
+        };
+        Tree::walk(base, OsStr::new(name), &fence)
+    }
+
+    #[test]
+    fn the_ctime_is_the_change_time_or_a_guess() {
+        let old = Stat {
+            ctime: (5, 0),
+            ..Stat::default()
+        };
+        let known = old.changed_at(Some(116_444_736_000_000_000 + 90_000_000));
+        assert_eq!((known.ctime, known.is_guess), ((9, 0), false));
+        for raw in [None, Some(0)] {
+            let guess = old.changed_at(raw);
+            assert_eq!((guess.ctime, guess.is_guess), ((5, 0), true));
+        }
+    }
+
+    /// The first walk is of the whole entry and the last check of a kit is of
+    /// the kit alone.
+    #[test]
+    fn a_fingerprint_shows_an_edit_that_puts_the_write_time_back() {
+        let dir = std::env::temp_dir().join(format!("rtrash-kits-time-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let kit = dir.join("entry").join("kit");
+        fs::create_dir_all(kit.join("sub")).unwrap();
+        let file = kit.join("sub").join("a.txt");
+        fs::write(&file, "one\n").unwrap();
+        let hour_ago = SystemTime::now() - Duration::from_secs(3600);
+        let date = |path: &Path, to| {
+            let file = fs::File::options().write(true).open(path).unwrap();
+            file.set_modified(to).unwrap();
+        };
+        date(&file, hour_ago);
+        let written = fs::metadata(&file).unwrap().modified().unwrap();
+
+        let entry = walk(&dir, "entry");
+        let at = entry.find(&kit).unwrap();
+        assert_eq!(entry.guess(0), None);
+        let alone = || walk(&dir.join("entry"), "kit");
+        let before = entry.fingerprint(at, Print::Whole);
+        // Another process may have the file open for itself.
+        let mut open = fs::File::options();
+        #[cfg(windows)]
+        std::os::windows::fs::OpenOptionsExt::share_mode(&mut open, 0);
+        let held = open.read(true).open(&file).unwrap();
+        let again = alone();
+        assert_eq!(again.guess(0), None);
+        assert_eq!(again.fingerprint(0, Print::Whole), before);
+        drop(held);
+
+        let start = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        fs::write(&file, "two\n").unwrap();
+        date(&file, written);
+        assert_eq!(fs::metadata(&file).unwrap().modified().unwrap(), written);
+        let after = alone();
+        assert_ne!(after.fingerprint(0, Print::Whole), before);
+        assert!(after.newest(0, &HashSet::new()) >= start.as_secs() as i64);
+
+        assert!(!after.is_undated(after.find(&file).unwrap()));
+        date(&file, UNIX_EPOCH);
+        let undated = alone();
+        assert!(undated.is_undated(undated.find(&file).unwrap()));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
 #[cfg(unix)]
 #[cfg(test)]
 mod tests {
@@ -558,6 +670,7 @@ mod tests {
     fn fence(dir: &Path) -> Fence {
         Fence {
             dev: Stat::of(&fs::symlink_metadata(dir).unwrap()).dev,
+            keeps_ctime: true,
             mounts: HashSet::new(),
             trash: Vec::new(),
             stores: Stores(vec![dir.join("store")]),

@@ -109,7 +109,7 @@ pub struct Checker<'a> {
     pub deadline: Option<Instant>,
 }
 
-/// How long it may take to hash the loose files of a kit.
+/// How long it may take to read the files of a kit.
 const HASH: Duration = Duration::from_secs(900);
 
 /// The most reasons one kit lists.
@@ -254,6 +254,12 @@ impl Checker<'_> {
     /// Whether the run is over: no check starts or goes on.
     pub fn ends(&self) -> bool {
         super::stopped() || self.deadline.is_some_and(|d| Instant::now() >= d)
+    }
+
+    /// How long a git that reads the files of a kit may take.
+    fn reading(&self) -> Duration {
+        let left = |d: Instant| d.saturating_duration_since(Instant::now());
+        self.deadline.map_or(HASH, |d| left(d).min(HASH))
     }
 
     /// The verdict on the kit at `top`, or `None` when the run ended first.
@@ -732,7 +738,14 @@ impl Run<'_> {
             linked = Repo::open(self.c.bin, git_dir)?;
             &linked
         };
-        for change in git::status(repo, &root)? {
+        // The ctime of Git for Windows is the creation time, so its index
+        // does not show an edit that put the last write time back.
+        let copy = self.scratch.index();
+        let reads = cfg!(windows).then(|| (&*copy, self.c.reading()));
+        let changes = git::status(repo, &root, reads).inspect_err(|_| {
+            self.stops();
+        })?;
+        for change in changes {
             let (code, path) = match &change {
                 Change::Tracked(p) => ("uncommitted", p),
                 Change::Untracked(p) => ("untracked", p),
@@ -759,7 +772,15 @@ impl Run<'_> {
             let (flag, mode) = entry.split_once(' ').unwrap_or(("", entry));
             let full = root.join(crate::util::arg_path(path));
             let is_lower = flag.chars().any(|c| c.is_ascii_lowercase());
-            if is_lower || (flag == "S" && tree.find(&full).is_some()) {
+            // Such a file is the one that `git::status` cannot make git read.
+            let is_undated = || {
+                let there = self.in_any_case(work, path);
+                there.into_iter().any(|n| tree.is_undated(n))
+            };
+            if is_lower
+                || (flag == "S" && tree.find(&full).is_some())
+                || (cfg!(windows) && is_undated())
+            {
                 let what = format!("git status skips {path}");
                 self.refuse("hidden-changes", what);
             }
@@ -1378,10 +1399,6 @@ impl Run<'_> {
 
     fn match_blobs(&mut self, loose: &mut Loose) -> Result<(), String> {
         super::pause::pause("blobs");
-        let limit = |c: &Checker| {
-            let left = |d: Instant| d.saturating_duration_since(Instant::now());
-            c.deadline.map_or(HASH, |d| left(d).min(HASH))
-        };
         for o in std::mem::take(&mut self.opened) {
             for commit in &o.confirmed {
                 if loose.is_done() || self.stops() {
@@ -1391,7 +1408,7 @@ impl Run<'_> {
                     continue;
                 }
                 if let Ok(files) = git::files(&o.repo, commit) {
-                    loose.compare(commit, &files, &o.repo, limit(self.c))?;
+                    loose.compare(commit, &files, &o.repo, self.c.reading())?;
                 }
             }
         }
@@ -1426,7 +1443,7 @@ impl Run<'_> {
             };
             for e in &ends {
                 if let Some(files) = lists.get(&e.local) {
-                    loose.compare(&e.local, files, &repo, limit(self.c))?;
+                    loose.compare(&e.local, files, &repo, self.c.reading())?;
                     continue;
                 }
                 // A thin bundle has its trees as deltas of trees it leaves
@@ -1439,7 +1456,7 @@ impl Run<'_> {
                         break;
                     }
                     match self.c.remotes.files(remote, &e.found.commit) {
-                        Ok(files) => loose.compare(&e.local, &files, &repo, limit(self.c))?,
+                        Ok(files) => loose.compare(&e.local, &files, &repo, self.c.reading())?,
                         Err(_) => self.v.passing = true,
                     }
                 }
