@@ -284,8 +284,10 @@ pub struct Remotes {
 pub struct Scratch(PathBuf);
 
 impl Scratch {
+    /// Remove it, but nothing in a mount: with one below it, all of it stays
+    /// until a run after the unmount.
     fn clear(&self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        let _ = crate::safe_walk::unlink_tree(&self.0, &mut crate::safe_walk::Allow);
     }
 }
 

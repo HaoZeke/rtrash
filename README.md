@@ -462,7 +462,7 @@ Holders, age, hold markers and the keep lists are checked on every run.
 Verdicts are saved while the run goes on, so a run that is stopped or killed keeps them.
 With `--time-budget=30m`, the checks end after 30 minutes.
 When entries are left then, nothing moves, the exit status is 3, and the next run goes on from the saved verdicts.
-A kit whose check used most of the time in 2 such runs and did not end is refused with `time-budget`, until it changes or a run has more time.
+A kit whose check used most of the time in 2 such runs and did not end is refused with `time-budget`, until it changes or a run has more time or no budget.
 A second run on the same `DIR` exits at once with status 1.
 `--purge` needs a FreeDesktop trash, so it is refused for the Finder Trash and the Recycle Bin.
 

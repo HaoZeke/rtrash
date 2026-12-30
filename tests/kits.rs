@@ -1261,6 +1261,116 @@ fn unpacked_bundles_leave_the_state_directory() {
     assert_eq!(names(), Vec::<String>::new());
 }
 
+/// Take the lock that `global_state` of `tests/cli.rs` takes, until the file
+/// is closed: a mount here must not show up in a test there.
+#[cfg(target_os = "linux")]
+fn global_state() -> fs::File {
+    use std::os::unix::io::AsRawFd;
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    fs::create_dir_all(dir).unwrap();
+    let path = dir.join("rtrash-global-state.lock");
+    let mut open = fs::OpenOptions::new();
+    let open = open.create(true).truncate(false).read(true).write(true);
+    let file = open.open(&path).unwrap();
+    // SAFETY: an open descriptor; flock blocks until no other holds it.
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+    assert_eq!(rc, 0, "flock {}", path.display());
+    file
+}
+
+#[cfg(target_os = "linux")]
+fn as_root(args: &[&str]) -> bool {
+    // SAFETY: geteuid has no preconditions.
+    let sudo: &[&str] = match unsafe { libc::geteuid() } {
+        0 => &[],
+        _ => &["sudo", "-n"],
+    };
+    let all = [sudo, args].concat();
+    let out = Command::new(all[0]).args(&all[1..]).output();
+    out.is_ok_and(|o| o.status.success())
+}
+
+/// Bind mounts, undone when dropped.
+#[cfg(target_os = "linux")]
+struct Binds(Vec<PathBuf>);
+
+#[cfg(target_os = "linux")]
+impl Drop for Binds {
+    fn drop(&mut self) {
+        for at in &self.0 {
+            as_root(&["umount", "-l", at.to_str().unwrap()]);
+        }
+    }
+}
+
+/// A bind mount is on the device of the state directory, so only its mount id
+/// tells that its files are not ours.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_bind_mount_in_the_state_directory_keeps_its_files() {
+    if !common::have_git() {
+        return;
+    }
+    let _global = global_state();
+    let stage = Stage::new("bind-clear");
+    let kit = stage.dir.join("kit");
+    fs::create_dir(&kit).unwrap();
+    let to = kit.join("kit.bundle");
+    let to = to.to_str().unwrap();
+    git(&stage.seed, &["bundle", "create", "-q", to, "main"]);
+    write(&kit.join("b.txt"), "two\n");
+    let state = stage.root.join("kept");
+    let names = |dir: &Path| {
+        let names = fs::read_dir(dir).unwrap();
+        let names = names.map(|e| e.unwrap().file_name().into_string().unwrap());
+        names.collect::<Vec<_>>()
+    };
+    let hub = format!("--remote={}", stage.hub.display());
+    let at = format!("--state-dir={}", state.display());
+    let run = || stage.kits(&["--no-cache", &hub, &at]).assert_safe("kit");
+    run();
+    let all = names(&state);
+    let key = all.iter().find_map(|n| n.strip_prefix("lock-")).unwrap();
+    let unpacked = state.join(format!("unpacked-{key}"));
+
+    let mut binds = Binds(Vec::new());
+    let mut kept = Vec::new();
+    for (from, to) in [
+        ("old", state.join("bundles-40.git")),
+        ("new", unpacked.join("mount")),
+    ] {
+        let from = stage.root.join(from);
+        kept.push(from.join("keep"));
+        write(&from.join("keep"), "not of rtrash\n");
+        fs::create_dir_all(&to).unwrap();
+        let (from, at) = (from.to_str().unwrap(), to.to_str().unwrap());
+        if !as_root(&["mount", "--bind", from, at]) {
+            common::skip("no bind mount can be made here; skipping");
+            return;
+        }
+        binds.0.push(to);
+    }
+    let linked = stage.root.join("linked");
+    kept.push(linked.join("keep"));
+    write(&linked.join("keep"), "not of rtrash\n");
+    let link = state.join("bundles-64.git");
+    std::os::unix::fs::symlink(&linked, &link).unwrap();
+
+    run();
+    let lost = || kept.iter().filter(|k| !k.exists()).collect::<Vec<_>>();
+    assert_eq!(lost(), Vec::<&PathBuf>::new());
+    assert!(fs::symlink_metadata(&link).is_err(), "the link stays");
+    // What the run unpacked itself is gone all the same.
+    assert_eq!(names(&unpacked), ["mount"]);
+
+    drop(binds);
+    run();
+    assert_eq!(lost(), Vec::<&PathBuf>::new());
+    let mut left = names(&state);
+    left.retain(|n| n.starts_with("unpacked-") || n.starts_with("bundles-"));
+    assert_eq!(left, Vec::<String>::new());
+}
+
 /// The answer of the scan can be as old as the scan is long, so the removal
 /// asks the remote again: once for all of its kits.
 #[test]
