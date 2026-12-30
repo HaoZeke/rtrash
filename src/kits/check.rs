@@ -793,6 +793,7 @@ impl Run<'_> {
             ask: "HEAD".to_string(),
             any: false,
         });
+        let packed = !linked.is_empty() && self.packs_own_refs(at);
         for &x in linked {
             let name = tree.nodes[x].name.to_string_lossy();
             items.push(Item {
@@ -804,7 +805,7 @@ impl Run<'_> {
                 let dir = tree.child(x, dir);
                 dir.is_some_and(|d| (d..tree.nodes[d].end).any(|n| tree.is(n, Kind::File)))
             };
-            if !has_files("refs") && !has_files("reftable") {
+            if !packed && !has_files("refs") && !has_files("reftable") {
                 continue;
             }
             let there = Repo::open(self.c.bin, &tree.path(x))?;
@@ -854,6 +855,27 @@ impl Run<'_> {
             }
         }
         Ok(items)
+    }
+
+    /// Whether `packed-refs` of the git directory `at` names a ref that each
+    /// work tree has for itself. A linked one without a file for that ref
+    /// reads it there. A file that cannot be read counts as one that does.
+    fn packs_own_refs(&self, at: usize) -> bool {
+        let Some(file) = self.tree.child(at, "packed-refs") else {
+            return false;
+        };
+        let mut text = Vec::new();
+        let read = crate::util::open_regular_nofollow(&self.tree.path(file))
+            .and_then(|mut f| f.read_to_end(&mut text));
+        let is_own = |line: &[u8]| {
+            let name = line.splitn(2, u8::is_ascii_whitespace).nth(1);
+            name.is_some_and(|n| {
+                [&b"refs/worktree/"[..], b"refs/bisect/", b"refs/rewritten/"]
+                    .iter()
+                    .any(|own| n.starts_with(own))
+            })
+        };
+        read.is_err() || text.split(|&b| b == b'\n').any(is_own)
     }
 
     /// Whether HEAD names a branch that has no commit yet.

@@ -2836,6 +2836,85 @@ fn a_linked_worktree_ref_in_a_reftable_is_checked() {
     assert_eq!(all.codes("reftable-only"), ["unconfirmed"]);
 }
 
+/// Git reads a ref that a linked work tree has for itself from the
+/// `packed-refs` of the repository when the work tree has no file for it.
+#[test]
+fn a_linked_worktree_ref_in_packed_refs_is_checked() {
+    if !common::have_git() {
+        return;
+    }
+    let stage = Stage::new("worktree-packed-refs");
+    let of_seed = |name| git(&stage.seed, &["rev-parse", name]);
+    let (main, earlier) = (of_seed("main"), of_seed("main~1"));
+    // The repository has a file for the ref, and packed-refs has `oid`.
+    let pack = |repo: &Path, name: &str, oid: &str, before: &str| {
+        git(repo, &["update-ref", name, "main"]);
+        let text = format!("# pack-refs with: peeled fully-peeled \n{before}{oid} {name}\n");
+        write(&repo.join(".git/packed-refs"), &text);
+    };
+    for of in ["worktree", "bisect", "rewritten"] {
+        let name = format!("refs/{of}/x");
+        for kit in [format!("{of}-lone"), format!("{of}-live")] {
+            let repo = stage.clone(&format!("{kit}/repo"));
+            let tree = link_tree(&repo, "tree");
+            let lone = lone_commit(&tree);
+            let is_lone = kit.ends_with("lone");
+            pack(&repo, &name, if is_lone { &lone } else { &earlier }, "");
+        }
+    }
+    // The name comes after 4 MiB of other refs.
+    let repo = stage.clone("long/repo");
+    let lone = lone_commit(&link_tree(&repo, "tree"));
+    let long = "a".repeat(4000);
+    let before: String = (0..1100)
+        .map(|n| format!("{main} refs/tags/{long}{n:04}\n"))
+        .collect();
+    assert!(before.len() > 4 << 20);
+    pack(&repo, "refs/worktree/x", &lone, &before);
+    let repo = stage.clone("plain/repo");
+    link_tree(&repo, "tree");
+    git(&repo, &["pack-refs", "--all"]);
+
+    // A mirror of a local repository has its own refs in packed-refs.
+    let from = stage.root.join("from");
+    let (hub, from_text) = (stage.hub.to_str().unwrap(), from.to_str().unwrap());
+    git(&stage.root, &["clone", "-q", hub, from_text]);
+    git(
+        &from,
+        &["update-ref", "refs/worktree/x", &lone_commit(&from)],
+    );
+    let mirror = stage.dir.join("mirror/repo.git");
+    fs::create_dir_all(mirror.parent().unwrap()).unwrap();
+    let mirror_text = mirror.to_str().unwrap();
+    git(
+        &stage.root,
+        &["clone", "-q", "--mirror", from_text, mirror_text],
+    );
+    let packed = fs::read_to_string(mirror.join("packed-refs")).unwrap();
+    assert!(packed.contains(" refs/worktree/x\n"), "{packed}");
+    git(&mirror, &["remote", "set-url", "origin", hub]);
+    git(&mirror, &["update-ref", "refs/worktree/x", "main"]);
+    link_tree(&mirror, "tree");
+
+    let all = stage.kits(&[]);
+    for (kit, name) in [
+        ("worktree-lone", "worktrees/tree/refs/worktree/x"),
+        ("bisect-lone", "worktrees/tree/refs/bisect/x"),
+        ("rewritten-lone", "worktrees/tree/refs/rewritten/x"),
+        ("long", "worktrees/tree/refs/worktree/x"),
+        ("mirror", "worktrees/tree/refs/worktree/x"),
+    ] {
+        assert_eq!(all.codes(kit), ["unconfirmed"], "{kit}");
+        assert!(all.detail(kit).contains(name), "{}", all.detail(kit));
+    }
+    for of in ["worktree", "bisect", "rewritten"] {
+        let (kit, name) = (format!("{of}-live"), format!("worktrees/tree/refs/{of}/x"));
+        all.assert_safe(&kit);
+        assert_eq!(all.evidence(&kit, &name), ("exact", "main"));
+    }
+    all.assert_safe("plain");
+}
+
 /// Copy the files of the work tree `from`, with `git_file` as its `.git`.
 fn copy_tree(from: &Path, to: &Path, git_file: &str) {
     for name in ["a.txt", "b.txt"] {
