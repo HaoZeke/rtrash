@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -14,6 +15,12 @@ use super::git::{self, Files, Input};
 /// How long a remote may take to list its refs, and to send history.
 const ASK: Duration = Duration::from_secs(60);
 const FETCH: Duration = Duration::from_secs(900);
+
+/// The most KiB of unpacked bundles that a [`Scratch`] takes to another kit.
+const SCRATCH_CAP: u64 = 32 << 10;
+
+/// How much of a bundle is unpacked at first.
+const FIRST_PART: u64 = 256 << 10;
 
 /// How long one answer serves the moves that follow it.
 const RECHECK: Duration = Duration::from_secs(10);
@@ -263,10 +270,41 @@ pub struct Remotes {
     asked: Mutex<HashMap<Url, (Instant, Answer)>>,
     /// The repositories of our own that this run has set up.
     made: Mutex<HashSet<PathBuf>>,
+    /// Those that no check uses now. Kits often have bundles of the same
+    /// history, and an object that is there is not written again.
+    spare: Mutex<Vec<Scratch>>,
+    /// How many of them this run has made.
+    scratches: AtomicUsize,
+    /// Holds them all.
+    unpacked: Scratch,
+}
+
+/// A directory of our own in the state directory for unpacked bundles,
+/// removed when it is dropped.
+pub struct Scratch(PathBuf);
+
+impl Scratch {
+    fn clear(&self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        self.clear();
+    }
 }
 
 impl Remotes {
-    pub fn new(bin: &Path, state: &Path, targets: &[String]) -> Remotes {
+    /// `key` names DIR, whose lock this run holds, so what an earlier run
+    /// left under that name is in no use.
+    pub fn new(bin: &Path, state: &Path, key: &str, targets: &[String]) -> Remotes {
+        let unpacked = Scratch(state.join(format!("unpacked-{key}")));
+        unpacked.clear();
+        // Earlier builds kept the unpacked bundles of all runs here.
+        for width in [40, 64] {
+            Scratch(state.join(format!("bundles-{width}.git"))).clear();
+        }
         Remotes {
             bin: bin.to_path_buf(),
             state: state.to_path_buf(),
@@ -274,7 +312,49 @@ impl Remotes {
             known: Mutex::default(),
             asked: Mutex::default(),
             made: Mutex::default(),
+            spare: Mutex::default(),
+            scratches: AtomicUsize::new(0),
+            unpacked,
         }
+    }
+
+    /// A place for the unpacked bundles of one kit, for [`Remotes::reuse`]
+    /// when its check ends.
+    pub fn scratch(&self) -> Scratch {
+        let spare = self.spare.lock().unwrap_or_else(|e| e.into_inner()).pop();
+        spare.unwrap_or_else(|| {
+            let n = self.scratches.fetch_add(1, Ordering::Relaxed);
+            Scratch(self.unpacked.0.join(n.to_string()))
+        })
+    }
+
+    /// Keep `scratch` for the next kit, unless it is over [`SCRATCH_CAP`].
+    pub fn reuse(&self, scratch: Scratch) {
+        let size = |width: &str| {
+            let dir = scratch.0.join(width);
+            if !crate::util::is_there(&dir) {
+                return Some(0);
+            }
+            let mut c = git::local(&self.bin, &dir, &git::guards());
+            c.args(["count-objects", "-v"]);
+            let out = git::done(git::run(c, Input::None, git::LOCAL).ok()?, "count").ok()?;
+            let out = out.text();
+            let size = out.lines().find_map(|l| l.strip_prefix("size: "))?;
+            size.parse::<u64>().ok()
+        };
+        let sizes = size("40.git").zip(size("64.git"));
+        if sizes.is_some_and(|(a, b)| a + b <= SCRATCH_CAP) {
+            let mut spare = self.spare.lock().unwrap_or_else(|e| e.into_inner());
+            spare.push(scratch);
+        }
+    }
+
+    /// The repository in `scratch` for the objects of `bundle`.
+    fn bundle_repo(&self, scratch: &Scratch, bundle: &git::Bundle) -> Result<PathBuf, String> {
+        let width = if bundle.sha256 { 64 } else { 40 };
+        let dir = scratch.0.join(format!("{width}.git"));
+        self.make_repo(&dir, width)?;
+        Ok(dir)
     }
 
     /// The remote at `url`. The first call asks it for its heads.
@@ -616,10 +696,13 @@ impl Remotes {
 
     /// Whether the pack of the bundle at `path` can be read up to its
     /// checksum. Nothing is unpacked, so a thin pack passes.
-    pub fn reads_whole(&self, path: &Path, bundle: &git::Bundle) -> Result<bool, String> {
-        let width = if bundle.sha256 { 64 } else { 40 };
-        let dir = self.state.join(format!("bundles-{width}.git"));
-        self.make_repo(&dir, width)?;
+    pub fn reads_whole(
+        &self,
+        scratch: &Scratch,
+        path: &Path,
+        bundle: &git::Bundle,
+    ) -> Result<bool, String> {
+        let dir = self.bundle_repo(scratch, bundle)?;
         let size = std::fs::symlink_metadata(path)
             .map_err(|e| e.to_string())?
             .len();
@@ -632,20 +715,18 @@ impl Remotes {
         }
     }
 
-    /// The commits behind the heads of the bundle at `path`. Its pack
-    /// starts with the commits, so a first part of it is unpacked, into a
-    /// repository of our own, and more only while a head is missing. With
-    /// `whole`, all of it is.
+    /// Unpack the bundle at `path` into `scratch` until `enough` says that
+    /// what it needs is there, or all of it was read. A pack starts with its
+    /// commits, then come the trees, and the content of files is last.
     pub fn unpack(
         &self,
+        scratch: &Scratch,
         path: &Path,
         bundle: &git::Bundle,
         on: &[Arc<Remote>],
-        whole: bool,
-    ) -> Result<(Vec<Option<git::Peeled>>, git::Repo), String> {
-        let width = if bundle.sha256 { 64 } else { 40 };
-        let dir = self.state.join(format!("bundles-{width}.git"));
-        self.make_repo(&dir, width)?;
+        enough: &mut dyn FnMut(&git::Repo) -> Result<bool, String>,
+    ) -> Result<git::Repo, String> {
+        let dir = self.bundle_repo(scratch, bundle)?;
         let near = on
             .iter()
             .filter(|r| r.index.get().is_some_and(|i| i.is_ok()))
@@ -656,35 +737,17 @@ impl Remotes {
             .map_err(|e| e.to_string())?
             .len();
         let size = size.saturating_sub(bundle.pack_at);
-        let names: Vec<String> = bundle.heads.iter().map(|(oid, _)| oid.clone()).collect();
-        let mut heads = repo.peel(&names)?;
-        let mut part = if whole { size } else { 256 << 10 };
-        while whole || heads.iter().any(Option::is_none) {
+        let mut part = 0;
+        while !enough(&repo)? && part < size {
+            part = part.saturating_mul(8).max(FIRST_PART);
             let mut c = repo.command();
             c.args(["unpack-objects", "-q", "-r"]);
             let part_of = Input::Part(path, bundle.pack_at, part.min(size));
             // A cut or a thin pack ends with an error after the objects
             // that could be read were written.
             git::run(c, part_of, FETCH)?;
-            heads = repo.peel(&names)?;
-            if part >= size {
-                break;
-            }
-            part = part.saturating_mul(8);
         }
-        Ok((heads, repo))
-    }
-
-    /// Drop the unpacked bundle objects of runs more than 2 weeks ago.
-    pub fn tidy(&self) {
-        for width in [40, 64] {
-            let dir = self.state.join(format!("bundles-{width}.git"));
-            if crate::util::is_there(&dir) {
-                let mut c = git::local(&self.bin, &dir, &git::guards());
-                c.args(["prune", "--expire=2.weeks.ago"]);
-                let _ = git::run(c, Input::None, git::LOCAL);
-            }
-        }
+        Ok(repo)
     }
 }
 

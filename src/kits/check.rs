@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use super::git::{self, Change, Files, Peeled, Repo};
 use super::mbox::{self, Patch};
-use super::remote::{BadUrl, Match, Remote, Remotes, Url};
+use super::remote::{BadUrl, Match, Remote, Remotes, Scratch, Url};
 use super::walk::{Blocked, Kind, Stores, Tree};
 
 /// Why a kit is refused.
@@ -168,6 +168,47 @@ struct Item {
     any: bool,
 }
 
+/// The files of a kit that no repository of it holds, and which of them have
+/// the content of a file in a confirmed commit.
+struct Loose {
+    files: Vec<(usize, String)>,
+    /// Their blob ids by the width of an id, so each file is read once.
+    ids: HashMap<usize, Vec<String>>,
+    /// The commits that were compared.
+    seen: HashSet<String>,
+    known: HashSet<usize>,
+}
+
+impl Loose {
+    fn is_done(&self) -> bool {
+        self.known.len() == self.files.len()
+    }
+
+    /// Compare with `there`, the files of `commit`. The first call for a
+    /// width hashes the loose files in `repo`.
+    fn compare(&mut self, commit: &str, there: &Files, repo: &Repo) -> Result<(), String> {
+        let width = commit.len();
+        if !self.ids.contains_key(&width) {
+            let paths: String = self.files.iter().map(|(_, p)| format!("{p}\n")).collect();
+            let hash = ["hash-object", "--no-filters", "--stdin-paths"];
+            let out = repo.git(&hash, git::Input::Text(paths))?.text();
+            let ids: Vec<String> = out.lines().map(str::to_string).collect();
+            if ids.len() != self.files.len() {
+                return Err("git hash-object gave a short answer".to_string());
+            }
+            self.ids.insert(width, ids);
+        }
+        let blobs: HashSet<&String> = there.values().collect();
+        for ((at, _), id) in self.files.iter().zip(&self.ids[&width]) {
+            if blobs.contains(id) {
+                self.known.insert(*at);
+            }
+        }
+        self.seen.insert(commit.to_string());
+        Ok(())
+    }
+}
+
 struct Run<'a> {
     c: &'a Checker<'a>,
     tree: &'a Tree,
@@ -178,10 +219,19 @@ struct Run<'a> {
     opened: Vec<Opened>,
     /// Where each `.git` file points.
     git_files: Vec<(usize, PathBuf)>,
+    /// Where the bundles are unpacked.
+    scratch: &'a Scratch,
 }
 
 impl Checker<'_> {
     pub fn check(&self, tree: &Tree, top: usize) -> Verdict {
+        let scratch = self.remotes.scratch();
+        let verdict = self.check_in(&scratch, tree, top);
+        self.remotes.reuse(scratch);
+        verdict
+    }
+
+    fn check_in(&self, scratch: &Scratch, tree: &Tree, top: usize) -> Verdict {
         let mut run = Run {
             c: self,
             tree,
@@ -191,6 +241,7 @@ impl Checker<'_> {
             used: BTreeMap::new(),
             opened: Vec::new(),
             git_files: Vec::new(),
+            scratch,
         };
         run.structure();
         // Git opens what the pointers name, so none runs while one names a
@@ -876,7 +927,7 @@ impl Run<'_> {
     fn bundle(&mut self, at: usize) -> Result<(), String> {
         let path = self.tree.path(at);
         let bundle = git::Bundle::read(&path)?;
-        if !self.c.remotes.reads_whole(&path, &bundle)? {
+        if !self.c.remotes.reads_whole(self.scratch, &path, &bundle)? {
             let rel = self.rel(at);
             self.refuse("bundle-unreadable", format!("the pack of {rel} is damaged"));
             return Ok(());
@@ -910,16 +961,21 @@ impl Run<'_> {
         if open.is_empty() {
             return Ok(());
         }
-        let left = git::Bundle {
-            heads: open,
-            ..bundle
+        let names: Vec<String> = open.iter().map(|(oid, _)| oid.clone()).collect();
+        let mut peeled = Vec::new();
+        let mut read = |repo: &Repo| {
+            peeled = repo.peel(&names)?;
+            Ok(peeled.iter().all(Option::is_some))
         };
-        let (peeled, repo) = self.c.remotes.unpack(&path, &left, &remotes, false)?;
+        let repo = self
+            .c
+            .remotes
+            .unpack(self.scratch, &path, &bundle, &remotes, &mut read)?;
         self.opened.push(Opened {
             repo,
             confirmed: Vec::new(),
         });
-        for ((oid, name), p) in left.heads.iter().zip(peeled) {
+        for ((oid, name), p) in open.iter().zip(peeled) {
             let Some(p) = p else {
                 return Err(format!("the commit of {name} ({oid:.12}) cannot be read"));
             };
@@ -1114,77 +1170,92 @@ impl Run<'_> {
 
     /// Which of `files` have the content of a blob in a confirmed tree. A
     /// remote that did not answer may do so the next time.
-    fn known_blobs(&mut self, files: &[usize]) -> Vec<usize> {
+    fn known_blobs(&mut self, files: &[usize]) -> HashSet<usize> {
         let tree = self.tree;
-        let files: Vec<(usize, String)> = files
+        let files = files
             .iter()
             .filter(|&&at| tree.is(at, Kind::File))
             .map(|&at| (at, crate::util::str_from_os_ref(tree.path(at).as_os_str())))
             .filter(|(_, path)| !path.contains(['\n', '\r', '"']))
             .collect();
-        let mut known = Vec::new();
-        let failed = std::cell::Cell::new(false);
-        type Blobs<'a> = &'a dyn Fn(&str) -> Result<Files, String>;
-        let mut look = |repo: &Repo, blobs: Blobs, commits: &[String]| {
-            if files.iter().all(|(at, _)| known.contains(at)) {
-                return;
-            }
-            let paths: String = files.iter().map(|(_, p)| format!("{p}\n")).collect();
-            let hash = ["hash-object", "--no-filters", "--stdin-paths"];
-            let Ok(out) = repo.git(&hash, git::Input::Text(paths)) else {
-                return;
-            };
-            for commit in commits {
-                let Ok(blobs) = blobs(commit) else {
+        let mut loose = Loose {
+            files,
+            ids: HashMap::new(),
+            seen: HashSet::new(),
+            known: HashSet::new(),
+        };
+        if self.match_blobs(&mut loose).is_err() {
+            self.v.passing = true;
+        }
+        loose.known
+    }
+
+    fn match_blobs(&mut self, loose: &mut Loose) -> Result<(), String> {
+        super::pause::pause("blobs");
+        for o in std::mem::take(&mut self.opened) {
+            for commit in &o.confirmed {
+                if loose.is_done() {
+                    return Ok(());
+                }
+                if loose.seen.contains(commit) {
                     continue;
-                };
-                let blobs: HashSet<&String> = blobs.values().collect();
-                for ((at, _), oid) in files
-                    .iter()
-                    .zip(crate::util::str_from_bytes(out.out.clone()).lines())
-                {
-                    if blobs.contains(&oid.to_string()) {
-                        known.push(*at);
+                }
+                if let Ok(files) = git::files(&o.repo, commit) {
+                    loose.compare(commit, &files, &o.repo)?;
+                }
+            }
+        }
+        let remotes: Vec<Arc<Remote>> = self.used.values().map(|(r, _)| r.clone()).collect();
+        for at in self.all().filter(|&at| is_bundle(self.tree, at)) {
+            let rel = self.rel(at);
+            let ends = self.v.evidence.iter();
+            let ends = ends.filter(|e| e.repo == rel && !loose.seen.contains(&e.local));
+            let ends: Vec<Evidence> = ends.cloned().collect();
+            if ends.is_empty() || self.tree.len(at) > PACK_CAP {
+                continue;
+            }
+            if loose.is_done() {
+                return Ok(());
+            }
+            let path = self.tree.path(at);
+            let mut lists: HashMap<&String, Files> = HashMap::new();
+            let mut read = |repo: &Repo| {
+                for e in &ends {
+                    if !lists.contains_key(&e.local) {
+                        lists.extend(git::files(repo, &e.local).ok().map(|f| (&e.local, f)));
+                    }
+                }
+                Ok(ends.iter().all(|e| lists.contains_key(&e.local)))
+            };
+            let unpack = |b: git::Bundle| {
+                let to = self.scratch;
+                self.c.remotes.unpack(to, &path, &b, &remotes, &mut read)
+            };
+            let Ok(repo) = git::Bundle::read(&path).and_then(unpack) else {
+                continue;
+            };
+            for e in &ends {
+                if let Some(files) = lists.get(&e.local) {
+                    loose.compare(&e.local, files, &repo)?;
+                    continue;
+                }
+                // A thin bundle has its trees as deltas of trees it leaves
+                // out. The remote has a commit with the same tree.
+                for remote in remotes.iter().filter(|r| r.url.shown == e.remote) {
+                    if loose.is_done() {
+                        return Ok(());
+                    }
+                    if loose.seen.contains(&e.local) {
+                        break;
+                    }
+                    match self.c.remotes.files(remote, &e.found.commit) {
+                        Ok(files) => loose.compare(&e.local, &files, &repo)?,
+                        Err(_) => self.v.passing = true,
                     }
                 }
             }
-        };
-        if files.is_empty() {
-            return known;
         }
-        for o in &self.opened {
-            look(&o.repo, &|commit| git::files(&o.repo, commit), &o.confirmed);
-        }
-        let remotes: Vec<Arc<Remote>> = self.used.values().map(|(r, _)| r.clone()).collect();
-        for at in self.all().filter(|&at| is_bundle(tree, at)) {
-            let rel = self.rel(at);
-            let mut ends = self.v.evidence.iter().filter(|e| e.repo == rel);
-            let commits: Vec<String> = ends.by_ref().map(|e| e.local.clone()).collect();
-            let path = tree.path(at);
-            if commits.is_empty() || tree.len(at) > PACK_CAP {
-                continue;
-            }
-            let whole = git::Bundle::read(&path)
-                .and_then(|b| self.c.remotes.unpack(&path, &b, &remotes, true));
-            let Ok((_, repo)) = whole else {
-                continue;
-            };
-            look(&repo, &|commit| git::files(&repo, commit), &commits);
-            // A thin bundle has its trees as deltas of trees it leaves out.
-            for remote in &remotes {
-                let there = self.v.evidence.iter().filter(|e| e.repo == rel);
-                let there = there.filter(|e| e.remote == remote.url.shown);
-                let commits: Vec<String> = there.map(|e| e.found.commit.clone()).collect();
-                let files = |commit: &str| {
-                    let files = self.c.remotes.files(remote, commit);
-                    failed.set(failed.get() || files.is_err());
-                    files
-                };
-                look(&repo, &files, &commits);
-            }
-        }
-        self.v.passing |= failed.get();
-        known
+        Ok(())
     }
 
     fn finish(mut self) -> Verdict {

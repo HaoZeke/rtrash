@@ -1121,6 +1121,10 @@ PERMANENT_ALLOW = {
     ("fastdelete.rs", "wipe_children_parallel"): (1, PRIMITIVE),
     ("fastdelete.rs", "wipe_pair"): (1, PRIMITIVE),
     ("finder_total.rs", "prune_stale"): (1, OWN),
+    ("kits/remote.rs", "clear"): (
+        1,
+        OWN + ": the unpacked bundle objects in the state directory of kits",
+    ),
     ("reap_timer.rs", "remove"): (1, OWN + ": the timer unit files it installed"),
     ("restore.rs", "restore_one_to"): (1, "the record of the restored item"),
     ("setup.rs", "link_multicall"): (1, OWN),

@@ -817,7 +817,7 @@ fn run_inner(prog: &str, args: &Args) -> Result<i32, i32> {
         remotes: args.remotes.clone(),
         sidecars: args.sidecars.clone(),
     };
-    let remotes = remote::Remotes::new(&bin, &state, &args.targets);
+    let remotes = remote::Remotes::new(&bin, &state, &key, &args.targets);
     let (holders, hidden) = holders_in(&dir);
     if hidden > 0 {
         let hint = if as_root() { "" } else { "; root can" };
@@ -889,7 +889,6 @@ fn run_inner(prog: &str, args: &Args) -> Result<i32, i32> {
     } else if args.trash {
         code = remove::run(prog, args, &judge, &mut kits);
     }
-    remotes.tidy();
     if args.json {
         println!("{}", json(&dir, args, &kits, (other, missed), hidden));
     } else {

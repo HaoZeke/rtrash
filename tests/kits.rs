@@ -414,8 +414,7 @@ fn a_commit_left_only_as_the_base_of_a_stash_is_refused() {
     assert!(all.detail("kit").contains("refs/stash@{0}^1"));
 }
 
-/// The first bundles of a run share one new repository in the state
-/// directory, and each of several threads needs it at once.
+/// Several threads fetch the history of one remote at once.
 #[test]
 fn bundles_checked_at_once_wait_for_their_shared_repository() {
     if !common::have_git() {
@@ -964,23 +963,28 @@ fn a_thin_bundle_whose_tree_is_a_delta_is_checked() {
     }
 }
 
-/// Run with a git first on PATH that notes its arguments, one line a call.
-fn counted(stage: &Stage, args: &[&str]) -> (Value, Vec<String>) {
+/// A run with a git first on PATH that runs the shell line `first` before
+/// the real one.
+fn with_git(stage: &Stage, first: &str, args: &[&str]) -> Command {
     use std::os::unix::fs::PermissionsExt;
-    let (bin, calls) = (stage.root.join("bin"), stage.root.join("calls"));
+    let bin = stage.root.join("bin");
     let path = std::env::var("PATH").unwrap();
-    let script = format!(
-        "#!/bin/sh\necho \"$*\" >> '{}'\nPATH='{path}' exec git \"$@\"\n",
-        calls.display()
-    );
+    let script = format!("#!/bin/sh\n{first}\nPATH='{path}' exec git \"$@\"\n");
     write(&bin.join("git"), &script);
     fs::set_permissions(bin.join("git"), fs::Permissions::from_mode(0o755)).unwrap();
-    write(&calls, "");
     let mut c = stage.command(&["--json", "--older-than=0s"]);
     c.args(args)
         .arg(&stage.dir)
         .env("PATH", format!("{}:{path}", bin.display()));
-    let (out, json) = report(&mut c);
+    c
+}
+
+/// The report of a run and the arguments of each git it started.
+fn counted(stage: &Stage, args: &[&str]) -> (Value, Vec<String>) {
+    let calls = stage.root.join("calls");
+    write(&calls, "");
+    let note = format!("echo \"$*\" >> '{}'", calls.display());
+    let (out, json) = report(&mut with_git(stage, &note, args));
     assert!(out.status.success(), "{}", common::stderr_text(&out));
     let calls = fs::read_to_string(&calls).unwrap();
     (json, calls.lines().map(str::to_string).collect())
@@ -1001,6 +1005,124 @@ fn a_cached_run_starts_git_once() {
     assert_eq!(json["totals"]["cached"], 5);
     assert_eq!(calls.len(), 1, "{calls:?}");
     assert!(calls[0].contains("ls-remote"), "{calls:?}");
+}
+
+/// A kit of 2 clones and 3 bundles, with 2 remotes that have none of them.
+/// `known` has only copies of files that the first clone has.
+#[test]
+fn the_loose_files_of_a_kit_are_hashed_once() {
+    if !common::have_git() {
+        return;
+    }
+    let stage = Stage::new("hash-once");
+    let mut args: Vec<String> = Vec::new();
+    for name in ["e1", "e2"] {
+        let empty = stage.bare(name);
+        git(
+            &stage.seed,
+            &[
+                "push",
+                "-q",
+                empty.to_str().unwrap(),
+                "main~1:refs/heads/main",
+            ],
+        );
+        args.push(format!("--remote={}", empty.display()));
+    }
+    args.push(format!("--remote={}", stage.hub.display()));
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let kit = |name: &str| {
+        stage.clone(&format!("{name}/one"));
+        stage.clone(&format!("{name}/two"));
+        for n in 0..3 {
+            commit(&stage.seed, "n.txt", &format!("{name} {n}\n"));
+            let to = stage.dir.join(format!("{name}/{n}.bundle"));
+            let to = to.to_str().unwrap();
+            git(&stage.seed, &["bundle", "create", "-q", to, "main"]);
+        }
+        stage.publish("main");
+        write(&stage.dir.join(name).join("b.txt"), "two\n");
+    };
+    let hashed = |calls: &[String]| calls.iter().filter(|c| c.contains("hash-object")).count();
+    let unpacked = |calls: &[String]| {
+        let whole = calls.iter().filter(|c| c.contains("unpack-objects -q"));
+        whole.count()
+    };
+
+    kit("known");
+    let (json, calls) = counted(&stage, &args);
+    let dir = stage.dir.clone();
+    Report { dir, json }.assert_safe("known");
+    assert_eq!((hashed(&calls), unpacked(&calls)), (1, 0), "{calls:#?}");
+
+    fs::remove_dir_all(stage.dir.join("known")).unwrap();
+    kit("other");
+    write(&stage.dir.join("other/c.txt"), "in no commit\n");
+    write(&stage.dir.join("other/n.txt"), "other 1\n");
+    let (json, calls) = counted(&stage, &args);
+    let dir = stage.dir.clone();
+    let all = Report { dir, json };
+    let reasons = all.kit("other")["reasons"].as_array().unwrap();
+    assert_eq!(reasons.len(), 1, "{reasons:#?}");
+    assert_eq!(reasons[0]["detail"], "c.txt");
+    assert_eq!(hashed(&calls), 1, "{calls:#?}");
+
+    // With no confirmed commit there is nothing to compare.
+    commit(&stage.seed, "n.txt", "not pushed\n");
+    fs::remove_dir_all(stage.dir.join("other")).unwrap();
+    let to = stage.dir.join("none/kit.bundle");
+    write(&stage.dir.join("none/c.txt"), "in no commit\n");
+    let to = to.to_str().unwrap();
+    git(&stage.seed, &["bundle", "create", "-q", to, "main"]);
+    let (json, calls) = counted(&stage, &args);
+    let dir = stage.dir.clone();
+    let all = Report { dir, json };
+    assert_eq!(all.codes("none"), ["unconfirmed", "other-file"]);
+    assert_eq!(hashed(&calls), 0, "{calls:#?}");
+}
+
+/// The objects of a bundle are for the checks of the run alone.
+#[test]
+fn unpacked_bundles_leave_the_state_directory() {
+    if !common::have_git() {
+        return;
+    }
+    let stage = Stage::new("unpacked");
+    let kit = stage.dir.join("kit");
+    fs::create_dir(&kit).unwrap();
+    let to = kit.join("kit.bundle");
+    let to = to.to_str().unwrap();
+    git(&stage.seed, &["bundle", "create", "-q", to, "main"]);
+    write(&kit.join("b.txt"), "two\n");
+    let state = stage.root.join("kept");
+    let names = || {
+        let names = fs::read_dir(&state).unwrap();
+        names
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|n| {
+                !["lock-", "verdicts-", "remote-"]
+                    .iter()
+                    .any(|p| n.starts_with(p))
+            })
+            .collect::<Vec<_>>()
+    };
+    let hub = format!("--remote={}", stage.hub.display());
+    let at = format!("--state-dir={}", state.display());
+    let stop = |place: &str| {
+        let run = paused(&stage, place, &["--time-budget=10m", &hub, &at]);
+        (names(), run)
+    };
+    // A run that is killed leaves them for the next one to remove.
+    let (left, (mut run, mark)) = stop("blobs");
+    assert_eq!(left.len(), 1, "{left:?}");
+    run.kill().unwrap();
+    run.wait().unwrap();
+    fs::remove_file(mark).unwrap();
+    assert_eq!(names(), left);
+    // Earlier builds kept theirs.
+    write(&state.join("bundles-40.git/objects/00/11"), "");
+    stage.kits(&[&hub, &at]).assert_safe("kit");
+    assert_eq!(names(), Vec::<String>::new());
 }
 
 /// The answer of the scan can be as old as the scan is long, so the removal
