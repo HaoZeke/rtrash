@@ -3969,14 +3969,24 @@ The verdicts are written about every 5 seconds and at the end, so a run that
 is stopped or killed keeps them for the next one.
 .TP
 .BI \-\-time\-budget =DURATION
-Start no new check after this long, such as 90s, 30m or 2h.
-A check that is under way ends first.
+End the checks after this long, such as 90s, 30m or 2h.
+A check that is under way stops at its next repository, bundle, remote or
+file, and gives no verdict.
+A git call that is under way ends first.
 When an entry of
 .I DIR
 is left, nothing is moved, the exit status is 3, and the count is on stderr
 and in the totals as
 .IR not_reached .
-The next run starts with the entries that have no verdict yet.
+The next run starts with the entries that no run has looked at, then takes
+those whose check was cut.
+A kit whose check used most of the time in 2 runs and did not end is refused
+with
+.BR time\-budget .
+That lasts until the kit changes or a run has more time or no budget, and
+such a kit cuts no further run.
+One such run is enough for a kit that is refused for its age, a holder, a hold
+marker or a keep list as well.
 Once every entry is checked, the budget does not cut the moves short.
 .TP
 .BI \-\-trash\-dir =PATH
@@ -4072,6 +4082,11 @@ mount or trash.
 The repository's configuration includes a file, a
 .I .git
 is no repository, a bundle cannot be read, or Git LFS objects are there.
+.TP
+.B time\-budget
+Earlier runs with
+.B \-\-time\-budget
+did not end the check of the kit, and this run has no more time than they had.
 .TP
 .BR unreadable ", " git\-error ", " changed
 A read or a git call failed, or the kit or its remote changed before the

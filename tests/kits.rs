@@ -2193,6 +2193,92 @@ fn a_run_past_its_time_budget_moves_nothing_and_the_next_goes_on() {
     }
 }
 
+/// The first entry needs more than any run has. The others are judged all
+/// the same, and then the runs refuse that one and end.
+#[test]
+fn a_kit_larger_than_the_time_budget_holds_up_no_other() {
+    if !common::have_git() {
+        return;
+    }
+    let stage = Stage::new("budget-large");
+    let large = stage.dir.join("a-large");
+    fs::create_dir(&large).unwrap();
+    let to = large.join("kit.bundle");
+    let to = to.to_str().unwrap();
+    git(&stage.seed, &["bundle", "create", "-q", to, "main"]);
+    write(&large.join("note.txt"), "in no commit\n");
+    stage.clone("b");
+    stage.clone("c");
+    let hub = format!("--remote={}", stage.hub.display());
+    let slow = "case \"$*\" in *hash-object*) sleep 20 ;; esac";
+    let dir = stage.dir.clone();
+    let mut cuts = 0;
+    let all = loop {
+        let args = ["--trash", "--time-budget=6s", &hub];
+        let mut run = with_git(&stage, slow, &args);
+        let (out, json) = report(run.env("RAYON_NUM_THREADS", "1"));
+        let dir = dir.clone();
+        let all = Report { dir, json };
+        if out.status.success() {
+            break all;
+        }
+        assert_eq!(out.status.code(), Some(3), "{}", common::stderr_text(&out));
+        assert!(all.find("a-large").is_none(), "{:#}", all.json);
+        for name in ["a-large", "b", "c"] {
+            assert!(stage.dir.join(name).is_dir(), "{name}");
+        }
+        cuts += 1;
+        assert!(cuts < 10, "{:#}", all.json);
+    };
+    assert!(cuts >= 2, "one cut is not enough to give up");
+    assert_eq!(all.codes("a-large"), ["time-budget"]);
+    assert_eq!(all.kit("a-large")["cached"], false);
+    assert!(large.is_dir());
+    for name in ["b", "c"] {
+        assert_eq!(all.kit(name)["action"], "trashed", "{name}");
+    }
+    // Neither a cut nor that refusal is a verdict.
+    let all = stage.kits(&["--time-budget=10m", &hub]);
+    assert_eq!(all.codes("a-large"), ["other-file"]);
+    assert_eq!(all.kit("a-large")["cached"], false);
+    let all = stage.kits(&["--time-budget=6s", &hub]);
+    assert_eq!(all.codes("a-large"), ["other-file"]);
+    assert_eq!(all.kit("a-large")["cached"], true);
+}
+
+/// Its files are not the same in any 2 runs, so each cut is its first.
+#[test]
+fn a_large_kit_that_keeps_changing_holds_up_no_other() {
+    if !common::have_git() {
+        return;
+    }
+    let stage = Stage::new("budget-change");
+    let large = stage.dir.join("a-large");
+    fs::create_dir(&large).unwrap();
+    let to = large.join("kit.bundle");
+    let to = to.to_str().unwrap();
+    git(&stage.seed, &["bundle", "create", "-q", to, "main"]);
+    stage.clone("b");
+    let hub = format!("--remote={}", stage.hub.display());
+    let slow = "case \"$*\" in *hash-object*) sleep 20 ;; esac";
+    let mut cuts = 0;
+    let all = loop {
+        write(&large.join("note.txt"), &format!("in no commit {cuts}\n"));
+        let args = ["--older-than=1h", "--time-budget=6s", &hub];
+        let mut run = with_git(&stage, slow, &args);
+        let (out, json) = report(run.env("RAYON_NUM_THREADS", "1"));
+        let dir = stage.dir.clone();
+        if out.status.success() {
+            break Report { dir, json };
+        }
+        assert_eq!(out.status.code(), Some(3), "{}", common::stderr_text(&out));
+        cuts += 1;
+        assert!(cuts < 10, "{json:#}");
+    };
+    assert_eq!(all.codes("a-large"), ["time-budget", "young"]);
+    assert_eq!(all.codes("b"), ["young"]);
+}
+
 #[test]
 fn a_second_run_on_the_same_dir_ends_at_once() {
     if !common::have_git() {
@@ -2527,6 +2613,17 @@ fn bad_command_lines_and_directories() {
             common::stderr_text(&out)
         );
     }
+    let help = stage.command(&["--help"]).output().unwrap();
+    let text = String::from_utf8(help.stdout).unwrap();
+    assert!(text.contains("whose check used most of the time"), "{text}");
+    assert!(
+        text.contains("in 2 runs and did not end is refused with"),
+        "{text}"
+    );
+    assert!(
+        text.contains("time-budget, until the kit changes"),
+        "{text}"
+    );
     let state = stage.home.join("open");
     fs::create_dir(&state).unwrap();
     use std::os::unix::fs::PermissionsExt;

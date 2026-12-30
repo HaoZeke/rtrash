@@ -402,7 +402,7 @@ export extern "rtrash kits" [
     --hold-marker: string  # one more file name that holds its directory (repeatable)
     --state-dir: path  # where the verdicts and the run lock live
     --no-cache  # check every kit again
-    --time-budget: string  # start no new check after this long
+    --time-budget: string  # end the checks after this long
     --trash-dir: string  # with --trash, put into this trash root
     --home-only  # with --trash, use the home trash
     --help  # display this help and exit

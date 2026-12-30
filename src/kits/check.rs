@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use super::git::{self, Change, Files, Peeled, Repo};
 use super::mbox::{self, Patch};
@@ -60,9 +61,9 @@ pub struct Verdict {
 
 impl Verdict {
     /// Whether git must not run in the kit: its files lead git to a place
-    /// that is not read.
+    /// that is not read, or nobody looked where they lead.
     pub fn stops_git(&self) -> bool {
-        let stop = ["stores-link", "unreadable", "config-include"];
+        let stop = ["stores-link", "unreadable", "config-include", "time-budget"];
         self.reasons.iter().any(|r| stop.contains(&&*r.code))
     }
 }
@@ -95,7 +96,12 @@ pub struct Checker<'a> {
     pub stores: &'a Stores,
     pub remotes: &'a Remotes,
     pub rules: &'a Rules,
+    /// When the time budget ends.
+    pub deadline: Option<Instant>,
 }
+
+/// How long it may take to hash the loose files of a kit.
+const HASH: Duration = Duration::from_secs(900);
 
 /// The most reasons one kit lists.
 const REASON_CAP: usize = 40;
@@ -187,13 +193,21 @@ impl Loose {
     }
 
     /// Compare with `there`, the files of `commit`. The first call for a
-    /// width hashes the loose files in `repo`.
-    fn compare(&mut self, commit: &str, there: &Files, repo: &Repo) -> Result<(), String> {
+    /// width hashes the loose files in `repo`, for at most `limit`.
+    fn compare(
+        &mut self,
+        commit: &str,
+        there: &Files,
+        repo: &Repo,
+        limit: Duration,
+    ) -> Result<(), String> {
         let width = commit.len();
         if !self.ids.contains_key(&width) {
             let paths: String = self.files.iter().map(|(_, p)| format!("{p}\n")).collect();
-            let hash = ["hash-object", "--no-filters", "--stdin-paths"];
-            let out = repo.git(&hash, git::Input::Text(paths))?.text();
+            let mut c = repo.command();
+            c.args(["hash-object", "--no-filters", "--stdin-paths"]);
+            let out = git::run(c, git::Input::Text(paths), limit)?;
+            let out = git::done(out, "hash-object")?.text();
             let ids: Vec<String> = out.lines().map(str::to_string).collect();
             if ids.len() != self.files.len() {
                 return Err("git hash-object gave a short answer".to_string());
@@ -223,17 +237,28 @@ struct Run<'a> {
     git_files: Vec<(usize, PathBuf)>,
     /// Where the bundles are unpacked.
     scratch: &'a Scratch,
+    /// The run ended before this check did, so there is no verdict.
+    cut: bool,
 }
 
 impl Checker<'_> {
-    pub fn check(&self, tree: &Tree, top: usize) -> Verdict {
+    /// Whether the run is over: no check starts or goes on.
+    pub fn ends(&self) -> bool {
+        super::stopped() || self.deadline.is_some_and(|d| Instant::now() >= d)
+    }
+
+    /// The verdict on the kit at `top`, or `None` when the run ended first.
+    pub fn check(&self, tree: &Tree, top: usize) -> Option<Verdict> {
+        if self.ends() {
+            return None;
+        }
         let scratch = self.remotes.scratch();
         let verdict = self.check_in(&scratch, tree, top);
         self.remotes.reuse(scratch);
         verdict
     }
 
-    fn check_in(&self, scratch: &Scratch, tree: &Tree, top: usize) -> Verdict {
+    fn check_in(&self, scratch: &Scratch, tree: &Tree, top: usize) -> Option<Verdict> {
         let mut run = Run {
             c: self,
             tree,
@@ -244,6 +269,7 @@ impl Checker<'_> {
             opened: Vec::new(),
             git_files: Vec::new(),
             scratch,
+            cut: false,
         };
         run.structure();
         // Git opens what the pointers name, so none runs while one names a
@@ -251,7 +277,7 @@ impl Checker<'_> {
         if !run.v.stops_git() {
             run.contents();
         }
-        run.finish()
+        (!run.cut).then(|| run.finish())
     }
 
     /// Whether the remotes that `v` rests on answer in this run with the
@@ -367,6 +393,12 @@ impl Run<'_> {
         } else {
             self.left_out += 1;
         }
+    }
+
+    /// Whether to stop short of a verdict. Asked before each piece of work.
+    fn stops(&mut self) -> bool {
+        self.cut |= self.c.ends();
+        self.cut
     }
 
     /// A git run or a read that failed: refused, and tried again next run.
@@ -552,12 +584,18 @@ impl Run<'_> {
         }
         let git_dirs: Vec<usize> = self.all().filter(|&at| tree.is_git_dir(at)).collect();
         for &at in &git_dirs {
+            if self.stops() {
+                return;
+            }
             if let Err(e) = self.repository(at, &works) {
                 self.failed("git-error", format!("{}: {e}", self.rel(at)));
             }
         }
         for at in self.all() {
             if is_bundle(tree, at) && !in_refs(tree, at, &git_dirs) {
+                if self.stops() {
+                    return;
+                }
                 if let Err(e) = self.bundle(at) {
                     self.failed("bundle-unreadable", format!("{}: {e}", self.rel(at)));
                 }
@@ -826,6 +864,9 @@ impl Run<'_> {
         }
         let mut remotes: Vec<Arc<Remote>> = Vec::new();
         for url in found {
+            if self.stops() {
+                return None;
+            }
             if !remotes.iter().any(|r| r.url == url) {
                 remotes.push(self.c.remotes.get(&url));
             }
@@ -844,6 +885,9 @@ impl Run<'_> {
         let mut failure = None;
         for stage in 0..if any { 2 } else { 1 } {
             for remote in remotes {
+                if self.stops() {
+                    return Err("the run ended".to_string());
+                }
                 let wide = stage == 1;
                 let used = self.used.entry(remote.url.clone());
                 let used = used.or_insert_with(|| (remote.clone(), false));
@@ -1054,6 +1098,9 @@ impl Run<'_> {
         }
         let mut open = Vec::new();
         for at in loose {
+            if self.stops() {
+                return;
+            }
             match self.allowed(at) {
                 Ok(true) => {}
                 Ok(false) => open.push(at),
@@ -1064,6 +1111,9 @@ impl Run<'_> {
             return;
         }
         let known = self.known_blobs(&open);
+        if self.cut {
+            return;
+        }
         for at in open {
             if !known.contains(&at) {
                 self.refuse("other-file", self.rel(at));
@@ -1221,22 +1271,27 @@ impl Run<'_> {
         };
         if self.match_blobs(&mut loose).is_err() {
             self.v.passing = true;
+            self.stops();
         }
         loose.known
     }
 
     fn match_blobs(&mut self, loose: &mut Loose) -> Result<(), String> {
         super::pause::pause("blobs");
+        let limit = |c: &Checker| {
+            let left = |d: Instant| d.saturating_duration_since(Instant::now());
+            c.deadline.map_or(HASH, |d| left(d).min(HASH))
+        };
         for o in std::mem::take(&mut self.opened) {
             for commit in &o.confirmed {
-                if loose.is_done() {
+                if loose.is_done() || self.stops() {
                     return Ok(());
                 }
                 if loose.seen.contains(commit) {
                     continue;
                 }
                 if let Ok(files) = git::files(&o.repo, commit) {
-                    loose.compare(commit, &files, &o.repo)?;
+                    loose.compare(commit, &files, &o.repo, limit(self.c))?;
                 }
             }
         }
@@ -1249,7 +1304,7 @@ impl Run<'_> {
             if ends.is_empty() || self.tree.len(at) > PACK_CAP {
                 continue;
             }
-            if loose.is_done() {
+            if loose.is_done() || self.stops() {
                 return Ok(());
             }
             let path = self.tree.path(at);
@@ -1271,20 +1326,20 @@ impl Run<'_> {
             };
             for e in &ends {
                 if let Some(files) = lists.get(&e.local) {
-                    loose.compare(&e.local, files, &repo)?;
+                    loose.compare(&e.local, files, &repo, limit(self.c))?;
                     continue;
                 }
                 // A thin bundle has its trees as deltas of trees it leaves
                 // out. The remote has a commit with the same tree.
                 for remote in remotes.iter().filter(|r| r.url.shown == e.remote) {
-                    if loose.is_done() {
+                    if loose.is_done() || self.stops() {
                         return Ok(());
                     }
                     if loose.seen.contains(&e.local) {
                         break;
                     }
                     match self.c.remotes.files(remote, &e.found.commit) {
-                        Ok(files) => loose.compare(&e.local, &files, &repo)?,
+                        Ok(files) => loose.compare(&e.local, &files, &repo, limit(self.c))?,
                         Err(_) => self.v.passing = true,
                     }
                 }

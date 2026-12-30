@@ -102,6 +102,8 @@ pub struct Cache {
     head: String,
     /// The verdicts of earlier runs, and whether this one may use them.
     kept: HashMap<String, Kept>,
+    /// The checks that the time budget cut in earlier runs, by kit.
+    cuts: HashMap<String, Cut>,
     read: bool,
     now: Mutex<Now>,
 }
@@ -113,9 +115,31 @@ struct Kept {
     verdict: Verdict,
 }
 
+/// A check of a run with a time budget that gave no verdict to keep, since
+/// the budget cut it or something failed. It orders the next run, and at
+/// most it refuses the kit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Cut {
+    entry: OsString,
+    of: String,
+    /// The smallest budget of the runs in `times`, in seconds.
+    budget: u64,
+    /// How many runs gave the check most of their time and then cut it.
+    times: u32,
+}
+
+impl Cut {
+    /// Whether a run with `budget` has no use in trying again. One run is
+    /// not enough, since it may have fetched the history of a remote.
+    fn is_final(&self, budget: u64) -> bool {
+        self.times >= 2 && budget <= self.budget
+    }
+}
+
 /// What this run has judged.
 struct Now {
     made: BTreeMap<String, (String, Verdict)>,
+    cuts: BTreeMap<String, Cut>,
     /// The entries whose earlier verdicts are replaced.
     finished: HashSet<OsString>,
     next_save: Instant,
@@ -129,16 +153,28 @@ impl Cache {
         let mut text = Vec::new();
         let took = crate::util::open_regular_nofollow(&file)
             .and_then(|f| f.take(FILE_CAP as u64).read_to_end(&mut text));
-        let mut kept = HashMap::new();
+        let (mut kept, mut cuts) = (HashMap::new(), HashMap::new());
         if took.is_ok() {
             let names: HashSet<&OsString> = names.iter().collect();
-            for (path, (of, verdict)) in parse(&String::from_utf8_lossy(&text), &head) {
-                let below = crate::util::arg_path(&path);
-                let below = below.strip_prefix(dir).ok();
-                let entry = below.and_then(|p| Some(p.iter().next()?.to_owned()));
-                if let Some(entry) = entry.filter(|e| names.contains(e)) {
-                    let one = Kept { entry, of, verdict };
-                    kept.insert(path, one);
+            let entry = |path: &str| {
+                let entry = entry_of(dir, path)?;
+                names.contains(&entry).then_some(entry)
+            };
+            let (verdicts, cut) = parse(&String::from_utf8_lossy(&text), &head);
+            for (path, (of, verdict)) in verdicts {
+                if let Some(entry) = entry(&path) {
+                    kept.insert(path, Kept { entry, of, verdict });
+                }
+            }
+            for (path, (of, budget, times)) in cut {
+                if let Some(entry) = entry(&path) {
+                    let one = Cut {
+                        entry,
+                        of,
+                        budget,
+                        times,
+                    };
+                    cuts.insert(path, one);
                 }
             }
         }
@@ -146,18 +182,63 @@ impl Cache {
             file,
             head,
             kept,
+            cuts,
             read,
             now: Mutex::new(Now {
                 made: BTreeMap::new(),
+                cuts: BTreeMap::new(),
                 finished: HashSet::new(),
                 next_save: Instant::now() + SAVE_GAP,
             }),
         }
     }
 
-    /// Whether an earlier run judged a kit in `entry`.
-    pub fn knows(&self, entry: &OsStr) -> bool {
-        self.kept.values().any(|k| k.entry == entry)
+    /// When a run with `budget` seconds looks at `entry`: first what no run
+    /// has looked at, then what has no verdict yet, then what has one, and
+    /// last what is given up. So a kit that is too large for one run holds up
+    /// no other, and it gets a whole run once there is nothing new.
+    pub fn turn(&self, entry: &OsStr, budget: Option<u64>) -> u8 {
+        let mut cuts = self.cuts.values().filter(|c| c.entry == entry).peekable();
+        if cuts.peek().is_some() {
+            let is_open = |c: &Cut| budget.is_some_and(|b| !c.is_final(b));
+            return if cuts.any(is_open) { 1 } else { 3 };
+        }
+        match self.kept.values().any(|k| k.entry == entry) {
+            true => 2,
+            false => 0,
+        }
+    }
+
+    /// Why a run with `budget` seconds refuses the kit at `path`, which rests
+    /// on `of`, without a check. When the run refuses the kit in any case, as
+    /// `settled` says, one whole budget is enough, whatever has changed since.
+    pub fn gave_up(&self, path: &str, of: &str, budget: u64, settled: bool) -> Option<String> {
+        let cut = self.cuts.get(path).filter(|_| self.read)?;
+        let why = if cut.of == of && cut.is_final(budget) {
+            format!("2 runs of {} s or more did not end its check", cut.budget)
+        } else if settled && cut.times > 0 && budget <= cut.budget {
+            format!("a run of {} s did not end its check", cut.budget)
+        } else {
+            return None;
+        };
+        let mut now = self.now.lock().unwrap_or_else(|e| e.into_inner());
+        now.cuts.insert(path.to_string(), cut.clone());
+        Some(why + "; allow more time")
+    }
+
+    /// Note that the check of the kit at `path` in `entry` gave no verdict to
+    /// keep. `most` says that it had most of the `budget` seconds and was cut.
+    pub fn cut(&self, entry: &OsStr, path: String, of: String, budget: u64, most: bool) {
+        let before = self.cuts.get(&path).filter(|c| c.of == of);
+        let before = before.filter(|c| !most || budget <= c.budget);
+        let one = Cut {
+            entry: entry.to_owned(),
+            of,
+            budget: before.filter(|_| !most).map_or(budget, |c| c.budget),
+            times: before.map_or(0, |c| c.times) + u32::from(most),
+        };
+        let mut now = self.now.lock().unwrap_or_else(|e| e.into_inner());
+        now.cuts.insert(path, one);
     }
 
     /// The verdict on the kit at `path`, when it rests on `of`, and whether
@@ -176,6 +257,7 @@ impl Cache {
     pub fn note(&self, path: String, of: String, verdict: &Verdict) {
         let pauses = super::pause::file("saved").is_some();
         let mut now = self.now.lock().unwrap_or_else(|e| e.into_inner());
+        now.cuts.remove(&path);
         now.made.insert(path, (of, verdict.clone()));
         if pauses || Instant::now() >= now.next_save {
             let start = Instant::now();
@@ -205,9 +287,17 @@ impl Cache {
         let earlier = earlier
             .filter(|(path, k)| !now.made.contains_key(*path) && !now.finished.contains(&k.entry))
             .map(|(path, k)| (path, &k.of, &k.verdict));
+        let cuts = self.cuts.iter().filter(|(path, c)| {
+            let judged = now.made.contains_key(*path) || now.finished.contains(&c.entry);
+            !judged && !now.cuts.contains_key(*path)
+        });
+        let cuts = now.cuts.iter().chain(cuts).map(|(path, c)| {
+            let (budget, times) = (c.budget.to_string(), c.times.to_string());
+            row(&["cut", path, &c.of, &budget, &times])
+        });
         let mut text = format!("{}\n", self.head);
-        for (path, of, verdict) in made.chain(earlier) {
-            let record = record(path, of, verdict);
+        let verdicts = made.chain(earlier).map(|(path, of, v)| record(path, of, v));
+        for record in cuts.chain(verdicts) {
             if text.len() + record.len() < FILE_CAP {
                 text.push_str(&record);
             }
@@ -216,13 +306,20 @@ impl Cache {
     }
 }
 
+/// The entry of `dir` that `path` is in.
+fn entry_of(dir: &Path, path: &str) -> Option<OsString> {
+    let path = crate::util::arg_path(path);
+    Some(path.strip_prefix(dir).ok()?.iter().next()?.to_owned())
+}
+
+fn row(fields: &[&str]) -> String {
+    let fields: Vec<String> = fields.iter().map(|f| hide(f)).collect();
+    fields.join("\t") + "\n"
+}
+
 fn record(path: &str, fingerprint: &str, v: &Verdict) -> String {
     let mut out = String::new();
-    let mut line = |fields: &[&str]| {
-        let fields: Vec<String> = fields.iter().map(|f| hide(f)).collect();
-        out.push_str(&fields.join("\t"));
-        out.push('\n');
-    };
+    let mut line = |fields: &[&str]| out.push_str(&row(fields));
     line(&["kit", path, fingerprint]);
     for r in &v.reasons {
         line(&["reason", &r.code, &r.detail]);
@@ -245,13 +342,19 @@ fn record(path: &str, fingerprint: &str, v: &Verdict) -> String {
     out
 }
 
-/// Read what [`record`] wrote under the line `head`. A kit whose lines do
-/// not end is dropped.
-fn parse(text: &str, head: &str) -> HashMap<String, (String, Verdict)> {
-    let mut kept = HashMap::new();
+/// What each verdict rests on, and the verdict, by the path of the kit.
+type Verdicts = HashMap<String, (String, Verdict)>;
+
+/// The `of`, `budget` and `times` of each [`Cut`], by the path of the kit.
+type Cuts = HashMap<String, (String, u64, u32)>;
+
+/// Read the lines of [`Cache::write`] under the line `head`. A kit whose
+/// lines do not end is dropped.
+fn parse(text: &str, head: &str) -> (Verdicts, Cuts) {
+    let (mut kept, mut cuts) = (HashMap::new(), HashMap::new());
     let mut lines = text.lines();
     if lines.next() != Some(head) {
-        return kept;
+        return (kept, cuts);
     }
     let mut now: Option<(String, String, Verdict)> = None;
     for line in lines {
@@ -290,6 +393,11 @@ fn parse(text: &str, head: &str) -> HashMap<String, (String, Verdict)> {
                     all: Some(all.to_string()).filter(|a| !a.is_empty()),
                 });
             }
+            (["cut", path, of, budget, times], None) => {
+                if let (Ok(budget), Ok(times)) = (budget.parse(), times.parse()) {
+                    cuts.insert(path.to_string(), (of.to_string(), budget, times));
+                }
+            }
             (["end"], Some(_)) => {
                 if let Some((path, of, v)) = now.take() {
                     kept.insert(path, (of, v));
@@ -298,7 +406,7 @@ fn parse(text: &str, head: &str) -> HashMap<String, (String, Verdict)> {
             _ => now = None,
         }
     }
-    kept
+    (kept, cuts)
 }
 
 fn hide(field: &str) -> String {
@@ -343,11 +451,63 @@ mod tests {
             }],
             passing: false,
         };
-        let text = format!("head\n{}", record("/d/k 1", "f", &verdict));
-        let kept = parse(&text, "head");
+        let cut = row(&["cut", "/d/k\t2", "g", "90", "1"]);
+        let text = format!("head\n{cut}{}", record("/d/k 1", "f", &verdict));
+        let (kept, cuts) = parse(&text, "head");
         assert_eq!(kept["/d/k 1"], ("f".to_string(), verdict));
-        assert!(parse(&text, "other").is_empty());
-        let cut = text.strip_suffix("end\n").unwrap();
-        assert!(parse(cut, "head").is_empty());
+        assert_eq!(cuts["/d/k\t2"], ("g".to_string(), 90, 1));
+        assert!(parse(&text, "other").0.is_empty());
+        let short = text.strip_suffix("end\n").unwrap();
+        assert!(parse(short, "head").0.is_empty());
+    }
+
+    /// Each round is a run: it reads the file, and saves it at its end.
+    #[test]
+    fn a_kit_that_two_whole_budgets_did_not_judge_is_given_up() {
+        let dir = std::env::temp_dir().join(format!("rtrash-kits-cut-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let names = ["big", "new"].map(OsString::from);
+        let load = || Cache::load(dir.join("verdicts"), "", Path::new("/d"), &names, true);
+        let big = OsStr::new("big");
+        let path = "/d/big".to_string();
+        let run = |of: &str, budget: u64, most: bool| {
+            let cache = load();
+            cache.cut(big, path.clone(), of.to_string(), budget, most);
+            cache.save().unwrap();
+        };
+        assert_eq!(load().turn(big, Some(9)), 0);
+        run("f", 9, true);
+        run("f", 9, false);
+        let cache = load();
+        assert_eq!(cache.turn(big, Some(9)), 1);
+        assert_eq!(cache.turn(OsStr::new("new"), Some(9)), 0);
+        let gives_up =
+            |c: &Cache, of: &str, budget: u64| c.gave_up(&path, of, budget, false).is_some();
+        assert!(!gives_up(&cache, "f", 9));
+        // A kit that is refused in any case is not checked again.
+        assert!(cache.gave_up(&path, "g", 9, true).is_some());
+        assert!(cache.gave_up(&path, "g", 10, true).is_none());
+        run("f", 9, true);
+        let cache = load();
+        assert_eq!(cache.turn(big, Some(9)), 3);
+        assert!(gives_up(&cache, "f", 9) && gives_up(&cache, "f", 5));
+        // A longer budget or another content is a new try.
+        assert!(!gives_up(&cache, "f", 10) && !gives_up(&cache, "g", 9));
+        assert_eq!(cache.turn(big, Some(10)), 1);
+        // The note stays while it refuses the kit, and a verdict ends it.
+        assert!(gives_up(&cache, "f", 9));
+        cache.finish(big);
+        cache.save().unwrap();
+        assert!(gives_up(&load(), "f", 9));
+        run("f", 10, true);
+        assert!(!gives_up(&load(), "f", 9));
+        let cache = load();
+        cache.note(path.clone(), "f".to_string(), &Verdict::default());
+        cache.finish(big);
+        cache.save().unwrap();
+        assert_eq!(load().turn(big, Some(9)), 2);
+        assert!(load().cuts.is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

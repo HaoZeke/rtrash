@@ -73,9 +73,12 @@ unchanged.
                          directory)
       --no-cache         check every kit again
       --time-budget=DURATION
-                         start no new check after this long (90s, 30m, 2h).
+                         end the checks after this long (90s, 30m, 2h).
                          When an entry is left, keep the verdicts and move
-                         nothing
+                         nothing. A kit whose check used most of the time
+                         in 2 runs and did not end is refused with
+                         time-budget, until the kit changes or a run has
+                         more time or no budget
       --trash-dir=PATH   with --trash, put into this trash root
       --home-only        with --trash, use the home trash
       --help             display this help and exit
@@ -371,8 +374,9 @@ struct Judge<'a> {
     whole_entry_age: bool,
     markers: &'a [String],
     depth: usize,
-    /// No check starts after this.
-    deadline: Option<Instant>,
+    time_budget: Option<Duration>,
+    /// When the first check could start.
+    start: Instant,
 }
 
 /// An objects directory and another one it borrows from.
@@ -392,26 +396,27 @@ impl Judge<'_> {
     fn entry(&self, name: &OsStr, borrows: &[Borrow]) -> Entry {
         let mut entry = Entry {
             name: name.to_owned(),
-            cut: self.ends(),
+            cut: self.checker.ends(),
             ..Entry::default()
         };
         if entry.cut {
             return entry;
         }
+        let start = Instant::now();
         let tree = Tree::walk(self.dir, name, self.fence);
         entry.borrows = self.checker.borrowed(&tree);
+        let walk = start.elapsed();
         // Whether git may run in the work tree of each kit judged so far.
         let mut opens: HashMap<usize, bool> = HashMap::new();
         let mut todo = vec![(0, 1)];
         while let Some((at, depth)) = todo.pop() {
-            if self.ends() {
-                entry.cut = true;
-                break;
-            }
             if !holds_work(&tree, at) {
                 continue;
             }
-            let mut kit = self.kit(&tree, at, borrows);
+            let Some(mut kit) = self.kit(&tree, at, borrows, walk) else {
+                entry.cut = true;
+                break;
+            };
             kit.now.extend(self.enclosing(&tree, at, &opens));
             opens.insert(at, !kit.verdict.stops_git());
             if !kit.is_safe() && depth < self.depth && !tree.is_git_dir(at) {
@@ -429,24 +434,16 @@ impl Judge<'_> {
         entry
     }
 
-    /// Whether no further check may start.
-    fn ends(&self) -> bool {
-        stopped() || self.deadline.is_some_and(|d| Instant::now() >= d)
-    }
-
-    fn kit(&self, tree: &Tree, at: usize, borrows: &[Borrow]) -> Kit {
+    /// Judge the kit at `at` in the entry `tree`, whose walk took `walk`.
+    /// `None` when the run ended before there was a verdict.
+    fn kit(&self, tree: &Tree, at: usize, borrows: &[Borrow], walk: Duration) -> Option<Kit> {
+        let start = Instant::now();
+        let entry = &tree.nodes[0].name;
         let path = tree.path(at);
         let fingerprint = tree.fingerprint(at, Print::Whole);
         let mapped = self.checker.rules.mapped_in(&path);
         let rests_on = hash_text(&format!("{fingerprint} {mapped:?}"));
         let name = str_from_os_ref(path.as_os_str());
-        let kept = self.cache.get(&name, &rests_on);
-        let kept = kept.filter(|(v, _)| self.checker.still_holds(tree, at, v));
-        let (verdict, cached) = kept.unwrap_or_else(|| (self.checker.check(tree, at), false));
-        // Ctrl-C makes the git runs of a check fail.
-        if !verdict.passing && !stopped() {
-            self.cache.note(name, rests_on, &verdict);
-        }
         let mut now = self.keeps.reasons(tree, at, &path);
         now.extend(self.marker_in(tree, at));
         now.extend(self.marker_above(&path));
@@ -468,7 +465,38 @@ impl Judge<'_> {
                 format!("{by} uses its objects"),
             ));
         }
-        Kit {
+        let kept = self.cache.get(&name, &rests_on);
+        let kept = kept.filter(|(v, _)| self.checker.still_holds(tree, at, v));
+        let budget = self.time_budget.map(|b| b.as_secs());
+        let given_up = budget.filter(|_| kept.is_none());
+        let given_up =
+            given_up.and_then(|b| self.cache.gave_up(&name, &rests_on, b, !now.is_empty()));
+        let gives_up = given_up.is_some();
+        let (verdict, cached) = if let Some(kept) = kept {
+            kept
+        } else if let Some(why) = given_up {
+            let mut verdict = Verdict::default();
+            verdict.reasons.push(Reason::new("time-budget", why));
+            (verdict, false)
+        } else if let Some(verdict) = self.checker.check(tree, at) {
+            (verdict, false)
+        } else {
+            let all = self.checker.deadline.map(|d| d.duration_since(self.start));
+            let most = (walk + start.elapsed()) * 4 >= all.unwrap_or_default() * 3;
+            if let Some(budget) = budget.filter(|_| !stopped()) {
+                self.cache.cut(entry, name, rests_on, budget, most);
+            }
+            return None;
+        };
+        // Ctrl-C makes the git runs of a check fail.
+        if !gives_up && !stopped() {
+            if !verdict.passing {
+                self.cache.note(name, rests_on, &verdict);
+            } else if let Some(budget) = budget {
+                self.cache.cut(entry, name, rests_on, budget, false);
+            }
+        }
+        Some(Kit {
             bytes: tree.bytes(at),
             newest,
             fingerprint,
@@ -477,7 +505,7 @@ impl Judge<'_> {
             now,
             action: Action::None,
             path,
-        }
+        })
     }
 
     /// Why the age of the whole entry `tree` of DIR keeps the kits in it.
@@ -833,6 +861,7 @@ fn run_inner(prog: &str, args: &Args) -> Result<i32, i32> {
             stores: &fence.stores,
             remotes: &remotes,
             rules: &rules,
+            deadline,
         },
         fence: &fence,
         cache: state::Cache::load(
@@ -848,11 +877,13 @@ fn run_inner(prog: &str, args: &Args) -> Result<i32, i32> {
         whole_entry_age: args.whole_entry_age,
         markers: &args.markers,
         depth: args.depth,
-        deadline,
+        time_budget: args.time_budget,
+        start: Instant::now(),
     };
-    // A run that is cut again and again must still reach every entry, so
-    // those without a verdict come first, in the order par_bridge keeps.
-    names.sort_by_cached_key(|name| (judge.cache.knows(name), name.clone()));
+    // A run that is cut again and again must still reach every entry.
+    // par_bridge keeps the order.
+    let budget = args.time_budget.map(|b| b.as_secs());
+    names.sort_by_cached_key(|name| (judge.cache.turn(name, budget), name.clone()));
     let names = names.into_iter().par_bridge();
     let mut entries: Vec<Entry> = names.map(|n| judge.entry(&n, &[])).collect();
     let borrows: Vec<Borrow> = entries.iter().flat_map(|e| e.borrows.clone()).collect();
