@@ -3101,6 +3101,110 @@ fn a_submodule_directory_in_another_case_refuses_the_kit() {
     stage.kits(&[]).assert_refused("kit", "untracked");
 }
 
+/// With `core.ignorecase`, git status takes a path beside a submodule for the
+/// submodule when only the case of a name differs.
+#[test]
+fn a_file_beside_a_submodule_in_another_case_refuses_the_kit() {
+    if !common::have_git() {
+        return;
+    }
+    let stage = Stage::new("ignorecase");
+    publish_submodules(&stage);
+    let sub = stage.root.join("remotes/sub.git");
+    let allow = "protocol.file.allow=always";
+    let add = ["-c", allow, "submodule", "add", "-q"];
+    let add = [&add[..], &[sub.to_str().unwrap(), "vendor/lib"]].concat();
+    git(&stage.seed, &add);
+    git(&stage.seed, &["commit", "-q", "-m", "Add vendor/lib"]);
+    stage.publish("main");
+    let set = |at: &Path, value: &str| {
+        git(at, &["config", "core.ignorecase", value]);
+    };
+    let kit = |name: &str, value: &str| {
+        let kit = stage.clone(name);
+        set(&kit, value);
+        kit
+    };
+
+    kit("clean", "true");
+    fs::create_dir_all(kit("empty", "true").join("Sub/a")).unwrap();
+    init_sub(&kit("clean-init", "true"));
+    link_tree(&kit("clean-linked/repo", "true"), "work");
+    let clean = ["clean", "empty", "clean-init", "clean-linked"];
+    if stage.root.join("SEED").exists() {
+        let all = stage.kits(&[]);
+        clean.iter().for_each(|kit| all.assert_safe(kit));
+        common::skip("file names do not differ by case here; skipping the rest");
+        return;
+    }
+
+    let mut hidden = Vec::new();
+    let mut hide = |kit: &'static str, work: PathBuf, file: &'static str| {
+        write(&work.join(file), "x\n");
+        hidden.push((kit, work, file));
+    };
+    for (name, value) in [("true", "true"), ("two", "2"), ("minus", "-1")] {
+        hide(name, kit(name, value), "Sub/new.txt");
+    }
+    let bare = stage.clone("bare-key");
+    let config = bare.join(".git/config");
+    let text = fs::read_to_string(&config).unwrap();
+    write(&config, &format!("{text}[core]\n\tignorecase\n"));
+    hide("bare-key", bare, "Sub/new.txt");
+    hide("file", kit("file", "true"), "SUB");
+    hide("parent", kit("parent", "true"), "Vendor/lib/new.txt");
+    hide("both", kit("both", "true"), "Vendor/LIB/a/new.txt");
+    let skip = kit("skip", "true");
+    git(&skip, &["update-index", "--skip-worktree", "sub"]);
+    fs::remove_dir(skip.join("sub")).unwrap();
+    hide("skip", skip, "Sub/new.txt");
+    let init = kit("init", "true");
+    init_sub(&init);
+    hide("init", init, "Sub/new.txt");
+    let inner = init_sub(&stage.clone("inner"));
+    set(&inner, "true");
+    hide("inner", inner, "Inner/new.txt");
+    let linked = link_tree(&kit("linked/repo", "true"), "work");
+    hide("linked", linked, "Sub/new.txt");
+    // Only the linked work tree has the setting.
+    let repo = stage.clone("own-config/repo");
+    let linked = link_tree(&repo, "work");
+    git(&repo, &["config", "extensions.worktreeConfig", "true"]);
+    let own = ["config", "--worktree", "core.ignorecase", "true"];
+    git(&linked, &own);
+    hide("own-config", linked, "Sub/new.txt");
+
+    // A repository on the way tracks the file.
+    let to = kit("repo", "true").join("Vendor");
+    let (hub, to_text) = (stage.bare("vendor"), to.to_str().unwrap());
+    let hub = hub.to_str().unwrap();
+    git(&stage.root, &["clone", "-q", hub, to_text]);
+    commit(&to, "lib/s.txt", "s\n");
+    git(&to, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
+
+    // Without the setting, git status decides.
+    write(&stage.clone("unset").join("Sub/new.txt"), "x\n");
+    write(&kit("off", "0").join("Sub/new.txt"), "x\n");
+    let made = stage.clone("made");
+    write(&made.join(".git/info/exclude"), "node_modules\n");
+    write(&made.join("Sub/node_modules/x.js"), "x\n");
+
+    for (kit, work, _) in &hidden {
+        assert_eq!(git(work, &["status", "--porcelain"]), "", "{kit}");
+    }
+    let all = stage.kits(&[]);
+    for (kit, _, file) in &hidden {
+        assert_eq!(all.codes(kit), ["untracked"], "{kit}");
+        assert!(all.detail(kit).contains(file), "{}", all.detail(kit));
+    }
+    for kit in clean.into_iter().chain(["repo", "made"]) {
+        all.assert_safe(kit);
+    }
+    for kit in ["unset", "off"] {
+        assert_eq!(all.codes(kit), ["untracked"], "{kit}");
+    }
+}
+
 #[test]
 fn submodules_with_more_work_trees_are_checked() {
     if !common::have_git() {

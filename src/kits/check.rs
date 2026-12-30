@@ -742,6 +742,7 @@ impl Run<'_> {
             }
         }
         let listed = repo.in_work_tree(&root, &["ls-files", "-s", "-v", "-z"])?;
+        let mut folds = None;
         for line in listed.text().split('\0').filter(|l| !l.is_empty()) {
             let (entry, path) = line.split_once('\t').unwrap_or(("", line));
             let (flag, mode) = entry.split_once(' ').unwrap_or(("", entry));
@@ -758,20 +759,46 @@ impl Run<'_> {
             if self.stops() {
                 return Ok(());
             }
-            let file = match tree.find(&full) {
-                Some(sub) if self.is_repository(sub) => None,
-                Some(sub) => (sub..tree.nodes[sub].end)
+            let first_file = |sub: usize| {
+                (sub..tree.nodes[sub].end)
                     .find(|&n| !tree.is(n, Kind::Dir))
-                    .map(|n| tree.rel(work, n)),
+                    .map(|n| tree.rel(work, n))
+            };
+            let mut file = match tree.find(&full) {
+                Some(sub) if self.is_repository(sub) => None,
+                Some(sub) => first_file(sub),
                 // The disk can have the name in another case or Unicode form.
                 None => (!crate::util::is_gone(&full)).then(|| path.to_string()),
             };
+            // With core.ignorecase it leaves out that path in any case.
+            if file.is_none() {
+                let mut others = self.in_any_case(work, path).into_iter();
+                file = others.find_map(first_file);
+                if file.is_some() && folds.is_none() {
+                    folds = Some(ignores_case(repo, &root)?);
+                }
+                file = file.filter(|_| folds == Some(true));
+            }
             if let Some(file) = file {
                 let place = tree.rel(self.top, work);
                 self.refuse("untracked", format!("{file} in {place}"));
             }
         }
         Ok(())
+    }
+
+    /// What is at `path` below `work` when the case of ASCII letters does not
+    /// count. A repository on the way is checked as a repository.
+    fn in_any_case(&self, work: usize, path: &str) -> Vec<usize> {
+        let mut found = vec![work];
+        for part in crate::util::arg_path(path).iter() {
+            let below = found.iter().flat_map(|&at| self.tree.children(at));
+            found = below
+                .filter(|&n| self.tree.nodes[n].name.eq_ignore_ascii_case(part))
+                .filter(|&n| !self.is_repository(n))
+                .collect();
+        }
+        found
     }
 
     fn is_repository(&self, at: usize) -> bool {
@@ -1443,6 +1470,13 @@ fn stash_parents(
         of.into_iter().enumerate().map(nth).collect::<Vec<_>>()
     });
     Ok(named.collect())
+}
+
+/// Whether git status in `work` takes names that differ in case for one name.
+fn ignores_case(repo: &Repo, work: &Path) -> Result<bool, String> {
+    let key = "core.ignorecase";
+    let ask = ["config", "--type=bool", "--default=false", "--get", key];
+    Ok(repo.in_work_tree(work, &ask)?.text().trim_end() == "true")
 }
 
 /// The refs of a repository. A broken one is an error.
