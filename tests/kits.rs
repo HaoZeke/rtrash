@@ -414,6 +414,142 @@ fn a_commit_left_only_as_the_base_of_a_stash_is_refused() {
     assert!(all.detail("kit").contains("refs/stash@{0}^1"));
 }
 
+/// Make a stash with the tree of HEAD in `kit`, on a commit that then is on
+/// no branch.
+fn stash_and_lose_base(kit: &Path) {
+    commit(kit, "only.txt", "only here\n");
+    git(kit, &["rm", "-q", "only.txt"]);
+    git(kit, &["stash", "push", "-q"]);
+    git(kit, &["reset", "-q", "--hard", "HEAD~1"]);
+}
+
+fn stash_on_a_lost_commit(stage: &Stage, name: &str) -> PathBuf {
+    let kit = stage.clone(name);
+    stash_and_lose_base(&kit);
+    kit
+}
+
+#[test]
+fn the_base_of_a_stash_is_checked_whatever_its_log_says() {
+    if !common::have_git() {
+        return;
+    }
+    let stage = Stage::new("stash-log");
+    let log = |kit: &Path| kit.join(".git/logs/refs/stash");
+    fs::remove_file(log(&stash_on_a_lost_commit(&stage, "none"))).unwrap();
+    write(&log(&stash_on_a_lost_commit(&stage, "empty")), "");
+    let other = stash_on_a_lost_commit(&stage, "other");
+    let line = fs::read_to_string(log(&other)).unwrap();
+    let (tip, main) = ("refs/stash", "refs/remotes/origin/main");
+    let [tip, main] = [tip, main].map(|r| git(&other, &["rev-parse", r]));
+    write(&log(&other), &line.replace(&tip, &main));
+    // git log shows no parent for a commit at the edge of a shallow clone.
+    let shallow = stash_on_a_lost_commit(&stage, "shallow");
+    let tip = git(&shallow, &["rev-parse", "refs/stash"]);
+    write(&shallow.join(".git/shallow"), &format!("{tip}\n"));
+
+    let all = stage.kits(&[]);
+    for (name, base) in [
+        ("none", "refs/stash^1"),
+        ("empty", "refs/stash^1"),
+        ("other", "refs/stash^1"),
+        ("shallow", "refs/stash@{0}^1"),
+    ] {
+        assert_eq!(all.codes(name), ["unconfirmed"], "{name}");
+        let refused = all.kit(name)["reasons"].as_array().unwrap();
+        assert_eq!(refused.len(), 1, "{name}: {refused:#?}");
+        assert!(all.detail(name).contains(base), "{name}: {refused:#?}");
+        assert_eq!(all.evidence(name, "refs/stash"), ("tree", "main"));
+    }
+    // A stash on a live commit is safe without its log too.
+    let good = stage.clone("good");
+    write(&good.join("b.txt"), "stashed\n");
+    git(&good, &["stash", "push", "-q"]);
+    let live = git(&good, &["stash", "create"]);
+    assert!(live.is_empty());
+    git(
+        &good,
+        &["push", "-q", "origin", "refs/stash:refs/heads/kept"],
+    );
+    fs::remove_file(log(&good)).unwrap();
+    let all = stage.kits(&["--target=main", "--target=kept"]);
+    all.assert_safe("good");
+    assert_eq!(all.evidence("good", "refs/stash^1"), ("exact", "main"));
+}
+
+#[test]
+fn the_base_of_a_stash_is_checked_in_a_reftable_repository() {
+    if !common::have_git() {
+        return;
+    }
+    let stage = Stage::new("stash-reftable");
+    let clone = |name: &str| {
+        let to = stage.dir.join(name);
+        let mut c = Command::new("git");
+        c.args(["clone", "-q", "--ref-format=reftable"]);
+        let out = c.arg(&stage.hub).arg(&to).output().unwrap();
+        out.status.success().then_some(to)
+    };
+    let (Some(log), Some(none), Some(_)) = (clone("log"), clone("none"), clone("clean")) else {
+        common::skip("git has no reftable here; skipping");
+        return;
+    };
+    stash_and_lose_base(&log);
+    stash_and_lose_base(&none);
+    git(&none, &["reflog", "expire", "--expire=now", "--all"]);
+    let all = stage.kits(&[]);
+    all.assert_safe("clean");
+    for (name, base) in [("log", "refs/stash@{0}^1"), ("none", "refs/stash^1")] {
+        assert_eq!(all.codes(name), ["unconfirmed"], "{name}");
+        assert!(all.detail(name).contains(base), "{name}");
+    }
+}
+
+#[test]
+fn the_base_of_a_bundled_stash_is_checked() {
+    if !common::have_git() {
+        return;
+    }
+    let stage = Stage::new("stash-bundle");
+    let work = stage.root.join("work");
+    fs::rename(stash_on_a_lost_commit(&stage, "work"), &work).unwrap();
+    let base = git(&work, &["rev-parse", "refs/stash^1"]);
+    let bundle = |name: &str, what: &[&str]| {
+        let to = stage.dir.join(name);
+        let mut args = vec!["bundle", "create", "-q", to.to_str().unwrap()];
+        args.extend(what);
+        git(&work, &args);
+    };
+    bundle("all.bundle", &["--all"]);
+    bundle("part.bundle", &["refs/stash", "^main"]);
+    bundle("less.bundle", &["refs/stash", &format!("^{base}")]);
+    let hub = format!("--remote={}", stage.hub.display());
+    let all = stage.kits(&[&hub]);
+    for name in ["all.bundle", "part.bundle"] {
+        assert_eq!(all.codes(name), ["unconfirmed"], "{name}");
+        assert!(all.detail(name).contains("refs/stash^1"), "{name}");
+        assert_eq!(all.evidence(name, "refs/stash"), ("tree", "main"));
+        assert_eq!(all.evidence(name, "refs/stash^2"), ("tree", "main"));
+    }
+    assert_eq!(all.codes("less.bundle"), ["unconfirmed"]);
+    assert!(all.detail("less.bundle").contains("refs/stash^1"));
+
+    // Its base is live, but left out of the bundle.
+    write(&work.join("b.txt"), "two\nmore\n");
+    git(&work, &["stash", "push", "-q"]);
+    bundle("good.bundle", &["refs/stash", "^main"]);
+    // main gets a commit with the tree of the stash.
+    write(&stage.seed.join("b.txt"), "two\nmore\n");
+    commit(&stage.seed, "b.txt", "two\nmore\n");
+    stage.publish("main");
+    let all = stage.kits(&[&hub]);
+    all.assert_safe("good.bundle");
+    assert_eq!(
+        all.evidence("good.bundle", "refs/stash^1"),
+        ("exact", "main")
+    );
+}
+
 /// Several threads fetch the history of one remote at once.
 #[test]
 fn bundles_checked_at_once_wait_for_their_shared_repository() {

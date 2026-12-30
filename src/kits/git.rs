@@ -350,6 +350,20 @@ impl Repo {
         Ok(found)
     }
 
+    /// The parents of each of the commits `names`, as the commit itself has
+    /// them. `git log` leaves out those at the edge of a shallow clone.
+    pub fn parents(&self, names: &[String]) -> Result<Vec<Vec<String>>, String> {
+        let ask: String = names.iter().map(|n| format!("{n}^{{commit}}\n")).collect();
+        let out = self.git(&["cat-file", "--batch"], Input::Text(ask))?.out;
+        let mut rest = &out[..];
+        let mut found = Vec::new();
+        for name in names {
+            let read = commit_parents(&mut rest);
+            found.push(read.ok_or_else(|| format!("the parents of {name} cannot be read"))?);
+        }
+        Ok(found)
+    }
+
     /// Those of the commits `oids` that the repository has.
     pub fn commits(&self, oids: &[String]) -> Result<HashMap<String, Commit>, String> {
         let there = self.peel(oids)?;
@@ -380,6 +394,22 @@ impl Repo {
         };
         Ok(out.split('\0').filter_map(commit).collect())
     }
+}
+
+/// The parents in the first commit of `text`, which `git cat-file --batch`
+/// wrote, and `text` moved on to the next one.
+fn commit_parents(text: &mut &[u8]) -> Option<Vec<String>> {
+    let end = text.iter().position(|&b| b == b'\n')?;
+    let first = std::str::from_utf8(&text[..end]).ok()?;
+    let size: usize = first.split_once(" commit ")?.1.parse().ok()?;
+    let body = text.get(end + 1..)?.get(..size)?;
+    *text = text.get(end + size + 2..)?;
+    // The header ends at the first empty line, and the message follows.
+    let header = body.split(|&b| b == b'\n').take_while(|l| !l.is_empty());
+    let parents = header.filter_map(|l| l.strip_prefix(b"parent "));
+    parents
+        .map(|p| String::from_utf8(p.to_vec()).ok().filter(|p| is_oid(p)))
+        .collect()
 }
 
 /// Whether config key `key` names a program that a status could run.
@@ -600,6 +630,27 @@ mod tests {
         ] {
             assert!(Bundle::parse(bad.as_bytes()).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn the_parents_of_a_commit_come_from_its_header() {
+        let (a, b) = ("a".repeat(40), "b".repeat(40));
+        let body = format!(
+            "tree {a}\nparent {a}\nparent {b}\nauthor x\ngpgsig y\n parent {b}\n\n\
+             subject\n\nparent {b}\n"
+        );
+        let root = format!("tree {a}\nauthor x\n\nparent {b}\n");
+        let entry = |body: &str| format!("{a} commit {}\n{body}\n", body.len());
+        let text = [entry(&body), entry(&root)].concat();
+        let mut rest = text.as_bytes();
+        assert_eq!(commit_parents(&mut rest), Some(vec![a.clone(), b]));
+        assert_eq!(commit_parents(&mut rest), Some(vec![]));
+        assert_eq!(commit_parents(&mut rest), None);
+        for bad in [format!("{a} missing\n"), format!("{a} tag 3\nabc\n")] {
+            assert_eq!(commit_parents(&mut bad.as_bytes()), None, "{bad}");
+        }
+        let cut = &text.as_bytes()[..body.len()];
+        assert_eq!(commit_parents(&mut &cut[..]), None);
     }
 
     #[test]

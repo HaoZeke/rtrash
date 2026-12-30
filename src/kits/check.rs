@@ -143,6 +143,8 @@ const GIT_NAMES: &[&str] = &[
     "filter-repo",
 ];
 
+const STASH: &str = "refs/stash";
+
 /// What git leaves while a merge, a rebase or the like is not done.
 const UNFINISHED: &[&str] = &[
     "MERGE_HEAD",
@@ -741,25 +743,31 @@ impl Run<'_> {
                 }
             }
         }
-        if items.iter().any(|i| i.name == "refs/stash") {
-            let log = ["log", "-g", "--format=%H %P", "refs/stash", "--"];
+        if let Some(tip) = items.iter().find(|i| i.name == STASH) {
+            let tip = tip.ask.clone();
+            let log = ["log", "-g", "--format=%H", STASH, "--"];
             let log = repo.git(&log, git::Input::None)?.text();
-            for (n, line) in log.lines().enumerate() {
-                // The parents are the HEAD the stash was made on, the index
-                // and the untracked files. A tree match of the entry itself
-                // says nothing about them.
-                for (parent, oid) in line.split(' ').enumerate() {
-                    let entry = format!("refs/stash@{{{n}}}");
-                    items.push(Item {
-                        name: match parent {
-                            0 => entry,
-                            _ => format!("{entry}^{parent}"),
-                        },
-                        ask: oid.to_string(),
-                        any: false,
-                    });
-                }
+            let mut stashes: Vec<(String, String)> = Vec::new();
+            for (n, oid) in log.lines().enumerate() {
+                let name = format!("{STASH}@{{{n}}}");
+                items.push(Item {
+                    name: name.clone(),
+                    ask: oid.to_string(),
+                    any: false,
+                });
+                stashes.push((oid.to_string(), name));
             }
+            // The log can be gone, and then git says nothing of it, or end
+            // at another commit.
+            if !stashes.iter().any(|(oid, _)| *oid == tip) {
+                stashes.push((tip, STASH.to_string()));
+            }
+            let parents = stash_parents(repo, &stashes)?;
+            items.extend(parents.into_iter().map(|(ask, name)| Item {
+                name,
+                ask,
+                any: false,
+            }));
         } else {
             let log = tree.child(at, "logs").and_then(|l| tree.child(l, "refs"));
             let log = log.and_then(|r| tree.child(r, "stash"));
@@ -935,6 +943,25 @@ impl Run<'_> {
         let Some(remotes) = self.remotes_for(&path, None) else {
             return Ok(());
         };
+        let heads = self.bundle_heads(at, &bundle, &remotes)?;
+        // A bundle has no log of its stashes, only the last one.
+        let stash = |(_, name): &(String, String)| name == STASH;
+        let stashes: Vec<_> = heads.iter().filter(|h| stash(h)).cloned().collect();
+        if let Some(o) = self.opened.last().filter(|_| !stashes.is_empty()) {
+            let heads = stash_parents(&o.repo, &stashes)?;
+            self.bundle_heads(at, &git::Bundle { heads, ..bundle }, &remotes)?;
+        }
+        Ok(())
+    }
+
+    /// Confirm the heads of the bundle at `at`. The result is those that no
+    /// remote has as they are, and the bundle was opened to read them.
+    fn bundle_heads(
+        &mut self,
+        at: usize,
+        bundle: &git::Bundle,
+        remotes: &[Arc<Remote>],
+    ) -> Result<Vec<(String, String)>, String> {
         let rel = self.rel(at);
         let mut open = Vec::new();
         for (oid, name) in &bundle.heads {
@@ -943,7 +970,7 @@ impl Run<'_> {
                 kind: "commit".to_string(),
                 tree: None,
             };
-            match self.confirm(&remotes, &p, false) {
+            match self.confirm(remotes, &p, false) {
                 Ok(Some((remote, found))) => self.v.evidence.push(Evidence {
                     repo: rel.clone(),
                     name: name.clone(),
@@ -954,12 +981,12 @@ impl Run<'_> {
                 Ok(None) => open.push((oid.clone(), name.clone())),
                 Err(e) => {
                     self.failed("remote-failed", e);
-                    return Ok(());
+                    return Ok(Vec::new());
                 }
             }
         }
         if open.is_empty() {
-            return Ok(());
+            return Ok(open);
         }
         let names: Vec<String> = open.iter().map(|(oid, _)| oid.clone()).collect();
         let mut peeled = Vec::new();
@@ -967,19 +994,27 @@ impl Run<'_> {
             peeled = repo.peel(&names)?;
             Ok(peeled.iter().all(Option::is_some))
         };
+        let path = self.tree.path(at);
         let repo = self
             .c
             .remotes
-            .unpack(self.scratch, &path, &bundle, &remotes, &mut read)?;
+            .unpack(self.scratch, &path, bundle, remotes, &mut read)?;
         self.opened.push(Opened {
             repo,
             confirmed: Vec::new(),
         });
         for ((oid, name), p) in open.iter().zip(peeled) {
-            let Some(p) = p else {
-                return Err(format!("the commit of {name} ({oid:.12}) cannot be read"));
+            let p = match p {
+                Some(p) => p,
+                // A bundle can leave out the parents of a stash.
+                None if name.starts_with("refs/stash^") => Peeled {
+                    oid: oid.clone(),
+                    kind: "commit".to_string(),
+                    tree: None,
+                },
+                None => return Err(format!("the commit of {name} ({oid:.12}) cannot be read")),
             };
-            match self.confirm(&remotes, &p, false) {
+            match self.confirm(remotes, &p, false) {
                 Ok(Some((remote, found))) => self.v.evidence.push(Evidence {
                     repo: rel.clone(),
                     name: name.clone(),
@@ -987,11 +1022,11 @@ impl Run<'_> {
                     remote,
                     found,
                 }),
-                Ok(None) => self.unconfirmed(&rel, name, &p, &remotes),
+                Ok(None) => self.unconfirmed(&rel, name, &p, remotes),
                 Err(e) => self.failed("remote-failed", e),
             }
         }
-        Ok(())
+        Ok(open)
     }
 
     /// The files that are in no work tree and that git does not keep.
@@ -1275,6 +1310,22 @@ impl Run<'_> {
         }
         self.v
     }
+}
+
+/// The parents of each commit of `stashes`, as (commit, name): the HEAD that
+/// the stash was made on, the index and the untracked files. A tree match of
+/// the stash itself says nothing about them.
+fn stash_parents(
+    repo: &Repo,
+    stashes: &[(String, String)],
+) -> Result<Vec<(String, String)>, String> {
+    let oids: Vec<String> = stashes.iter().map(|(oid, _)| oid.clone()).collect();
+    let parents = repo.parents(&oids)?;
+    let named = stashes.iter().zip(parents).flat_map(|((_, name), of)| {
+        let nth = |(n, oid)| (oid, format!("{name}^{}", n + 1));
+        of.into_iter().enumerate().map(nth).collect::<Vec<_>>()
+    });
+    Ok(named.collect())
 }
 
 /// The refs of a repository. A broken one is an error.
