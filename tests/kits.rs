@@ -3401,13 +3401,13 @@ fn a_verdict_of_an_earlier_check_is_not_used_again() {
     let arg = format!("--state-dir={}", state.display());
     assert_eq!(cached(&stage.kits(&[&arg]), &["kit"]), [false]);
     assert_eq!(cached(&stage.kits(&[&arg]), &["kit"]), [true]);
-    for version in 3..=4 {
+    for version in 3..=5 {
         let mut changed = 0;
         for entry in fs::read_dir(&state).unwrap() {
             let path = entry.unwrap().path();
             let text = fs::read(&path).unwrap_or_default();
             let text = String::from_utf8(text).unwrap_or_default();
-            if let Some(rest) = text.strip_prefix("rtrash kits 5 ") {
+            if let Some(rest) = text.strip_prefix("rtrash kits 6 ") {
                 write(&path, &format!("rtrash kits {version} {rest}"));
                 changed += 1;
             }
