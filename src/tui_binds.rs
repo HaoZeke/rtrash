@@ -240,8 +240,8 @@ impl Chord {
             return Err("empty key".into());
         }
         // Preserve original single-letter case before lowercasing prefixes.
-        if t.chars().count() == 1 {
-            let c = t.chars().next().unwrap();
+        let mut chars = t.chars();
+        if let (Some(c), None) = (chars.next(), chars.next()) {
             return Ok(Self::char(c));
         }
         let lower = t.to_ascii_lowercase();
@@ -380,8 +380,13 @@ fn parse_key_name(rest: &str, original: &str) -> Result<ChordKey, String> {
                 Err(format!("f-key out of range: {original}"))
             }
         }
-        s if s.chars().count() == 1 => Ok(ChordKey::Char(s.chars().next().unwrap())),
-        _ => Err(format!("unknown key: {original}")),
+        s => {
+            let mut chars = s.chars();
+            match (chars.next(), chars.next()) {
+                (Some(c), None) => Ok(ChordKey::Char(c)),
+                _ => Err(format!("unknown key: {original}")),
+            }
+        }
     }
 }
 
@@ -403,10 +408,7 @@ impl Keymap {
     pub fn builtin() -> Self {
         let mut binds = HashMap::new();
         let set = |m: &mut HashMap<Action, Vec<Chord>>, a: Action, keys: &[&str]| {
-            let chords: Vec<Chord> = keys
-                .iter()
-                .map(|k| Chord::parse(k).expect("builtin key"))
-                .collect();
+            let chords: Vec<Chord> = keys.iter().filter_map(|k| Chord::parse(k).ok()).collect();
             m.insert(a, chords);
         };
         set(&mut binds, Action::Quit, &["q", "esc"]);

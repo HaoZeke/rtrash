@@ -1820,7 +1820,9 @@ pub(crate) fn remove_forcing(path: &Path) -> io::Result<()> {
             }
             continue;
         }
-        let done = stack.pop().expect("frame");
+        let Some(done) = stack.pop() else {
+            return Ok(());
+        };
         remove_retry(&done.path, true)?;
         if stack.is_empty() {
             return Ok(());
@@ -3431,8 +3433,7 @@ FreeDesktop --trash-dir pins do not apply to the Recycle Bin.
             if crate::rm_match::refuse_ambiguous_keys(prog, &groups, &keyed, false) {
                 return 2;
             }
-            let exact = crate::filters::Patterns::new(paths.clone(), crate::filters::Match::Exact)
-                .expect("exact paths are valid patterns");
+            let exact = crate::filters::Patterns::exact(paths.clone());
             let selected: Vec<PathBuf> = items.iter().map(original_of).collect();
             if crate::filters::selection_covers_scope(&exact, &selected, &census) {
                 return 2;

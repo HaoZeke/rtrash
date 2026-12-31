@@ -637,8 +637,7 @@ fn rm(prog: &str, args: &[String], items: &[BinEntry]) -> i32 {
         eprintln!("{prog}: rm needs --glob, --regex, --name or a PATH");
         return 2;
     }
-    let mut exact = crate::filters::Patterns::new(paths.clone(), crate::filters::Match::Exact)
-        .expect("exact paths are valid patterns");
+    let mut exact = crate::filters::Patterns::exact(paths.clone());
     exact.texts = crate::orig_path::expand(&exact.operands);
     if !paths.is_empty() {
         let have: Vec<std::path::PathBuf> = items.iter().map(|it| it.local.clone()).collect();
@@ -790,9 +789,7 @@ pub fn empty(prog: &str, args: &[String], items: &[BinEntry], now: i64) -> i32 {
     let wants = crate::orig_path::expand(&scope.paths);
     let chosen = matching(items, scope.age, &wants, !scope.paths.is_empty(), now);
     let census: Vec<PathBuf> = items.iter().map(|it| it.local.clone()).collect();
-    let mut exact =
-        crate::filters::Patterns::new(scope.paths.clone(), crate::filters::Match::Exact)
-            .expect("exact paths are valid patterns");
+    let mut exact = crate::filters::Patterns::exact(scope.paths.clone());
     exact.texts = wants;
     if !scope.paths.is_empty() {
         let have: Vec<std::path::PathBuf> = items.iter().map(|it| it.local.clone()).collect();

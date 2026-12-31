@@ -367,11 +367,20 @@ mod bulk {
     pub const FILE_END: usize = DATALENGTH + 8;
 
     fn u32_at(b: &[u8], at: usize) -> u32 {
-        u32::from_ne_bytes(b[at..at + 4].try_into().unwrap())
+        u32::from_ne_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
     }
 
     fn u64_at(b: &[u8], at: usize) -> u64 {
-        u64::from_ne_bytes(b[at..at + 8].try_into().unwrap())
+        u64::from_ne_bytes([
+            b[at],
+            b[at + 1],
+            b[at + 2],
+            b[at + 3],
+            b[at + 4],
+            b[at + 5],
+            b[at + 6],
+            b[at + 7],
+        ])
     }
 
     /// Parse `count` records from one `getattrlistbulk` fill. Returns
@@ -664,11 +673,20 @@ mod fileid {
     }
 
     fn u32_at(b: &[u8], at: usize) -> u32 {
-        u32::from_ne_bytes(b[at..at + 4].try_into().unwrap())
+        u32::from_ne_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
     }
 
     fn i64_at(b: &[u8], at: usize) -> i64 {
-        i64::from_ne_bytes(b[at..at + 8].try_into().unwrap())
+        i64::from_ne_bytes([
+            b[at],
+            b[at + 1],
+            b[at + 2],
+            b[at + 3],
+            b[at + 4],
+            b[at + 5],
+            b[at + 6],
+            b[at + 7],
+        ])
     }
 
     /// What a listing says of one entry ([`listed`]): attributes, EA size

@@ -480,7 +480,7 @@ impl Hold {
     }
 
     fn look(&self, which: &str, want: Id) -> io::Result<()> {
-        let name = CString::new(which).expect("files and info have no NUL");
+        let name = cstring(OsStr::new(which))?;
         match stated(self.root.as_raw_fd(), &name) {
             Ok((_, mode)) if is_lnk(mode) => {
                 Err(changed(&self.root_path, which, "it is a symbolic link"))
@@ -1359,7 +1359,8 @@ fn chmod_opened(fd: libc::c_int, mode: libc::mode_t) -> io::Result<()> {
     {
         // fchmod on an O_PATH descriptor is EBADF. chmod of this /proc
         // path names the descriptor and does not follow a symlink.
-        let link = CString::new(format!("/proc/self/fd/{fd}")).unwrap();
+        let link = CString::new(format!("/proc/self/fd/{fd}"))
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         // SAFETY: chmod(2) of a /proc path that names `fd`.
         if unsafe { libc::chmod(link.as_ptr(), mode) } != 0 {
             return Err(io::Error::last_os_error());
@@ -2126,7 +2127,7 @@ fn unlink_pinned_children(
     grant_list(pin, widened)?;
     #[cfg(debug_assertions)]
     before_child_open(err_at);
-    let dot = CString::new(".").unwrap();
+    let dot = c".";
     // SAFETY: openat(2) of ".". An O_PATH pin cannot list, so this is a
     // fresh descriptor of the same inode once it has search permission.
     let fd = unsafe {
@@ -2348,12 +2349,11 @@ fn remove_pinned(hold: &mut Hold, name: &OsStr, pinned: Id, spawned: bool) -> io
     let unique = captured_component();
     let unique_c = cstring(&unique)?;
     let files = hold.files.as_raw_fd();
-    let q_name = hold
+    let (q_name, qfd) = hold
         .quarantine
         .as_ref()
-        .map(|q| q.name.clone())
+        .map(|q| (q.name.clone(), q.fd.as_raw_fd()))
         .ok_or_else(|| io::Error::other("drm quarantine is not open"))?;
-    let qfd = hold.quarantine.as_ref().unwrap().fd.as_raw_fd();
     let qdir = hold.root_path.join(OsStr::from_bytes(q_name.to_bytes()));
     let root = hold.root_path.clone();
     // Held from the pin until the final unlink. Dropping it earlier lets

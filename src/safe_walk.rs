@@ -413,7 +413,8 @@ mod unix {
     fn chmod_fd(fd: RawFd, mode: libc::mode_t) -> io::Result<()> {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         {
-            let link = CString::new(format!("/proc/self/fd/{fd}")).unwrap();
+            let link = CString::new(format!("/proc/self/fd/{fd}"))
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
             if unsafe { libc::chmod(link.as_ptr(), mode) } != 0 {
                 Err(io::Error::last_os_error())
             } else {
@@ -723,11 +724,13 @@ mod unix {
             }
             return Err(e);
         }
-        let mask = u32::from_ne_bytes(buf[0..4].try_into().unwrap());
+        let mask = u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]);
         if mask & (STATX_MNT_ID as u32) == 0 {
             return Ok(None);
         }
-        let id = u64::from_ne_bytes(buf[144..152].try_into().unwrap());
+        let id = u64::from_ne_bytes([
+            buf[144], buf[145], buf[146], buf[147], buf[148], buf[149], buf[150], buf[151],
+        ]);
         Ok(Some(MountId(id, 0)))
     }
 
@@ -819,7 +822,8 @@ mod unix {
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
     fn fd_path(fd: RawFd) -> io::Result<PathBuf> {
-        let link = CString::new(format!("/proc/self/fd/{fd}")).unwrap();
+        let link = CString::new(format!("/proc/self/fd/{fd}"))
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         let mut buf = vec![0u8; 256];
         loop {
             let n = unsafe { libc::readlink(link.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
@@ -1112,8 +1116,10 @@ mod unix {
                 trim_a(&mut stack, &mut lo);
                 continue;
             }
-            if stack.len() == 1 {
-                let done = stack.pop().unwrap();
+            let Some(done) = stack.pop() else {
+                return Err(io::Error::other("walk stack unexpectedly empty"));
+            };
+            if stack.is_empty() {
                 return Ok(Node {
                     name: done.name,
                     id: Id {
@@ -1124,7 +1130,6 @@ mod unix {
                     children: done.kids,
                 });
             }
-            let done = stack.pop().unwrap();
             let parent = stack.len() - 1;
             let child_fd = done.fd.as_ref().map(|f| f.as_raw_fd()).unwrap_or(-1);
             restore_a(&mut stack, parent, child_fd, &mut lo).map_err(|e| tagged(&done.at, e))?;
@@ -1598,8 +1603,10 @@ mod unix {
                 }
                 continue;
             }
-            if stack.len() == 1 {
-                let done = stack.pop().unwrap();
+            let Some(done) = stack.pop() else {
+                return Err(io::Error::other("walk stack unexpectedly empty"));
+            };
+            if stack.is_empty() {
                 if done.failed.is_some() || done.kept {
                     return done.failed.map_or(Ok(()), Err);
                 }
@@ -1620,7 +1627,6 @@ mod unix {
                 )
                 .map(|_| ());
             }
-            let done = stack.pop().unwrap();
             let parent = stack.len() - 1;
             let child_fd = done.fd.as_ref().map(|f| f.as_raw_fd()).unwrap_or(-1);
             if let Err(e) = restore_c(&mut stack, parent, child_fd, &mut lo) {

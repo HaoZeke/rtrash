@@ -1493,7 +1493,9 @@ impl App {
         // Children views may hold stale sizes now; drop them.
         self.cache.retain(|p, _| p == &cur || !p.starts_with(&cur));
         let to = Totals::of_view(&fresh);
-        let old = self.cache.insert(cur.clone(), fresh).expect("current view");
+        let Some(old) = self.cache.insert(cur.clone(), fresh) else {
+            return;
+        };
         let from = Totals::of_view(&old);
         let Some(parent) = up(&self.roots, &cur) else {
             return;

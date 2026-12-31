@@ -544,6 +544,16 @@ impl Patterns {
         })
     }
 
+    /// Exact-path patterns never compile regular expressions and cannot fail.
+    pub fn exact(texts: Vec<String>) -> Patterns {
+        Patterns {
+            kind: Match::Exact,
+            operands: texts.clone(),
+            texts,
+            regex: Vec::new(),
+        }
+    }
+
     /// A pattern whose effective scope is the whole trash, or every entry
     /// under one scope root: a glob or regex that matches every probed
     /// path in such a set, a substring every absolute path contains, or a

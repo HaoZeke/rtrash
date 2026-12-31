@@ -1066,7 +1066,9 @@ pub(crate) fn default_restore(prog: &str, o: &RestoreOpts) -> i32 {
     }
     // Rows are oldest first here, so the newest match is the last.
     if o.latest {
-        chosen = vec![*chosen.last().unwrap()];
+        if let Some(&last) = chosen.last() {
+            chosen = vec![last];
+        }
     } else if chosen.len() > 1
         && !o.all
         && !(o.path_scope && o.target.is_some())
@@ -1074,7 +1076,9 @@ pub(crate) fn default_restore(prog: &str, o: &RestoreOpts) -> i32 {
     {
         if o.target.is_some() {
             // Several items with one Put Back place: the newest, as before.
-            chosen = vec![*chosen.last().unwrap()];
+            if let Some(&last) = chosen.last() {
+                chosen = vec![last];
+            }
         } else {
             eprintln!(
                 "{prog}: {} items match; pass --latest or --all",
@@ -1468,8 +1472,7 @@ pub fn default_empty(prog: &str, o: &EmptyOpts) -> i32 {
         return 2;
     }
     if !o.paths.is_empty() {
-        let exact = crate::filters::Patterns::new(o.paths.clone(), crate::filters::Match::Exact)
-            .expect("exact paths are valid patterns");
+        let exact = crate::filters::Patterns::exact(o.paths.clone());
         let selected: Vec<PathBuf> = picked.iter().map(|(e, _)| e.shown.clone()).collect();
         if crate::filters::selection_covers_scope(&exact, &selected, &census) {
             return 2;

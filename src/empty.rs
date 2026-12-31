@@ -923,8 +923,7 @@ fn empty_one(
             }
             if take {
                 let original = original_of(dir, &info_path);
-                if original.as_ref().is_some_and(|p| opts.keep.protects(p)) {
-                    let kept = original.as_ref().expect("checked");
+                if let Some(kept) = original.as_ref().filter(|p| opts.keep.protects(p)) {
                     eprintln!(
                         "{prog}: kept '{}' (listed in the keep file)",
                         crate::util::err_path(kept)
@@ -1136,8 +1135,7 @@ fn empty_exact(prog: &str, dirs: &[TrashDir], opts: &Opts) -> i32 {
     if crate::rm_match::refuse_ambiguous(prog, hits.iter().map(|e| e.original.as_path()), false) {
         return 2;
     }
-    let exact = crate::filters::Patterns::new(opts.paths.clone(), crate::filters::Match::Exact)
-        .expect("exact paths are valid patterns");
+    let exact = crate::filters::Patterns::exact(opts.paths.clone());
     if crate::filters::selection_covers_scope(&exact, &matched, &have) {
         return 2;
     }
