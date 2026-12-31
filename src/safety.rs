@@ -124,16 +124,22 @@ pub fn is_mount_root(abs: &Path, meta: &fs::Metadata) -> bool {
     }
     match abs.parent() {
         Some(parent) => {
-            if !fs::metadata(parent).is_ok_and(|p| p.dev() != meta.dev()) {
-                return false;
-            }
             #[cfg(target_os = "linux")]
-            if meta.ino() == crate::fastdelete::BTRFS_FIRST_FREE_OBJECTID
-                && crate::fastdelete::is_btrfs(abs)
             {
-                return is_linux_mount_root(abs, parent);
+                if !fs::metadata(parent).is_ok_and(|p| p.dev() != meta.dev()) {
+                    return false;
+                }
+                if meta.ino() == crate::fastdelete::BTRFS_FIRST_FREE_OBJECTID
+                    && crate::fastdelete::is_btrfs(abs)
+                {
+                    return is_linux_mount_root(abs, parent);
+                }
+                true
             }
-            true
+            #[cfg(not(target_os = "linux"))]
+            {
+                fs::metadata(parent).is_ok_and(|p| p.dev() != meta.dev())
+            }
         }
         None => true,
     }
