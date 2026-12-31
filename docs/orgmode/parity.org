@@ -48,7 +48,7 @@ Linked as =trash-put=, =trash-list=, =trash-empty=, =trash-restore= and
 
 | trash-cli                          | rtrash under the trash-* name                      |
 |------------------------------------+----------------------------------------------------|
-| =--trash-dir DIR= (two words)      | same; =--trash-dir=DIR= works too                  |
+| =--trash-dir DIR= (two words)      | same; ~--trash-dir=DIR~ works too                  |
 | =--print-completion bash= or =zsh= | same; tcsh has no script (exit 2)                  |
 | zsh matcher-list (trash-cli #363)  | restore and rm complete trashed paths (and names) through compadd, so matcher-list applies; all six scripts complete them |
 | =trash-put= exit 74 on a failure   | same                                               |
@@ -57,7 +57,7 @@ Linked as =trash-put=, =trash-list=, =trash-empty=, =trash-restore= and
 | =trash-list --all-users=           | same rows; =rtrash list= adds an owner column      |
 | =trash-list --size=                | same =SIZE PATH= rows, size in bytes               |
 | =trash-list --files=               | same =DATE PATH -> FILE= rows                      |
-| =trash-list= stderr per bad record | same =Parse Error:= and =[Errno N]= lines for a record with no Path= line, a directory, or a file it cannot read; a dangling symlink =.trashinfo= prints =[Errno 2] No such file or directory= and a link to a directory prints =[Errno 21] Is a directory=; a target that is not a directory is not read and prints nothing (=rtrash list= counts that name, =status --check= reports =stray:=); a hint counts the rest |
+| =trash-list= stderr per bad record | same =Parse Error:= and =[Errno N]= lines for a record with no ~Path=~ line, a directory, or a file it cannot read; a dangling symlink =.trashinfo= prints =[Errno 2] No such file or directory= and a link to a directory prints =[Errno 21] Is a directory=; a target that is not a directory is not read and prints nothing (=rtrash list= counts that name, =status --check= reports =stray:=); a hint counts the rest |
 | =trash-empty DAYS=, =-f=           | same; DAYS also takes an age such as =2h=          |
 | =trash-empty -i=                   | same prompt, then empties                          |
 | =trash-empty --all-users=          | same                                               |
@@ -66,7 +66,7 @@ Linked as =trash-put=, =trash-list=, =trash-empty=, =trash-restore= and
 | =trash-restore PATH=               | same: the item at PATH and items from under it     |
 | =trash-restore --sort date/path/none= | same                                            |
 | =trash-restore --overwrite=        | same                                               |
-| =trash-rm PATTERN=                 | =rtrash rm --match=glob PATTERN=; no match exits 0 |
+| =trash-rm PATTERN=                 | ~rtrash rm --match=glob PATTERN~; no match exits 0 |
 
 On a terminal, =trash-restore= and =trash-empty= open the rtrash browser;
 =--plain= keeps the numbered prompt.
@@ -77,7 +77,7 @@ exactly; only the =trash-restore= name narrows to the current directory.
 
 These exist only in rtrash: =rm(1)= flags on put, =undo= of the last put
 run, size budgets (=empty --max-size=), =du= and =reap=, =--json= on every
-listing, and the restore conflict policies (=--conflict=rename|skip=), which =restore --dry-run= previews.
+listing, and the restore conflict policies (~--conflict=rename|skip~), which =restore --dry-run= previews.
 A read-only home trash fails put up front with one clear reason, since
 it has no fallback; trash-cli fails each item with a bare error.
 
@@ -115,17 +115,17 @@ the exact original path; glob and regex matching must be selected explicitly.
 | =list --glob/--regex/--name/--cwd-only= | same matchers as restore, on the Finder Trash and Windows too | no |
 | =put --dry-run= | every check, nothing moves (Windows too) | no |
 | bare =list PATTERN=, =restore '*.log'= | substring or glob, like =gtrash find= | no |
-| =list --format=TEMPLATE= | fields {date} {path} {name} {size} ..., raw bytes, \0 rows; Finder and Windows too | no |
+| ~list --format=TEMPLATE~ | fields {date} {path} {name} {size} ..., raw bytes, \0 rows; Finder and Windows too | no |
 | =empty -v= | one =removed ORIGINAL= line per item, every backend | no |
-| WSL: =/mnt/c= files to the Recycle Bin | opt-in, =RTRASH_WSL_RECYCLE=1= | no |
-| WSL: list, restore and delete Recycle Bin items | =rtrash wsl list [--json|--format=T] [MATCH]=, =restore PATH= (completes recycled paths), =rm MATCH= (completes recycled paths and names), =empty [DAYS]= (guarded) | no |
-| =restore --batch=ID= (or =last=) | one put run as a unit (same as =undo=) | no |
-| FreeDesktop home trash                 | =RTRASH_MACOS_TRASH=freedesktop=, =macos.trash= or a =--trash-dir= pin | no |
+| WSL: =/mnt/c= files to the Recycle Bin | opt-in, ~RTRASH_WSL_RECYCLE=1~ | no |
+| WSL: list, restore and delete Recycle Bin items | ~rtrash wsl list [--json|--format=T] [MATCH]~, =restore PATH= (completes recycled paths), =rm MATCH= (completes recycled paths and names), =empty [DAYS]= (guarded) | no |
+| ~restore --batch=ID~ (or =last=) | one put run as a unit (same as =undo=) | no |
+| FreeDesktop home trash                 | ~RTRASH_MACOS_TRASH=freedesktop~, =macos.trash= or a =--trash-dir= pin | no |
 | =undo=, =status=, =trash-stats=, restore browser | Finder Trash; undo from a put-run log | n/a |
 | Symbolic links                         | move in as themselves, without Put Back         | follows |
 | Volume trash =/Volumes/X/.Trashes/UID= | plain commands, as Finder; put there for items on the drive | yes |
 | Permanent delete (=rm PATTERN=)        | Finder trashes, by Put Back path or name        | no      |
-| Permanent delete of one put run (=rm --batch=ID=, or =last=) | Finder trashes, by the put log; Windows: =last= only | no |
+| Permanent delete of one put run (~rm --batch=ID~, or =last=) | Finder trashes, by the put log; Windows: =last= only | no |
 | Composed vs decomposed names (NFC/NFD) | match alike in list, restore, rm and undo; restore --name/--glob/--regex on every trash | n/a |
 
 Age filters count from the move into the trash and size filters from
