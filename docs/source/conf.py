@@ -20,13 +20,19 @@ extensions = [
     "sphinx.ext.autodoc",
     "sphinx_copybutton",
     "sphinx_design",
+    "sphinx_sitemap",
 ]
 
 templates_path = ["_templates"]
 exclude_patterns: list[str] = []
 
 html_theme = "shibuya"
+html_baseurl = "https://rtrash.rgoswami.me/"
+sitemap_url_scheme = "{link}"
+sitemap_locales = [None]
+sitemap_excludes = ["search.html", "genindex.html", "404.html"]
 html_static_path = ["_static"]
+html_extra_path = ["extra"]
 html_favicon = "_static/favicon.svg"
 html_logo = "_static/logo.svg"
 html_title = "rtrash"
@@ -69,5 +75,32 @@ def _link_org_chapter(app, pagename, templatename, context, doctree):
         context["page_source_suffix"] = ".org" if chapter.is_file() else None
 
 
+def _page_metadata(app, pagename, templatename, context, doctree):
+    """Populate canonical URL, preview card, and per-page description metadata."""
+    from docutils import nodes
+
+    meta = dict(context.get("meta") or {})
+    if pagename == "index":
+        context["pageurl"] = html_baseurl
+    if not meta.get("cover") and not meta.get("image"):
+        meta["cover"] = html_baseurl + "_static/preview.png"
+    if not meta.get("description"):
+        summary = (
+            "Native Rust FreeDesktop trash CLI and Python bindings with "
+            "rm-compatible put, full trash-cli suite, and fast parallel empty."
+        )
+        if pagename != "index" and doctree is not None:
+            for node in doctree.findall(nodes.paragraph):
+                text = " ".join(node.astext().split())
+                if len(text) >= 45:
+                    summary = (
+                        text if len(text) <= 158 else text[:155].rsplit(" ", 1)[0] + "..."
+                    )
+                    break
+        meta["description"] = summary
+    context["meta"] = meta
+
+
 def setup(app):
+    app.connect("html-page-context", _page_metadata, priority=450)
     app.connect("html-page-context", _link_org_chapter)

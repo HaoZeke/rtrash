@@ -1,0 +1,19 @@
+# Rtrash
+
+> Native Rust FreeDesktop trash CLI and Python bindings with rm-compatible put, full trash-cli suite, and fast parallel empty.
+
+The `rtrash` command moves files to the FreeDesktop trash instead of unlinking them permanently. It provides a single static binary and an optional Python module over the same core.
+
+## Site sections
+
+- [Home](https://rtrash.rgoswami.me/): overview and quick install.
+- [Getting started](https://rtrash.rgoswami.me/getting-started.html): command-line and Python installation flows.
+- [Architecture](https://rtrash.rgoswami.me/architecture.html): FreeDesktop trash layout and safety boundaries.
+- [Benchmarks](https://rtrash.rgoswami.me/benchmarks.html): measured throughput against `trash-cli` and large empty timings.
+- [Python bindings](https://rtrash.rgoswami.me/bindings.html): recoverable alternatives for `os.remove`, `Path.unlink`, and `shutil.rmtree`.
+- [Parity](https://rtrash.rgoswami.me/parity.html): behavior comparison against `trash-cli` and desktop trash tools.
+
+## Source
+
+- Repository: https://github.com/HaoZeke/rtrash
+- License: Expat (Massachusetts Institute of Technology) license, see `LICENSE`.
