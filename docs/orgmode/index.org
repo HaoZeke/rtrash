@@ -1,6 +1,8 @@
 #+title: rtrash
 #+options: toc:nil num:nil
 
+* rtrash
+
 #+begin_export rst
 .. raw:: html
 
@@ -35,7 +37,7 @@
    </div>
 #+end_export
 
-* Why rtrash
+** Why rtrash
 
 Permanent =os.remove= / bare =rm= is instant and unforgiving.
 Desktop environments already share a FreeDesktop trash layout — *rtrash* is a single Rust binary (and library) that puts files there with *GNU rm–shaped* flags, then lists, restores, empties, and selectively purges like the trash-cli suite — without CPython startup on every call.
@@ -47,9 +49,9 @@ Desktop environments already share a FreeDesktop trash layout — *rtrash* is a 
 | Python instead of permanent unlink | =rtrash.unlink(path)= after =import rtrash= |
 | See reclaim before empty | =rtrash empty --dry-run= |
 
-* Install (shortest path)
+** Install (shortest path)
 
-** CLI
+*** CLI
 
 #+begin_src shell
 cargo install rtrash
@@ -57,7 +59,7 @@ cargo install rtrash
 rtrash setup   # multi-call links + completions + man under ~/.local
 #+end_src
 
-** Python
+*** Python
 
 #+begin_src shell
 pip install rtrash
@@ -66,7 +68,7 @@ python -c "import rtrash; rtrash.unlink('scratch.txt')"
 
 Details, multi-call symlinks, and MSRV: [[file:getting-started.org][Getting started]].
 
-* What you get
+** What you get
 
 - *FreeDesktop-correct* home and per-mount trash, atomic =.trashinfo= reservation
 - *rm-compatible put* (=-rf=, =-i= / =-I= last-wins, preserve-root, exit 0/1/2)
@@ -78,7 +80,7 @@ Details, multi-call symlinks, and MSRV: [[file:getting-started.org][Getting star
 Honest comparison to trash-cli (measured on the project build host): [[file:benchmarks.org][Benchmarks]].
 Safety model vs permanent delete: [[file:architecture.org][Architecture]].
 
-* Documentation map
+** Documentation map
 
 #+begin_export rst
 .. grid:: 1 2 2 2
@@ -128,7 +130,7 @@ Safety model vs permanent delete: [[file:architecture.org][Architecture]].
    parity
 #+end_export
 
-* Source & license
+** Source & license
 
 - Repository: https://github.com/HaoZeke/rtrash
 - License: MIT
