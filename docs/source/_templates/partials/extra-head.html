@@ -1,3 +1,30 @@
+{% set card = (meta.cover or meta.image) if meta else "https://rtrash.rgoswami.me/_static/preview.png" %}
+{% set desc = meta.description if (meta and meta.description) else "Native Rust FreeDesktop trash CLI and Python bindings with rm-compatible put, full trash-cli suite, and fast parallel empty." %}
+{% set canonical_href = pageurl if pageurl else "https://rtrash.rgoswami.me/" %}
+{% if pagename in ("search", "genindex", "py-modindex") %}
+<link rel="canonical" href="{{ canonical_href|e }}">
+<meta name="description" content="{{ desc|e }}">
+{% endif %}
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="rtrash documentation">
+<meta name="twitter:image" content="{{ card|e }}">
+<meta name="twitter:image:alt" content="rtrash documentation">
+{% if pagename == "index" %}
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "SoftwareSourceCode",
+  "name": "rtrash",
+  "description": "Native Rust FreeDesktop trash CLI and Python bindings with rm-compatible put, full trash-cli suite, and fast parallel empty.",
+  "url": "https://rtrash.rgoswami.me/",
+  "codeRepository": "https://github.com/HaoZeke/rtrash",
+  "programmingLanguage": ["Rust", "Python"],
+  "image": "https://rtrash.rgoswami.me/_static/preview.png",
+  "license": "https://opensource.org/licenses/MIT"
+}
+</script>
+{% endif %}
 <!-- Antics analytics -->
 <script defer src="https://antics-api.turtletech.us/antics.js" data-token="7b3fea123aa1480f89937f69bcd3506c" data-errors="true"></script>
 <script>window.antics=window.antics||{event:function(){}};document.addEventListener('click',function(e){var a=e.target.closest('a');if(a&&a.hostname!==location.hostname)antics.event('Outbound Link',{url:a.href})});</script>
