@@ -405,7 +405,9 @@ fn deep_usage(path: &Path, seen: &Seen) -> u64 {
     let mut total = 0u64;
     while let Some(top) = stack.len().checked_sub(1) {
         let Some(ent) = stack[top].entries.pop() else {
-            let done = stack.pop().expect("open frame");
+            let Some(done) = stack.pop() else {
+                break;
+            };
             let Some(p) = top.checked_sub(1) else {
                 break;
             };

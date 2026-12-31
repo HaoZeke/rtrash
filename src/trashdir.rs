@@ -2794,7 +2794,9 @@ fn tree_removable(path: &Path, meta: &fs::Metadata) -> io::Result<()> {
             if top == 0 {
                 return Ok(());
             }
-            let done = stack.pop().expect("child frame");
+            let Some(done) = stack.pop() else {
+                return Ok(());
+            };
             nodes.pop();
             let parent = top - 1;
             restore_parent(&mut stack, parent, walk_fd(&done), &mut lo)?;
@@ -3607,7 +3609,7 @@ fn claim_for_delete(dir: &OwnedDir, dev: u64, ino: u64) -> io::Result<Option<Qua
         match rename_exclusive_os(&dir.path, &qpath) {
             Ok(()) => {
                 if path_id(&qpath) == Some((dev, ino)) {
-                    return Ok(Some(held_quarantine(holder, qpath)));
+                    return Ok(Some(held_quarantine(holder, qpath)?));
                 }
                 // The renamed entry is not our directory. Leave it in the
                 // private directory. Do not move it onto `dir.path`.
@@ -3637,14 +3639,17 @@ fn claim_for_delete(dir: &OwnedDir, dev: u64, ino: u64) -> io::Result<Option<Qua
     }))
 }
 
-fn held_quarantine(holder: OwnedDir, qpath: PathBuf) -> Quarantine {
+fn held_quarantine(holder: OwnedDir, qpath: PathBuf) -> io::Result<Quarantine> {
     let name = holder
         .path
         .file_name()
         .unwrap_or(OsStr::new("qdir"))
         .to_os_string();
-    Quarantine {
-        parent: holder.fd.expect("holder directory descriptor"),
+    let parent = holder
+        .fd
+        .ok_or_else(|| io::Error::other("missing holder directory descriptor"))?;
+    Ok(Quarantine {
+        parent,
         name: OsString::from("q"),
         path: qpath,
         holder: holder.parent.map(|parent| Holder {
@@ -3653,7 +3658,7 @@ fn held_quarantine(holder: OwnedDir, qpath: PathBuf) -> Quarantine {
             dev: holder.dev,
             ino: holder.ino,
         }),
-    }
+    })
 }
 
 fn path_id(path: &Path) -> Option<(u64, u64)> {
@@ -3729,25 +3734,23 @@ fn clear_dir_fd(root: RawFd) -> io::Result<()> {
         name: None,
     }];
     loop {
-        let Some(top) = stack.last() else {
+        let Some(top) = stack.last_mut() else {
             return Ok(());
         };
-        if top.entries.is_empty() {
-            let done = stack.pop().expect("frame");
+        let Some(name) = top.entries.pop() else {
+            let Some(done) = stack.pop() else {
+                return Ok(());
+            };
             if let Some(name) = done.name {
-                let parent = stack.last().expect("parent").fd.as_raw_fd();
-                drop(done.fd);
-                unlink_at_name(parent, &name, true)?;
+                if let Some(parent) = stack.last() {
+                    let parent_fd = parent.fd.as_raw_fd();
+                    drop(done.fd);
+                    unlink_at_name(parent_fd, &name, true)?;
+                }
             }
             continue;
-        }
-        let dirfd = stack.last().expect("frame").fd.as_raw_fd();
-        let name = stack
-            .last_mut()
-            .expect("frame")
-            .entries
-            .pop()
-            .expect("name");
+        };
+        let dirfd = top.fd.as_raw_fd();
         let name_c = name_cstr(&name)?;
         let st = fstatat_nofollow(dirfd, &name_c)?;
         if is_type(&st, libc::S_IFDIR) {
@@ -4123,14 +4126,19 @@ fn sync_tree(root: &Path) -> io::Result<()> {
         if top == 0 {
             return Ok(());
         }
-        let done = stack.pop().expect("sync frame");
+        let Some(done) = stack.pop() else {
+            return Ok(());
+        };
         restore_parent(&mut stack, top - 1, walk_fd(&done), &mut lo)?;
     }
 }
 
 fn sync_child(stack: &mut Vec<WalkDir>, lo: &mut usize, name: &OsStr) -> io::Result<()> {
     let name_c = name_cstr(name)?;
-    let dirfd = walk_fd(stack.last().expect("sync dir"));
+    let Some(top) = stack.last() else {
+        return Ok(());
+    };
+    let dirfd = walk_fd(top);
     let st = fstatat_nofollow(dirfd, &name_c)?;
     if is_type(&st, libc::S_IFDIR) {
         let child = openat_dir(dirfd, &name_c)?;
@@ -4262,7 +4270,9 @@ fn watch_dir(root: &Path, nodes: &mut Vec<Watched>) -> io::Result<()> {
         if top == 0 {
             return Ok(());
         }
-        let done = stack.pop().expect("watch frame");
+        let Some(done) = stack.pop() else {
+            return Ok(());
+        };
         restore_parent(&mut stack, top - 1, walk_fd(&done), &mut lo)?;
     }
 }
@@ -4274,7 +4284,10 @@ fn watch_child(
     nodes: &mut Vec<Watched>,
 ) -> io::Result<()> {
     let name_c = name_cstr(name)?;
-    let dirfd = walk_fd(stack.last().expect("watch dir"));
+    let Some(top) = stack.last() else {
+        return Ok(());
+    };
+    let dirfd = walk_fd(top);
     let st = fstatat_nofollow(dirfd, &name_c)?;
     if is_type(&st, libc::S_IFDIR) {
         let child = openat_dir(dirfd, &name_c)?;
@@ -4612,8 +4625,12 @@ fn same_hard_link(
 }
 
 fn finish_verify_frame(stack: &mut Vec<VerifyFrame>, lo: &mut usize) -> io::Result<()> {
-    let done = stack.pop().expect("child frame");
-    let parent = stack.len() - 1;
+    let Some(done) = stack.pop() else {
+        return Ok(());
+    };
+    let Some(parent) = stack.len().checked_sub(1) else {
+        return Ok(());
+    };
     if stack[parent].src.is_none() || stack[parent].dst.is_none() {
         let src = reopen_parent_dir(dir_fd(&done.src)?, stack[parent].src_id)?;
         let dst = reopen_parent_dir(dir_fd(&done.dst)?, stack[parent].dst_id)?;
@@ -5205,8 +5222,12 @@ fn finish_child_dir(
     stack: &mut Vec<DirCopy>,
     lo: &mut usize,
 ) -> io::Result<()> {
-    let done = stack.pop().expect("child frame");
-    let parent = stack.len() - 1;
+    let Some(done) = stack.pop() else {
+        return Ok(());
+    };
+    let Some(parent) = stack.len().checked_sub(1) else {
+        return Ok(());
+    };
     if stack[parent].src.is_none() || stack[parent].dst.is_none() {
         let src = reopen_parent_dir(dir_fd(&done.src)?, stack[parent].src_id)?;
         let dst = reopen_parent_dir(dir_fd(&done.dst)?, stack[parent].dst_id)?;

@@ -1074,7 +1074,9 @@ fn align_up(n: usize, unit: usize) -> usize {
 #[cold]
 #[inline(never)]
 fn path_map_fail(n: usize) -> ! {
-    std::alloc::handle_alloc_error(std::alloc::Layout::from_size_align(n.max(1), 1).unwrap());
+    let layout = std::alloc::Layout::from_size_align(n.max(1), 1)
+        .unwrap_or_else(|_| std::alloc::Layout::new::<u8>());
+    std::alloc::handle_alloc_error(layout);
 }
 
 /// Grow `buf` to `new_len`, filling the new bytes with `byte`.
@@ -1357,7 +1359,10 @@ impl PathArena {
 
     /// The path `r` names. `r` came from this arena.
     fn path(&self, r: PathRef) -> &Path {
-        let bytes = &self.inner.as_ref().expect("a claim path").bytes;
+        let Some(store) = self.inner.as_ref() else {
+            return Path::new("");
+        };
+        let bytes = &store.bytes;
         let start = r.off as usize;
         let end = start + r.len as usize;
         bytes_as_path(&bytes[start..end])
@@ -1556,7 +1561,9 @@ fn compact<K: Eq + std::hash::Hash>(map: &mut ClaimMap<K>, arena: &mut PathArena
         static CLAIM_ORDER: std::cell::RefCell<Vec<*mut Claim>> =
             const { std::cell::RefCell::new(Vec::new()) };
     }
-    let store = arena.inner.as_mut().expect("a claim path");
+    let Some(store) = arena.inner.as_mut() else {
+        return;
+    };
     CLAIM_ORDER.with(|slot| {
         let mut items = slot.borrow_mut();
         items.clear();

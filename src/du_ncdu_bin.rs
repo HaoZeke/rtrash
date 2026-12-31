@@ -172,11 +172,11 @@ impl<R: Read + Seek> Blocks<R> {
         self.r.seek(SeekFrom::Start(at))?;
         let mut raw = vec![0u8; blen];
         self.r.read_exact(&mut raw)?;
-        let head = u32::from_be_bytes(raw[..4].try_into().expect("4 bytes"));
+        let head = u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]);
         if head >> 28 != 0 || (head & 0x0fff_ffff) as usize != blen || raw[blen - 4..] != raw[..4] {
             return Err(bad(format_args!("block {n} has a bad header")));
         }
-        if u32::from_be_bytes(raw[4..8].try_into().expect("4 bytes")) as usize != n {
+        if u32::from_be_bytes([raw[4], raw[5], raw[6], raw[7]]) as usize != n {
             return Err(bad(format_args!("block {n} carries another number")));
         }
         let frame = &raw[8..blen - 4];
@@ -200,16 +200,15 @@ impl<R: Read + Seek> Blocks<R> {
         }
         // Make room: drop the least recently used blocks.
         let mut held: usize = self.cache.iter().map(|c| c.2.len()).sum();
-        while !self.cache.is_empty()
-            && (self.cache.len() >= CACHED || held + data.len() > CACHED_BYTES)
-        {
-            let i = (0..self.cache.len())
-                .min_by_key(|&i| self.cache[i].1)
-                .expect("a block");
+        while self.cache.len() >= CACHED || held + data.len() > CACHED_BYTES {
+            let Some(i) = (0..self.cache.len()).min_by_key(|&i| self.cache[i].1) else {
+                break;
+            };
             held -= self.cache.swap_remove(i).2.len();
         }
+        let idx = self.cache.len();
         self.cache.push((n, self.tick, data));
-        Ok(&self.cache.last().expect("just pushed").2)
+        Ok(&self.cache[idx].2)
     }
 
     /// The entries of a directory whose last entry is `last`, found by
@@ -873,7 +872,10 @@ impl<'w, W: Write> Writer<'w, W> {
         parent.items = parent.items.saturating_add(items + 1);
         parent.sub_error |= error;
         let at = self.put(item, prev, sub)?;
-        self.stack.last_mut().expect("parent").last = Some(at);
+        self.stack
+            .last_mut()
+            .ok_or_else(|| bad("entry outside a directory"))?
+            .last = Some(at);
         Ok(())
     }
 
