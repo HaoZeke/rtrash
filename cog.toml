@@ -9,11 +9,7 @@ tag_prefix = "v"
 # in lockstep. The hud package version is its first `version = ` line. A
 # pinned `rtrash = { ..., version = "..." }` on that package moves too.
 # perl, not sed -i: BSD sed rejects both -i and the 0, address.
-pre_bump_hooks = [
-  "perl scripts/bump-version.pl {{version}}",
-  "cargo update --workspace --offline",
-  "cargo update --manifest-path fuzz/Cargo.toml -p rtrash --offline",
-]
+pre_bump_hooks = ["perl scripts/bump-version.pl {{version}}"]
 
 [changelog]
 path = "CHANGELOG.md"

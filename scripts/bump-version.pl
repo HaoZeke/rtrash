@@ -83,3 +83,15 @@ rewrite_version("pyproject.toml");
 rewrite_version("crates/rtrash-hud/Cargo.toml");
 rewrite_pins("crates/rtrash-hud/Cargo.toml");
 rewrite_release("docs/source/conf.py");
+
+# Refresh lockfile entries for workspace packages without resolving dependencies
+# anew; skipped when tests exercise this script on a partial manifest copy.
+if (-f "Cargo.lock" && -f "src/lib.rs") {
+    system("cargo", "update", "--workspace", "--offline") == 0
+        or die "workspace Cargo.lock refresh failed\n";
+}
+if (-f "fuzz/Cargo.lock" && -f "fuzz/Cargo.toml") {
+    system("cargo", "update", "--manifest-path", "fuzz/Cargo.toml", "-p", "rtrash", "--offline") == 0
+        or die "fuzz Cargo.lock refresh failed\n";
+}
+
