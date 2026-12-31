@@ -94,4 +94,3 @@ if (-f "fuzz/Cargo.lock" && -f "fuzz/Cargo.toml") {
     system("cargo", "update", "--manifest-path", "fuzz/Cargo.toml", "-p", "rtrash", "--offline") == 0
         or die "fuzz Cargo.lock refresh failed\n";
 }
-
