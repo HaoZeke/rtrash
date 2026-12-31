@@ -98,8 +98,7 @@ impl Url {
     /// `[user@]host:path`, which ssh takes.
     fn scp(raw: &str) -> Option<Result<Url, BadUrl>> {
         let (host, path) = raw.split_once(':')?;
-        let drive = cfg!(windows) && host.len() == 1;
-        if host.contains('/') || path.starts_with(':') || path.is_empty() || drive {
+        if host.contains('/') || path.starts_with(':') || path.is_empty() {
             return None;
         }
         // `user:password@host:path` splits at the first colon. An encoded @
@@ -284,11 +283,6 @@ pub struct Remotes {
 pub struct Scratch(PathBuf);
 
 impl Scratch {
-    /// A place for a copy of an index.
-    pub fn index(&self) -> PathBuf {
-        self.0.join("index")
-    }
-
     /// Remove it, but nothing in a mount: with one below it, all of it stays
     /// until a run after the unmount.
     fn clear(&self) {

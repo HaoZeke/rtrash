@@ -565,7 +565,7 @@ impl Run<'_> {
                 continue;
             };
             let value = value.trim().trim_matches('"');
-            if value.contains(['\\', '"', ';', '#']) && !cfg!(windows) {
+            if value.contains(['\\', '"', ';', '#']) {
                 let what = format!("a value of {key} that is not read: {value}");
                 self.blocked(at, Blocked::Io(what));
                 continue;
@@ -738,11 +738,7 @@ impl Run<'_> {
             linked = Repo::open(self.c.bin, git_dir)?;
             &linked
         };
-        // The ctime of Git for Windows is the creation time, so its index
-        // does not show an edit that put the last write time back.
-        let copy = self.scratch.index();
-        let reads = cfg!(windows).then(|| (&*copy, self.c.reading()));
-        let changes = git::status(repo, &root, reads).inspect_err(|_| {
+        let changes = git::status(repo, &root).inspect_err(|_| {
             self.stops();
         })?;
         for change in changes {
@@ -772,15 +768,7 @@ impl Run<'_> {
             let (flag, mode) = entry.split_once(' ').unwrap_or(("", entry));
             let full = root.join(crate::util::arg_path(path));
             let is_lower = flag.chars().any(|c| c.is_ascii_lowercase());
-            // Such a file is the one that `git::status` cannot make git read.
-            let is_undated = || {
-                let there = self.in_any_case(work, path);
-                there.into_iter().any(|n| tree.is_undated(n))
-            };
-            if is_lower
-                || (flag == "S" && tree.find(&full).is_some())
-                || (cfg!(windows) && is_undated())
-            {
+            if is_lower || (flag == "S" && tree.find(&full).is_some()) {
                 let what = format!("git status skips {path}");
                 self.refuse("hidden-changes", what);
             }

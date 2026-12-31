@@ -4,8 +4,6 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-#[cfg(windows)]
-use super::Action;
 use super::{Args, Judge, Kit, Print};
 
 /// What can be refused before the first kit is judged.
@@ -13,14 +11,8 @@ pub fn refuse_early(prog: &str, args: &Args, dir: &Path) -> Result<(), i32> {
     if !args.purge {
         return Ok(());
     }
-    #[cfg(unix)]
     let named = !crate::finder::is_default(args.trash_dir.is_some())
         && (args.trash_dir.is_some() || !crate::wsl::applies(dir));
-    #[cfg(not(unix))]
-    let named = {
-        let _ = dir;
-        false
-    };
     if named {
         return Ok(());
     }
@@ -30,48 +22,8 @@ pub fn refuse_early(prog: &str, args: &Args, dir: &Path) -> Result<(), i32> {
 }
 
 /// Move the safe ones of `kits`. The result is the exit code.
-#[cfg(unix)]
 pub fn run(prog: &str, args: &Args, judge: &Judge, kits: &mut [Kit]) -> i32 {
     unix::run(prog, args, judge, kits)
-}
-
-/// Move the safe ones of `kits` to the Recycle Bin, which names no entry.
-/// The other entries stay, whatever the retention budget is.
-#[cfg(windows)]
-pub fn run(prog: &str, args: &Args, judge: &Judge, kits: &mut [Kit]) -> i32 {
-    let mut code = 0;
-    let mut emptied = HashSet::new();
-    super::pause::pause("move");
-    for kit in kits.iter_mut().filter(|k| k.is_safe()) {
-        if let Err(why) = judge.still_safe(kit, &emptied) {
-            kit.now.push(why);
-            kit.action = Action::Failed("not moved".to_string(), None);
-            code = 1;
-            continue;
-        }
-        emptied.extend(kit.path.parent().map(Path::to_path_buf));
-        let mut put = vec!["-r".to_string(), "--plain".to_string()];
-        put.push("--in-use=refuse".to_string());
-        if args.home_only {
-            put.push("--home-only".to_string());
-        }
-        if let Some(dir) = &args.trash_dir {
-            let dir = crate::util::str_from_os_ref(dir.as_os_str());
-            put.push(format!("--trash-dir={dir}"));
-        }
-        put.push("--".to_string());
-        put.push(crate::util::str_from_os_ref(kit.path.as_os_str()));
-        kit.action = if crate::put::run_unpruned(prog, &put) == 0 {
-            Action::Moved {
-                entry: None,
-                purged: false,
-            }
-        } else {
-            code = 1;
-            Action::Failed("put did not trash it".to_string(), None)
-        };
-    }
-    code
 }
 
 impl Judge<'_> {
@@ -115,7 +67,6 @@ impl Judge<'_> {
     }
 }
 
-#[cfg(unix)]
 mod unix {
     use std::collections::HashSet;
     use std::path::{Path, PathBuf};

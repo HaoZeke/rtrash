@@ -2275,7 +2275,7 @@ mod os {
         recycled_size(Path::new(&it.id))
     }
 
-    pub fn put_run(prog: &str, args: &[String], prune: bool) -> i32 {
+    pub fn put_run(prog: &str, args: &[String]) -> i32 {
         // A second early, so the record covers every item this run moves.
         let started = crate::util::now_epoch() - 1;
         let mut force = false;
@@ -2668,9 +2668,7 @@ Move FILE(s) to the Windows Recycle Bin (system trash; not FreeDesktop).
                     eprintln!("{}", super::risky_put_line(prog, path, *work, recorded));
                 }
             }
-            if prune {
-                prune_after_put(prog, &moved, json);
-            }
+            prune_after_put(prog, &moved, json);
         }
         // The Recycle Bin keeps items on their own volume, so a full volume
         // stays full. `--json` leaves this out, as FreeDesktop leaves out
@@ -5892,8 +5890,8 @@ pub fn query_bin(root: &Path) -> Option<(u64, u64)> {
 }
 
 #[cfg(windows)]
-pub fn put_run(prog: &str, args: &[String], prune: bool) -> i32 {
-    os::put_run(prog, args, prune)
+pub fn put_run(prog: &str, args: &[String]) -> i32 {
+    os::put_run(prog, args)
 }
 #[cfg(windows)]
 pub fn list_run(prog: &str, args: &[String]) -> i32 {

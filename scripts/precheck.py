@@ -1121,7 +1121,6 @@ PERMANENT_ALLOW = {
     ("fastdelete.rs", "wipe_children_parallel"): (1, PRIMITIVE),
     ("fastdelete.rs", "wipe_pair"): (1, PRIMITIVE),
     ("finder_total.rs", "prune_stale"): (1, OWN),
-    ("kits/git.rs", "in_work_tree_by_content"): (1, OWN + ": the copy of an index in the state directory of kits"),
     ("kits/remote.rs", "clear"): (
         1,
         OWN + ": the unpacked bundle objects in the state directory of kits",

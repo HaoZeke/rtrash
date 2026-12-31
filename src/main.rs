@@ -6,8 +6,8 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[cfg(feature = "tui")]
 use rtrash::tui_binds;
 use rtrash::{
-    config, du, empty, finder, kits, list, put, reap, restore, rm, scan, setup, status,
-    trash_stats, undo, who,
+    config, du, empty, finder, list, put, reap, restore, rm, scan, setup, status, trash_stats,
+    undo, who,
 };
 
 const HELP: &str = "\
@@ -136,7 +136,13 @@ fn main() {
             Some("who") => who::run(&prog, &rest[1..]),
             Some("reap") => reap::run(&prog, &rest[1..]),
             Some("scan") => scan::run(&prog, &rest[1..]),
-            Some("kits") => kits::run(&prog, &rest[1..]),
+            #[cfg(unix)]
+            Some("kits") => rtrash::kits::run(&prog, &rest[1..]),
+            #[cfg(not(unix))]
+            Some("kits") => {
+                eprintln!("{prog}: not available on Windows");
+                1
+            }
             Some("finder") => finder::run(&prog, &rest[1..]),
             #[cfg(unix)]
             Some("wsl") => rtrash::wsl_bin::run(&prog, &rest[1..]),

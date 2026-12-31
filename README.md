@@ -433,6 +433,8 @@ Lists every regenerable build and cache directory under `DIR` (default: the curr
 Reports the staged git kits under `DIR` and whether all of their work is on a live remote.
 A kit is a repository, a `*.bundle` file directly in `DIR`, or a directory of those with only metadata files beside them.
 Nothing is moved unless `--trash` is given.
+`rtrash kits` is not available on Windows: each call there prints a message and exits with status 1.
+The Linux build works under WSL.
 
 | Invocation | Behavior |
 |------------|----------|
@@ -459,13 +461,12 @@ The man page lists the reason codes.
 History is fetched into the state directory (`$XDG_STATE_HOME/rtrash/kits`), never into a kit.
 A cached verdict is reused only when the kit's files, its lines of `--remote-map`, the remote heads and the options are unchanged.
 Holders, age, hold markers and the keep lists are checked on every run.
-On Windows, a kit on a file system without change times, such as FAT or exFAT, is refused with `no-change-time`, since an edit there could stay unseen.
 Verdicts are saved while the run goes on, so a run that is stopped or killed keeps them.
 With `--time-budget=30m`, the checks end after 30 minutes.
 When entries are left then, nothing moves, the exit status is 3, and the next run goes on from the saved verdicts.
 A kit whose check used most of the time in 2 such runs and did not end is refused with `time-budget`, until it changes or a run has more time or no budget.
 A second run on the same `DIR` exits at once with status 1.
-`--purge` needs a FreeDesktop trash, so it is refused for the Finder Trash and the Recycle Bin.
+`--purge` needs a FreeDesktop trash, so it is refused for the Finder Trash and, under WSL, for the Recycle Bin.
 
 A plain user cannot inspect the processes of others.
 The run prints once how many it could not inspect and refuses no kit for them, so a kit that one of those uses can move.

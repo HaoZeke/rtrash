@@ -3761,6 +3761,11 @@ and whether all of their work is on a live remote.
 Nothing is moved unless
 .B \-\-trash
 is given.
+.B rtrash kits
+is not available on Windows.
+Each call there prints a message and exits with 1.
+The Linux build works under WSL.
+.PP
 A kit is a repository with or without a work tree, a
 .I *.bundle
 file that is an entry of
@@ -3834,7 +3839,7 @@ is also the case after a copy onto another file system.
 .B RTRASH_ALLOW_ROOTS
 and the keep file apply.
 .B \-\-purge
-is refused for the Finder Trash and the Recycle Bin.
+is refused for the Finder Trash and, under WSL, for the Recycle Bin.
 .TP
 .B \-\-json
 Print one object with
@@ -4037,12 +4042,7 @@ The work tree has such a file.
 .B hidden\-changes
 is a file that the index tells
 .B git status
-to skip, or on Windows a tracked file whose modification time is in the first
-second of 1970.
-On Windows, the content of each other tracked file is compared, and one with a
-clean filter is
-.BR uncommitted ,
-since no filter runs.
+to skip.
 .B untracked
 is also a file in a submodule that has no repository.
 An ignored directory of the kinds
@@ -4084,11 +4084,6 @@ The kit leads into
 .IR /cursor/stores ,
 has a symbolic link in a git directory, or holds a socket, pipe, device,
 mount or trash.
-.TP
-.B no\-change\-time
-On Windows, the file system has no change time for a file of the kit, so an
-edit could stay unseen.
-NTFS and ReFS have one, FAT, exFAT and most network shares do not.
 .TP
 .BR config\-include ", " broken\-repository ", " bundle\-unreadable ", " lfs\-objects
 The repository's configuration includes a file, a

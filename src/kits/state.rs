@@ -13,18 +13,13 @@ use super::remote::Match;
 /// `--state-dir`, or `kits` in the user's own state directory for rtrash.
 pub fn default_dir() -> Option<PathBuf> {
     let set = |name: &str| std::env::var_os(name).map(PathBuf::from);
-    let base = if cfg!(windows) {
-        set("LOCALAPPDATA")
-    } else {
-        let xdg = set("XDG_STATE_HOME").filter(|p| p.is_absolute());
-        xdg.or_else(|| crate::util::home_dir().map(|h| h.join(".local/state")))
-    };
+    let xdg = set("XDG_STATE_HOME").filter(|p| p.is_absolute());
+    let base = xdg.or_else(|| crate::util::home_dir().map(|h| h.join(".local/state")));
     Some(base?.join("rtrash").join("kits"))
 }
 
 /// Create the state directory for this user alone. A verdict there can
 /// remove a kit, so one that another user could write to is an error.
-#[cfg(unix)]
 pub fn open(dir: &Path) -> io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt};
     std::fs::DirBuilder::new()
@@ -44,44 +39,18 @@ pub fn open(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(not(unix))]
-pub fn open(dir: &Path) -> io::Result<()> {
-    std::fs::create_dir_all(dir)
-}
-
 /// The lock on one DIR, kept until the process ends.
 pub struct Lock {
-    #[cfg(unix)]
     _held: crate::trashdir::TrashLock,
-    #[cfg(not(unix))]
-    _held: std::fs::File,
 }
 
 impl Lock {
     /// `None` when another run has it.
-    #[cfg(unix)]
     pub fn take(state: &Path, key: &str) -> io::Result<Option<Lock>> {
         let place = state.join(format!("lock-{key}"));
         match crate::trashdir::TrashLock::try_acquire(&place) {
             Ok(held) => Ok(Some(Lock { _held: held })),
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(None),
-            Err(e) => Err(e),
-        }
-    }
-
-    #[cfg(windows)]
-    pub fn take(state: &Path, key: &str) -> io::Result<Option<Lock>> {
-        use std::os::windows::fs::OpenOptionsExt;
-        const SHARING_VIOLATION: i32 = 32;
-        let opened = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .share_mode(0)
-            .open(state.join(format!("lock-{key}")));
-        match opened {
-            Ok(held) => Ok(Some(Lock { _held: held })),
-            Err(e) if e.raw_os_error() == Some(SHARING_VIOLATION) => Ok(None),
             Err(e) => Err(e),
         }
     }

@@ -15,7 +15,6 @@ use crate::util::{
     term_text,
 };
 
-mod change;
 mod check;
 mod git;
 mod mbox;
@@ -350,7 +349,6 @@ impl Keeps {
                 break;
             }
         }
-        #[cfg(unix)]
         if let Some(p) = crate::safety::protected_by(path, crate::put::protected()) {
             out.push(Reason::new(
                 "protected",
@@ -455,13 +453,6 @@ impl Judge<'_> {
         } else {
             now.extend(self.young_entry(tree, &HashSet::new()));
         }
-        // An edit could leave the fingerprint as it is, so no verdict on it is
-        // used again and nothing moves on it.
-        let guess = tree.guess(at);
-        now.extend(guess.map(|n| {
-            let what = format!("the file system has no change time for {}", tree.rel(at, n));
-            Reason::new("no-change-time", what)
-        }));
         now.extend(holder(&self.holders, &path));
         let lent = borrows
             .iter()
@@ -474,7 +465,6 @@ impl Judge<'_> {
             ));
         }
         let kept = self.cache.get(&name, &rests_on);
-        let kept = kept.filter(|_| guess.is_none());
         let kept = kept.filter(|(v, _)| self.checker.still_holds(tree, at, v));
         let budget = self.time_budget.map(|b| b.as_secs());
         let given_up = budget.filter(|_| kept.is_none());
@@ -630,25 +620,13 @@ fn holds_work(tree: &Tree, at: usize) -> bool {
         })
 }
 
-#[cfg(unix)]
 fn stopped() -> bool {
     crate::interrupt::requested()
 }
 
-#[cfg(not(unix))]
-fn stopped() -> bool {
-    false
-}
-
-#[cfg(unix)]
 fn as_root() -> bool {
     // SAFETY: geteuid takes nothing and cannot fail.
     unsafe { libc::geteuid() == 0 }
-}
-
-#[cfg(not(unix))]
-fn as_root() -> bool {
-    true
 }
 
 /// The lines of a list file but the blank ones and those that start with #.
@@ -781,13 +759,10 @@ fn open_state(prog: &str, args: &Args, dir: &Path, stores: &Stores) -> Result<Pa
 fn fence(dir: &Path, args: &Args, stores: Stores) -> io::Result<Fence> {
     let mut trash: Vec<PathBuf> = Vec::new();
     trash.extend(args.trash_dir.iter().filter_map(|t| walk::lexical(t).ok()));
-    #[cfg(unix)]
     let mounts = {
         trash.push(crate::trashdir::home_trash());
         crate::trashdir::mount_points().into_iter().collect()
     };
-    #[cfg(not(unix))]
-    let mounts = std::collections::HashSet::new();
     Fence::new(dir, mounts, trash, stores)
 }
 
@@ -838,7 +813,6 @@ fn run_inner(prog: &str, args: &Args) -> Result<i32, i32> {
             return Err(1);
         }
     };
-    #[cfg(unix)]
     crate::interrupt::stop_then_quit();
     let unread = |e: io::Error| {
         eprintln!("{prog}: cannot read {}: {e}", err_path(&dir));

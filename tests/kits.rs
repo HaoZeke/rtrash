@@ -2464,39 +2464,6 @@ fn a_kit_larger_than_the_time_budget_holds_up_no_other() {
     assert_eq!(all.kit("a-large")["cached"], true);
 }
 
-/// The seam says that DIR is on a file system such as FAT, where an edit can
-/// leave every time as it was.
-#[test]
-fn a_kit_on_a_file_system_without_change_times_is_refused() {
-    if !common::have_git() {
-        return;
-    }
-    let stage = Stage::new("no-change-time");
-    let kit = stage.clone("kit");
-    let blind = |more: &[&str]| {
-        let mut args = vec!["--json", "--older-than=0s"];
-        args.extend(more);
-        args.push(stage.dir.to_str().unwrap());
-        let mut c = stage.command(&args);
-        let (out, json) = report(c.env("RTRASH_TEST_KITS_CHANGE_TIME", "0"));
-        assert!(out.status.success(), "{}", common::stderr_text(&out));
-        let dir = stage.dir.clone();
-        Report { dir, json }
-    };
-    for args in [&[][..], &[], &["--trash"]] {
-        let all = blind(args);
-        assert_eq!(all.codes("kit"), ["no-change-time"]);
-        assert_eq!(cached(&all, &["kit"]), [false]);
-    }
-    assert!(kit.exists());
-    let all = stage.kits(&[]);
-    all.assert_safe("kit");
-    assert_eq!(cached(&all, &["kit"]), [false]);
-    let all = blind(&[]);
-    assert_eq!(all.codes("kit"), ["no-change-time"]);
-    assert_eq!(cached(&all, &["kit"]), [false]);
-}
-
 /// Its files are not the same in any 2 runs, so each cut is its first.
 #[test]
 fn a_large_kit_that_keeps_changing_holds_up_no_other() {
