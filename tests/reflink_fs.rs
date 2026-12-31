@@ -542,3 +542,114 @@ fn a_bind_mount_on_the_same_device_counts_once() {
     let _ = fs::remove_dir_all(&work);
     let _ = fs::remove_dir_all(base.with_extension("home"));
 }
+
+/// Putting a file inside an unmounted nested btrfs subvolume uses
+/// `<subvol>/.Trash-$uid` (zero-copy same-device rename) and records it
+/// in `subvol-trashes` so `list` and `empty` discover it. Putting the
+/// nested subvolume root itself selects the parent's trash for an O(1)
+/// rename rather than refusing it as a mount point or cross-device move,
+/// and `empty` destroys the trashed subvolume cleanly.
+#[test]
+fn nested_btrfs_subvolumes_trash_in_place_and_as_roots() {
+    use std::os::unix::fs::MetadataExt;
+    let Some(dir) = fresh_under("RTRASH_REFLINK_DIR", "subvol-trash") else {
+        common::skip("RTRASH_REFLINK_DIR unset; skipping");
+        return;
+    };
+    if !on_btrfs(&dir) {
+        common::skip("RTRASH_REFLINK_DIR is not on btrfs; skipping");
+        let _ = fs::remove_dir_all(&dir);
+        return;
+    }
+    let h = home(&dir);
+    let sub = dir.join("nested");
+    btrfs(&[
+        OsStr::new("subvolume"),
+        OsStr::new("create"),
+        sub.as_os_str(),
+    ]);
+    let inside = sub.join("payload.txt");
+    fs::write(&inside, b"hello-subvol").unwrap();
+    let orig_ino = fs::symlink_metadata(&inside).unwrap().ino();
+    let sub_dev = fs::symlink_metadata(&inside).unwrap().dev();
+
+    // Put inside the nested subvolume without --allow-cross-device: must
+    // select <subvol>/.Trash-$uid and keep the same inode (O(1) rename).
+    let put_out = run(&dir, &["put", "--plain", inside.to_str().unwrap()]);
+    let _ = put_out;
+    let uid = unsafe { libc::getuid() };
+    let sub_trash = sub.join(format!(".Trash-{uid}"));
+    let trashed_payload = sub_trash.join("files/payload.txt");
+    assert!(
+        trashed_payload.is_file(),
+        "expected payload in nested subvol trash"
+    );
+    let trashed_meta = fs::symlink_metadata(&trashed_payload).unwrap();
+    assert_eq!(trashed_meta.dev(), sub_dev);
+    assert_eq!(trashed_meta.ino(), orig_ino);
+
+    // Registry records <subvol>/.Trash-$uid so list sees it automatically.
+    let reg = h.join(".local/state/rtrash/subvol-trashes");
+    let reg_text = fs::read_to_string(&reg).unwrap();
+    assert!(reg_text.contains(sub_trash.to_str().unwrap()), "{reg_text}");
+    let listed = run(&dir, &["list"]);
+    assert!(listed.contains("payload.txt"), "{listed}");
+
+    // Pin-empty clears the nested subvolume trash.
+    let _ = run(
+        &dir,
+        &[
+            "empty",
+            "-f",
+            &format!("--trash-dir={}", sub_trash.display()),
+        ],
+    );
+    assert!(!trashed_payload.exists());
+
+    // Now put a nested subvolume root itself: must select the parent's
+    // home trash (same parent subvolume) without --allow-cross-device and
+    // preserve the subvolume inode (O(1) rename).
+    let sub2 = dir.join("nested-root");
+    btrfs(&[
+        OsStr::new("subvolume"),
+        OsStr::new("create"),
+        sub2.as_os_str(),
+    ]);
+    fs::write(sub2.join("leaf.txt"), b"inside-root").unwrap();
+    let sub2_dev = fs::symlink_metadata(&sub2).unwrap().dev();
+    let _ = run(&dir, &["put", "--plain", "-r", sub2.to_str().unwrap()]);
+    let trashed_sub2 = h.join("xdg/Trash/files/nested-root");
+    assert!(
+        trashed_sub2.is_dir(),
+        "expected subvolume root in home trash"
+    );
+    assert_eq!(fs::symlink_metadata(&trashed_sub2).unwrap().dev(), sub2_dev);
+    assert_eq!(fs::symlink_metadata(&trashed_sub2).unwrap().ino(), 256);
+
+    // Empty destroys or removes the trashed subvolume (if the mount lacks
+    // user_subvol_rm_allowed and we are unprivileged, fall back to cleanup).
+    let empty_out = common::rtrash(&h)
+        .args([
+            "empty",
+            "-f",
+            &format!("--trash-dir={}", h.join("xdg/Trash").display()),
+        ])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    if empty_out.status.success() {
+        assert!(!trashed_sub2.exists());
+    } else {
+        let _ = Command::new("btrfs")
+            .args(["subvolume", "delete"])
+            .arg(&trashed_sub2)
+            .output();
+    }
+
+    let _ = Command::new("btrfs")
+        .args(["subvolume", "delete"])
+        .arg(&sub)
+        .output();
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&h);
+}

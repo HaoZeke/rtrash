@@ -112,16 +112,72 @@ pub fn is_home(abs: &Path) -> bool {
     home == abs
 }
 
-/// Whether directory `abs` (with metadata `meta`) sits on another device
+/// Whether directory `abs` (with metadata `meta`) sits on another mount
 /// than its parent: the root of a mount. Renaming one fails, and a copy
-/// into the trash would drag a whole file system along.
+/// into the trash would drag a whole file system along. An unmounted
+/// nested btrfs subvolume has its own `st_dev` while sharing its parent's
+/// mount id, so it is not a mount root and can be renamed into the parent
+/// subvolume's trash in O(1).
 pub fn is_mount_root(abs: &Path, meta: &fs::Metadata) -> bool {
     if !meta.is_dir() {
         return false;
     }
     match abs.parent() {
-        Some(parent) => fs::metadata(parent).is_ok_and(|p| p.dev() != meta.dev()),
+        Some(parent) => {
+            if !fs::metadata(parent).is_ok_and(|p| p.dev() != meta.dev()) {
+                return false;
+            }
+            #[cfg(target_os = "linux")]
+            if meta.ino() == crate::fastdelete::BTRFS_FIRST_FREE_OBJECTID
+                && crate::fastdelete::is_btrfs(abs)
+            {
+                return is_linux_mount_root(abs, parent);
+            }
+            true
+        }
         None => true,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn statx_mnt_id(path: &Path) -> Option<u64> {
+    const STATX_MNT_ID: libc::c_uint = 0x1000;
+    const AT_NO_AUTOMOUNT: libc::c_int = 0x800;
+    let c = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut buf = [0u8; 256];
+    // SAFETY: statx(2) on a NUL-terminated path with a 256-byte buffer.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_statx,
+            libc::AT_FDCWD,
+            c.as_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT,
+            STATX_MNT_ID,
+            buf.as_mut_ptr(),
+        )
+    };
+    if rc < 0 {
+        return None;
+    }
+    let mask = u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]);
+    if mask & STATX_MNT_ID == 0 {
+        return None;
+    }
+    Some(u64::from_ne_bytes([
+        buf[144], buf[145], buf[146], buf[147], buf[148], buf[149], buf[150], buf[151],
+    ]))
+}
+
+#[cfg(target_os = "linux")]
+fn is_linux_mount_root(abs: &Path, parent: &Path) -> bool {
+    if let (Some(a), Some(p)) = (statx_mnt_id(abs), statx_mnt_id(parent)) {
+        return a != p;
+    }
+    match crate::trashdir::read_mount_table() {
+        Ok(table) => crate::trashdir::mount_table(&table)
+            .iter()
+            .any(|(m, _)| m == abs),
+        Err(_) => true,
     }
 }
 

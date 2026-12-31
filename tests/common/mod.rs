@@ -339,6 +339,7 @@ pub fn rtrash(home: &Path) -> Command {
         .env("XDG_DATA_HOME", home.join("xdg"))
         .env("XDG_CACHE_HOME", home.join(".cache"))
         .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_STATE_HOME", home.join(".local/state"))
         .env("RTRASH_MACOS_TRASH", "freedesktop")
         .env("RTRASH_TEST_BIN_DIR", test_bin(home))
         .env_remove("RTRASH_DRM")

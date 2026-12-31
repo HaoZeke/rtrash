@@ -22,9 +22,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 const BTRFS_SUPER_MAGIC: i64 = 0x9123683E;
 pub(crate) const BTRFS_FIRST_FREE_OBJECTID: u64 = 256;
 const BTRFS_IOCTL_MAGIC: u8 = 0x94;
+const BTRFS_SUBVOL_NAME_MAX: usize = 4039;
 const BTRFS_IOC_SNAP_DESTROY: libc::c_ulong = {
     const SIZE: libc::c_ulong = 4096;
     (1u64 << 30) | ((SIZE) << 16) | ((BTRFS_IOCTL_MAGIC as u64) << 8) | 15
+};
+const BTRFS_IOC_SNAP_DESTROY_V2: libc::c_ulong = {
+    const SIZE: libc::c_ulong = 4096;
+    (1u64 << 30) | ((SIZE) << 16) | ((BTRFS_IOCTL_MAGIC as u64) << 8) | 63
 };
 
 #[repr(C)]
@@ -32,6 +37,17 @@ struct BtrfsIoctlVolArgs {
     fd: i64,
     name: [u8; 4088],
 }
+const _: () = assert!(std::mem::size_of::<BtrfsIoctlVolArgs>() == 4096);
+
+#[repr(C)]
+struct BtrfsIoctlVolArgsV2 {
+    fd: i64,
+    transid: u64,
+    flags: u64,
+    unused: [u64; 4],
+    name: [u8; BTRFS_SUBVOL_NAME_MAX + 1],
+}
+const _: () = assert!(std::mem::size_of::<BtrfsIoctlVolArgsV2>() == 4096);
 
 struct DirEnt {
     name: OsString,
@@ -189,36 +205,59 @@ pub fn try_btrfs_subvolume_delete(path: &Path) -> io::Result<bool> {
     }
     let parent_fd = unsafe { OwnedFd::from_raw_fd(parent_fd) };
 
+    Ok(ioctl_btrfs_subvol_destroy(
+        parent_fd.as_raw_fd(),
+        name_bytes,
+    ))
+}
+
+/// Ask the kernel to destroy subvolume `name_bytes` under open directory
+/// `parent_fd`, trying `BTRFS_IOC_SNAP_DESTROY_V2` first and falling back
+/// to `BTRFS_IOC_SNAP_DESTROY` on older kernels. Returns `false` on
+/// refusal (`EPERM`/`EACCES` when `user_subvol_rm_allowed` is off, or
+/// unsupported ioctl) so callers fall back cleanly to the recursive walk.
+fn ioctl_btrfs_subvol_destroy(parent_fd: RawFd, name_bytes: &[u8]) -> bool {
+    if name_bytes.len() <= BTRFS_SUBVOL_NAME_MAX {
+        let mut args_v2 = BtrfsIoctlVolArgsV2 {
+            fd: 0,
+            transid: 0,
+            flags: 0,
+            unused: [0; 4],
+            name: [0; BTRFS_SUBVOL_NAME_MAX + 1],
+        };
+        args_v2.name[..name_bytes.len()].copy_from_slice(name_bytes);
+        // musl types ioctl request as c_int; glibc as c_ulong — cast for both.
+        let rc = unsafe {
+            libc::ioctl(
+                parent_fd,
+                BTRFS_IOC_SNAP_DESTROY_V2 as _,
+                &args_v2 as *const _ as *mut libc::c_void,
+            )
+        };
+        if rc == 0 {
+            return true;
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::ENOTTY) {
+            return false;
+        }
+    }
+    if name_bytes.len() >= 4087 {
+        return false;
+    }
     let mut args = BtrfsIoctlVolArgs {
         fd: 0,
         name: [0; 4088],
     };
     args.name[..name_bytes.len()].copy_from_slice(name_bytes);
-
-    // musl types ioctl request as c_int; glibc as c_ulong — cast for both.
     let rc = unsafe {
         libc::ioctl(
-            parent_fd.as_raw_fd(),
+            parent_fd,
             BTRFS_IOC_SNAP_DESTROY as _,
             &args as *const _ as *mut libc::c_void,
         )
     };
-    if rc == 0 {
-        return Ok(true);
-    }
-    let err = io::Error::last_os_error();
-    match err.raw_os_error() {
-        Some(libc::ENOTTY) | Some(libc::EINVAL) | Some(libc::ENOENT) | Some(libc::ENOTDIR) => {
-            Ok(false)
-        }
-        _ => {
-            if err.kind() == io::ErrorKind::PermissionDenied {
-                Err(err)
-            } else {
-                Ok(false)
-            }
-        }
-    }
+    rc == 0
 }
 
 fn remove_dir_tree(path: &Path) -> io::Result<()> {
@@ -307,19 +346,7 @@ pub(crate) fn try_btrfs_subvol_at(parent_fd: RawFd, name: &OsStr) -> io::Result<
     if name_bytes.len() >= 4087 {
         return Ok(false);
     }
-    let mut args = BtrfsIoctlVolArgs {
-        fd: 0,
-        name: [0; 4088],
-    };
-    args.name[..name_bytes.len()].copy_from_slice(name_bytes);
-    let rc = unsafe {
-        libc::ioctl(
-            parent_fd,
-            BTRFS_IOC_SNAP_DESTROY as _,
-            &args as *const _ as *mut libc::c_void,
-        )
-    };
-    Ok(rc == 0)
+    Ok(ioctl_btrfs_subvol_destroy(parent_fd, name_bytes))
 }
 
 fn read_dirfd_entries(dirfd: RawFd) -> io::Result<Vec<DirEnt>> {

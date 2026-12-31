@@ -552,14 +552,156 @@ fn volume_trashes_of(mp: &Path, uid: u32) -> Vec<PathBuf> {
     out
 }
 
+/// The device on which a rename of `abs` (with metadata `meta`) takes place.
+/// On Linux btrfs, an unmounted nested subvolume root (`ino == 256`) lives as
+/// a directory entry inside its parent subvolume, so `renameat2` compares the
+/// parent's subvolume root against the destination trash; using the parent's
+/// `st_dev` selects a trash on that parent subvolume for an O(1) move instead
+/// of selecting a trash inside `abs` itself.
+pub(crate) fn rename_dev(abs: &Path, meta: &fs::Metadata) -> u64 {
+    #[cfg(target_os = "linux")]
+    if meta.is_dir()
+        && meta.ino() == crate::fastdelete::BTRFS_FIRST_FREE_OBJECTID
+        && crate::fastdelete::is_btrfs(abs)
+    {
+        if let Some(p_dev) = abs.parent().and_then(dev_of) {
+            if p_dev != meta.dev() {
+                return p_dev;
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = abs;
+    meta.dev()
+}
+
+#[cfg(all(test, target_os = "linux"))]
+thread_local! {
+    static TEST_SUBVOL_REGISTRY: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(target_os = "linux")]
+fn subvol_registry_path() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(path) = TEST_SUBVOL_REGISTRY.with(|slot| slot.borrow().clone()) {
+        return Some(path);
+    }
+    let state = std::env::var_os("XDG_STATE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".local/state"))
+        })?;
+    Some(state.join("rtrash").join("subvol-trashes"))
+}
+
+#[cfg(target_os = "linux")]
+fn parse_subvol_registry(content: &str) -> Vec<PathBuf> {
+    content
+        .lines()
+        .map(|l| l.trim_end_matches('\r'))
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+fn register_subvol_trash(root: &Path) {
+    let Some(reg_path) = subvol_registry_path() else {
+        return;
+    };
+    let _ = register_subvol_trash_at(&reg_path, root);
+}
+
+#[cfg(target_os = "linux")]
+fn register_subvol_trash_at(reg_path: &Path, root: &Path) -> io::Result<()> {
+    let Some(text) = root.to_str() else {
+        return Ok(());
+    };
+    if text.contains('\n') || text.contains('\r') || !root.is_absolute() {
+        return Ok(());
+    }
+    let mut keep: Vec<PathBuf> = fs::read_to_string(reg_path)
+        .ok()
+        .map(|s| parse_subvol_registry(&s))
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|p| p != root && is_valid_trash_root(p))
+        .collect();
+    keep.push(root.to_path_buf());
+    let mut out = String::new();
+    let mut seen: Vec<&Path> = Vec::with_capacity(keep.len());
+    for p in &keep {
+        let Some(s) = p.to_str() else {
+            continue;
+        };
+        if s.contains('\n') || s.contains('\r') || seen.contains(&p.as_path()) {
+            continue;
+        }
+        seen.push(p.as_path());
+        out.push_str(s);
+        out.push('\n');
+    }
+    if let Some(parent) = reg_path.parent() {
+        let mut b = fs::DirBuilder::new();
+        b.recursive(true).mode(0o700);
+        b.create(parent)?;
+    }
+    crate::file_replace::write_own(reg_path, out.as_bytes())
+}
+
+/// Existing valid per-user trash roots previously created on nested btrfs
+/// subvolumes (which do not appear in `/proc/self/mounts`). Each path is
+/// checked with [`user_trash_problem`] and [`is_valid_trash_root`] before
+/// returning it, matching [`volume_trashes_of`].
+#[cfg(target_os = "linux")]
+fn registered_subvol_trashes(uid: u32) -> Vec<PathBuf> {
+    let Some(reg_path) = subvol_registry_path() else {
+        return Vec::new();
+    };
+    registered_subvol_trashes_from(&reg_path, uid)
+}
+
+#[cfg(target_os = "linux")]
+fn registered_subvol_trashes_from(reg_path: &Path, uid: u32) -> Vec<PathBuf> {
+    let Ok(content) = fs::read_to_string(reg_path) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for cand in parse_subvol_registry(&content) {
+        if infer_topdir(&cand).is_none() {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&cand) else {
+            continue;
+        };
+        match user_trash_problem(&meta, uid) {
+            None if is_valid_trash_root(&cand) => out.push(cand),
+            None => {}
+            Some(why) => warn_once(
+                &cand,
+                format!("skipping '{}', which {why}", crate::util::err_path(&cand)),
+            ),
+        }
+    }
+    out
+}
+
 /// Trash dir for a file on device `dev` at absolute path `abs`.
-/// Home trash when on the same fs; otherwise `$top/.Trash/$uid` (must be a
-/// sticky non-symlink dir) or `$top/.Trash-$uid`; home trash as last resort
-/// (put then copies across devices).
+/// Home trash when on the same fs; otherwise on Linux btrfs nested subvolumes
+/// `<subvol_root>/.Trash-$uid`, else `$top/.Trash/$uid` (must be a sticky
+/// non-symlink dir) or `$top/.Trash-$uid`; home trash as last resort (put
+/// then copies across devices).
 ///
 /// Volume `top` is the **mount point** of `abs` (longest `/proc/self/mounts`
 /// prefix on Linux), not a pure `st_dev` walk — required when btrfs subvolumes
-/// share one device id.
+/// share one device id. When an unmounted nested btrfs subvolume carries a
+/// distinct anonymous `st_dev` below `top`, `mount_top_of_by_dev` finds its
+/// root so puts inside the subvolume stay an O(1) rename.
 ///
 /// **macOS (experimental):** always the FreeDesktop home trash under
 /// `$XDG_DATA_HOME/Trash` or `~/.local/share/Trash`. This is **not** Finder Trash;
@@ -584,7 +726,26 @@ pub fn select(abs: &Path, dev: u64) -> io::Result<TrashDir> {
         return Ok(home);
     }
 
-    if let Some(td) = volume_top_of_path(abs).and_then(|top| select_on_volume(&top, uid())) {
+    let mount_top = volume_top_of_path(abs);
+    #[cfg(target_os = "linux")]
+    if let Some(ref top) = mount_top {
+        if dev_of(top) != Some(dev) && crate::fastdelete::is_btrfs(abs) {
+            let walk_start = if dev_of(abs) == Some(dev) {
+                abs
+            } else {
+                abs.parent().unwrap_or(abs)
+            };
+            let subvol_root = mount_top_of_by_dev(walk_start, dev);
+            if subvol_root != *top && dev_of(&subvol_root) == Some(dev) {
+                if let Some(td) = select_on_volume(&subvol_root, uid()) {
+                    register_subvol_trash(&td.root);
+                    return Ok(td);
+                }
+            }
+        }
+    }
+
+    if let Some(td) = mount_top.and_then(|top| select_on_volume(&top, uid())) {
         return Ok(td);
     }
     ensure_home(&home)?;
@@ -728,6 +889,14 @@ pub fn all() -> Vec<TrashDir> {
                     root: cand,
                     topdir: Some(mp.clone()),
                 });
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    for cand in registered_subvol_trashes(uid) {
+        if let Ok(td) = TrashDir::from_root(&cand) {
+            if seen.first(&td.root) {
+                out.push(td);
             }
         }
     }
@@ -9669,5 +9838,64 @@ proc /proc proc rw 0 0
         drop(TrashLock::acquire(&td.root).unwrap());
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&other_root);
+    }
+
+    /// The nested btrfs subvolume trash registry writes atomically, drops
+    /// duplicates and missing entries, and refuses symlinks, non-trash
+    /// paths and group- or world-writable directories.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn subvol_trash_registry_validates_and_deduplicates_entries() {
+        let root = std::env::temp_dir().join(format!("rtrash-subvol-reg-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let uid = uid();
+        let good = root.join(format!("sub-a/.Trash-{uid}"));
+        let stale = root.join(format!("sub-gone/.Trash-{uid}"));
+        let bad_mode = root.join(format!("sub-open/.Trash-{uid}"));
+        let link_target = root.join("real-trash");
+        let sym = root.join(format!("sub-sym/.Trash-{uid}"));
+        let not_trash = root.join("plain-dir");
+        for d in [&good, &bad_mode, &link_target, &not_trash] {
+            fs::create_dir_all(d.join("files")).unwrap();
+            fs::create_dir_all(d.join("info")).unwrap();
+            fs::set_permissions(d, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        fs::set_permissions(&bad_mode, fs::Permissions::from_mode(0o770)).unwrap();
+        fs::create_dir_all(sym.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&link_target, &sym).unwrap();
+
+        let reg = root.join("state/rtrash/subvol-trashes");
+        register_subvol_trash_at(&reg, &good).unwrap();
+        register_subvol_trash_at(&reg, &good).unwrap();
+        assert_eq!(
+            parse_subvol_registry(&fs::read_to_string(&reg).unwrap()),
+            vec![good.clone()]
+        );
+
+        let mixed = format!(
+            "# comment\n\nrelative/.Trash-{uid}\n{}\n{}\n{}\n{}\n{}\n",
+            stale.display(),
+            bad_mode.display(),
+            sym.display(),
+            not_trash.display(),
+            good.display()
+        );
+        fs::write(&reg, mixed).unwrap();
+        assert_eq!(
+            registered_subvol_trashes_from(&reg, uid),
+            vec![good.clone()]
+        );
+
+        // A later registration prunes missing entries.
+        let good2 = root.join(format!("sub-b/.Trash-{uid}"));
+        fs::create_dir_all(good2.join("files")).unwrap();
+        fs::create_dir_all(good2.join("info")).unwrap();
+        fs::set_permissions(&good2, fs::Permissions::from_mode(0o700)).unwrap();
+        register_subvol_trash_at(&reg, &good2).unwrap();
+        let after = parse_subvol_registry(&fs::read_to_string(&reg).unwrap());
+        assert!(after.contains(&good));
+        assert!(after.contains(&good2));
+        assert!(!after.contains(&stale));
+        let _ = fs::remove_dir_all(&root);
     }
 }

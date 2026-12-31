@@ -1215,7 +1215,7 @@ pub(crate) fn put_one(prog: &str, path: &Path, opts: &Opts) -> Result<Option<Tra
         }
         None => {}
     }
-    if !opts.allow_cross_device && crosses_devices(&meta, &trash) {
+    if !opts.allow_cross_device && crosses_devices(&abs, &meta, &trash) {
         let err = trashdir::refuse_cross_device(&abs, &trash.files(), &meta);
         say!("{prog}: cannot trash '{name}': {err}");
         return Err(1);
@@ -1291,11 +1291,14 @@ fn mappable(path: &Path) -> bool {
 /// The put operands, set before the first item so one scan covers them all.
 static SCAN_ROOTS: std::sync::OnceLock<Vec<PathBuf>> = std::sync::OnceLock::new();
 
-/// The trash keeps its files on a different device from `meta`.
-/// A `files/` that cannot be statted is left to the move, which reports
-/// that failure itself.
-fn crosses_devices(meta: &fs::Metadata, trash: &trashdir::TrashDir) -> bool {
-    fs::symlink_metadata(trash.files()).is_ok_and(|m| m.dev() != meta.dev())
+/// The trash keeps its files on a different device from the directory
+/// entry being moved (`abs` and `meta`). On Linux btrfs an unmounted
+/// nested subvolume root moves inside its parent subvolume, so the
+/// comparison uses the parent's device. A `files/` that cannot be statted
+/// is left to the move, which reports that failure itself.
+fn crosses_devices(abs: &Path, meta: &fs::Metadata, trash: &trashdir::TrashDir) -> bool {
+    let src_dev = trashdir::rename_dev(abs, meta);
+    fs::symlink_metadata(trash.files()).is_ok_and(|m| m.dev() != src_dev)
 }
 
 /// Pick destination trash: explicit pin (created if needed), home-only, or auto-select.
@@ -1329,7 +1332,7 @@ fn resolve_put_trash(
         trashdir::ensure_home(&td)?;
         return Ok(td);
     }
-    trashdir::select(abs, meta.dev())
+    trashdir::select(abs, trashdir::rename_dev(abs, meta))
 }
 
 #[cfg(test)]
