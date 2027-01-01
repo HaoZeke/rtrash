@@ -7,11 +7,13 @@ on:
     branches: [main, "round*"]
     paths:
       - "docs/**"
+      - "functions/**"
       - "README.md"
       - ".github/workflows/docs.yml"
   pull_request:
     paths:
       - "docs/**"
+      - "functions/**"
       - "README.md"
       - "CHANGELOG.md"
       - "towncrier.toml"
