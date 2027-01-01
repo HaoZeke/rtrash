@@ -4,7 +4,7 @@ Reproducible **asciinema** casts and **GIF** previews for the README.
 
 | Asset | Sequence | Shows |
 |-------|----------|--------|
-| `rtrash-quickstart.{cast,gif}` | `sequence.sh` | put → list/status → restore → empty |
+| `rtrash-quickstart.{cast,gif}` | `sequence.sh` | put -> list/status -> restore -> empty |
 | `rtrash-suite.{cast,gif}` | `sequence-suite.sh` | `-rf` put, multi-call, `rm` globs, dry-run empty, `keys` |
 
 | Script | Role |
@@ -23,7 +23,7 @@ export RTRASH_DEMO_PIN="--trash-dir=$XDG_DATA_HOME/Trash"
 ```
 
 Sequences refuse to run without the pin. Cleanup uses `/bin/rm` so multi-call
-`rm` → rtrash never intercepts sandbox teardown.
+`rm` -> rtrash never intercepts sandbox teardown.
 
 ```shell
 ./docs/demo/record.sh              # both demos

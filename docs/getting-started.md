@@ -13,7 +13,7 @@ Docs: <https://rtrash.rgoswami.me>
 | Wipe | `rtrash empty` (TUI) or `rtrash empty --plain` |
 | Scripts | always prefer `--plain` / non-TTY; pin `--trash-dir=` or isolate `XDG_DATA_HOME` |
 
-Animated loop (put → list → restore → empty):
+Animated loop (put -> list -> restore -> empty):
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/HaoZeke/rtrash/main/docs/demo/rtrash-quickstart.gif" width="720" alt="rtrash quickstart demo" />
@@ -33,16 +33,16 @@ Regenerate: [`docs/demo/record.sh`](demo/record.sh). Platform: Linux FreeDesktop
 |------|-----|
 | Interactive shell / scripts | `rtrash` CLI (or multi-call `trash-put` etc.) |
 | Safer than `os.remove` in Python | `import rtrash; rtrash.unlink(path)` |
-| Drop-in mental model for `rm` | `rtrash -rf path` or symlink `rm` → put |
+| Drop-in mental model for `rm` | `rtrash -rf path` or symlink `rm` -> put |
 | Permanent purge of trash entries | `rtrash empty` / `rtrash rm PATH` |
 | Windows system Recycle Bin | `rtrash put/list/restore/empty` (from source; not FreeDesktop layout) |
 | macOS Finder Trash | Default for plain put, list, restore and empty (experimental); `RTRASH_MACOS_TRASH=freedesktop` keeps the FreeDesktop home trash |
 | Trash size on the desktop | optional `rtrash-hud` (not in the CLI build); launcher `crates/rtrash-hud/rtrash-hud.desktop` |
 
-- [architecture.md](architecture.md) — FreeDesktop placement, fail-safes
-- [benchmarks.md](benchmarks.md) — measured comparison vs trash-cli
-- [bindings.md](bindings.md) — Python API
-- [demo/](demo/) — terminal cast/GIF for README
+- [architecture.md](architecture.md): FreeDesktop placement, fail-safes
+- [benchmarks.md](benchmarks.md): measured comparison vs trash-cli
+- [bindings.md](bindings.md): Python API
+- [demo/](demo/): terminal cast/GIF for README
 
 ## Install
 
@@ -80,7 +80,7 @@ pip install rtrash
 python -c "import rtrash; print(rtrash.version())"
 ```
 
-Linux **x86_64** wheels for CPython **3.10–3.14**. Dev checkout: `pip install maturin && maturin develop --features python`.
+Linux **x86_64** wheels for CPython **3.10-3.14**. Dev checkout: `pip install maturin && maturin develop --features python`.
 
 ## Shortest CLI path
 
@@ -94,10 +94,9 @@ rtrash scratch.txt
 rtrash empty --trash-dir="$XDG_DATA_HOME/Trash"
 ```
 
-### Interactive restore (first-class)
+### Interactive restore
 
-On a TTY, bare `rtrash restore` opens the **ratatui restore browser** — intentional
-product UX, not a script-only fallback.
+On a TTY, bare `rtrash restore` opens the **ratatui restore browser** as the default interactive interface rather than a fallback.
 
 Shared keys for **restore**, **empty**, and **put** TUI browsers:
 

@@ -2,7 +2,7 @@
 
 ## Rust quality bar (matches CI)
 
-CI (`.github/workflows/ci.yml`) runs the same commands on `main`/PRs. Prefer **`rg.terra`** or CI for compile-heavy steps (do not thrash a laptop with full `cargo test` loops).
+CI (`.github/workflows/ci.yml`) runs the same commands on `main`/PRs. Prefer a remote Linux builder or CI for compile-heavy steps (do not thrash a laptop with full `cargo test` loops).
 
 ```shell
 cargo fmt --check
@@ -15,11 +15,11 @@ cargo test --locked -p rtrash-hud --all-targets
 cargo deny check                          # needs cargo-deny; policy in deny.toml
 ```
 
-Or: `./scripts/quality.sh` (fmt → clippy → nextest/test → deny when available).
+Or: `./scripts/quality.sh` (fmt -> clippy -> nextest/test -> deny when available).
 
 `Cargo.lock` is **committed** for this binary crate; use `--locked` so CI and local builds resolve the same graph.
 
-**Release packaging:** tag releases are **`Release musl package`** (`scripts/package-release.sh` → versioned tarballs for `cargo-binstall`). [cargo-dist](https://opensource.axo.dev/cargo-dist/) (`dist-workspace.toml`) runs **PR-only** `dist plan` (`.github/workflows/release.yml`); after `dist generate --mode ci` run `./scripts/dist-pr-only-release-yml.sh`.
+**Release packaging:** tag releases are **`Release musl package`** (`scripts/package-release.sh` -> versioned tarballs for `cargo-binstall`). [cargo-dist](https://opensource.axo.dev/cargo-dist/) (`dist-workspace.toml`) runs **PR-only** `dist plan` (`.github/workflows/release.yml`); after `dist generate --mode ci` run `./scripts/dist-pr-only-release-yml.sh`.
 
 **Benchmarks on PRs:** ASV suite under `benchmarks/` (`asv.conf.json`). Workflow `Benchmark PR` builds release `rtrash` for base and head SHAs, runs `asv run --quick`, compares with asv-spyglass, and `HaoZeke/asv-perch` comments on the PR. Local:
 
@@ -63,7 +63,7 @@ prek install
 prek run -a
 ```
 
-Hooks include trailing whitespace, yaml/toml checks, `check-added-large-files` (1 MB), codespell, and a Cargo/pyproject version lockstep check. `prek install` also adds a commit-msg hook that refuses a conventional-commit subject (`feat(du): ...`); subjects here are plain sentences, such as `Read zstd-compressed ncdu exports in du -f and du diff`. CI re-runs prek and [large-file-auditor](https://github.com/HaoZeke/large-file-auditor).
+Hooks include trailing whitespace, yaml/toml checks, `check-added-large-files` (1 MB), codespell, and a Cargo/pyproject version lockstep check. `prek install` also adds a commit-msg hook that refuses a conventional-commit subject (`feat(du): ...`); commit subjects are plain sentences, such as `Read zstd-compressed ncdu exports in du -f and du diff`. CI re-runs prek and [large-file-auditor](https://github.com/HaoZeke/large-file-auditor).
 
 ## Link check (lychee)
 

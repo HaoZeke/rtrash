@@ -16,15 +16,15 @@ Files are *moved* into the same trash layout used by GNOME/KDE/Xfce file manager
 | =files/= + =info/*.trashinfo= | Payload + =Path= / =DeletionDate= metadata |
 
 Atomic reservation: create-new on =.trashinfo= *before* moving the payload (spec requirement).
-Collisions become =name.2=, =name.3=, …
+Collisions become =name.2=, =name.3=, ...
 
 * Platform backends
 
 | OS | Backend |
 |----+---------|
 | Linux | Full FreeDesktop (home + volume trash) |
-| macOS (experimental) | FreeDesktop *home* trash only — *not* Finder Trash |
-| Windows | System *Recycle Bin* (shell APIs) — *not* FreeDesktop on-disk layout |
+| macOS (experimental) | FreeDesktop *home* trash only; *not* Finder Trash |
+| Windows | System *Recycle Bin* (shell APIs); *not* FreeDesktop on-disk layout |
 
 Linux remains the primary multi-call / musl-release niche.
 
@@ -32,24 +32,24 @@ Linux remains the primary multi-call / musl-release niche.
 
 | Risk | =os.remove= / =Path.unlink= / =rm= | rtrash put |
 |----------------------------------+------------------------------------|----------------------------------|
-| Data gone immediately | Yes | No — recoverable until empty |
+| Data gone immediately | Yes | No (recoverable until empty) |
 | Shared with DE trash UI | No | Yes (FreeDesktop) |
 | Accidental =rm -rf= of work tree | Permanent | Recover with =restore= |
 | Cross-device | Unlink only | Copy-into-home-trash fallback |
 
 rtrash put also applies *rm-shaped fail-safes*: refuse =.= / =..= / =/= (with preserve-root), require =-r= for directories, GNU-style last-wins for =-f= / =-i= / =-I=, exit codes 0/1/2.
 
-* Safer than a naive “mv to ~/. Trash” script
+* Safer than a naive "mv to ~/.Trash" script
 
 - Correct =.trashinfo= encoding (percent-encoded =Path=)
-- Mount-aware placement (not only home trash)
+- Mount-aware placement across home and volume trash
 - Concurrent-safe name allocation
 - Restore overwrite protection (=-f= to replace)
 - Empty with age filter, dry-run, orphan purge, =directorysizes= prune
 
 * Versus Python trash-cli (design, not speed)
 
-| Axis | trash-cli | rtrash |
+| Aspect | trash-cli | rtrash |
 |----------------------------------+---------------------------|--------------------------------|
 | Runtime | CPython suite of scripts | Single native binary / lib |
 | FreeDesktop put/list/empty/restore/rm | Yes | Yes (multi-call + subcommands) |
@@ -65,7 +65,7 @@ rtrash put also applies *rm-shaped fail-safes*: refuse =.= / =..= / =/= (with pr
 
 Use =rtrash empty= / =trash-rm= only after accepting permanent loss of those entries.
 
-* Durability and multi-volume (shipped)
+* Durability and multi-volume (implemented)
 
 - Put fsyncs the reserved =.trashinfo= before the payload move.
 - Cross-device (EXDEV) put/restore preserve content, symlink targets, mode, and mtime.
@@ -85,4 +85,4 @@ src/list.rs restore.rs rm.rs trashdir.rs info.rs util.rs
 src/python.rs       PyO3 (feature = python)
 #+end_src
 
-CLI and Python call the *same* put/empty/list/restore entry points—no second filesystem model.
+CLI and Python call the *same* put/empty/list/restore entry points, with no second filesystem model.

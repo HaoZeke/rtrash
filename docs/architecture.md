@@ -21,8 +21,8 @@ Atomic reservation: create-new on `.trashinfo` **before** moving the payload.
 | OS | Backend |
 |----|---------|
 | Linux | Full FreeDesktop (home + volume trash) |
-| macOS (experimental) | FreeDesktop **home** trash only — **not** Finder Trash |
-| Windows | System **Recycle Bin** (shell APIs) — **not** FreeDesktop on-disk layout |
+| macOS (experimental) | FreeDesktop **home** trash only; **not** Finder Trash |
+| Windows | System **Recycle Bin** (shell APIs); **not** FreeDesktop on-disk layout |
 
 Linux remains the primary multi-call / musl-release niche.
 
@@ -30,7 +30,7 @@ Linux remains the primary multi-call / musl-release niche.
 
 | Risk | `os.remove` / `Path.unlink` / `rm` | rtrash put |
 |------|-------------------------------------|------------|
-| Data gone immediately | Yes | No — recoverable until empty |
+| Data gone immediately | Yes | No (recoverable until empty) |
 | Shared with DE trash UI | No | Yes |
 | Accidental tree delete | Permanent | `restore` |
 | Cross-device | Unlink only | Home-trash copy fallback |
@@ -39,7 +39,7 @@ rm-shaped fail-safes: refuse `.` / `..` / `/` (preserve-root), require `-r` for 
 
 ## Versus Python trash-cli
 
-| Axis | trash-cli | rtrash |
+| Aspect | trash-cli | rtrash |
 |------|-----------|--------|
 | Runtime | CPython scripts | Native binary / lib |
 | Suite put/list/empty/restore/rm | Yes | Yes |

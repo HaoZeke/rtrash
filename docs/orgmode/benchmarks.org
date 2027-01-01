@@ -5,7 +5,7 @@
 
 | Question | Verdict |
 |----------------------------------+------------------------------------------------------|
-| *Safer* than permanent =os.remove= / bare =rm=? | *Yes* — recoverable FreeDesktop trash + rm fail-safes |
+| *Safer* than permanent =os.remove= / bare =rm=? | *Yes*: recoverable FreeDesktop trash + rm fail-safes |
 | *Safer* than trash-cli? | *Roughly equivalent* FreeDesktop correctness; stronger rm-flag fail-safes on put |
 | *Better* as a daily driver for this niche? | *Yes* for native multi-call + in-process Python |
 | *Faster*? | *Yes on the measured fixtures* (see dated table; not universal) |
@@ -25,8 +25,8 @@ Harness rejects =trash-put= when it is multi-call rtrash.
 
 * Measured results (Linux x86_64, 2026-07-08)
 
-This is the last 400-file put/empty compare shipped in-tree.
-The table below is still rtrash 0.1.2 (release build of that tree).
+This is the last 400-file put/empty compare recorded in-tree.
+The following table still measures rtrash 0.1.2 (release build of that tree).
 Re-run =benches/compare_trash_cli.py= before quoting it as current.
 List, EXDEV put, and 10k+ empty are unmeasured by this harness
 (=n_small=400=; ASV params 50/200).
@@ -37,11 +37,11 @@ from 2026-10-13 and 2026-10-14.
 |------+-------------+---------------|
 | rtrash 0.1.2 release | 0.005449 | 0.002986 |
 | trash-cli 0.24.5.26 | 0.074310 | 0.039565 |
-| speedup | ~13.6× | ~13.3× |
+| speedup | ~13.6x | ~13.3x |
 
 Both tools: =ec=0=, =entries=401= after put, empty leaves =files_left=0= =info_left=0=, =LIST_OK= for a single-file put.
 Optional peers trashy/gtrash: missing on the host.
-Earlier 2026-07-07 snapshot (~13× / ~12×). Of the two 400-file put/empty compares, the 2026-07-08 table is the later one.
+Earlier 2026-07-07 snapshot (~13x / ~12x). Of the two 400-file put/empty compares, the 2026-07-08 table is the later one.
 
 * du against dua, gdu and du (Linux x86_64, 2026-10-13)
 
@@ -52,13 +52,13 @@ file system, =hyperfine -N --warmup 2 --runs 8=.
 
 | Tree | rtrash du | dua 2.45.1 aggregate | gdu (static) -n -p | GNU du -s |
 |------+-----------+----------------------+--------------------+-----------|
-| synthetic: 400,000 files in 2,041 directories (1.31 GiB on disk) | 69.9 ± 9.2 ms | 1025.9 ± 48.3 ms | 156.1 ± 8.6 ms | 370.6 ± 17.0 ms |
-| ~/.cargo/registry/src (1.4 GiB) | 38.0 ± 3.7 ms | 338.3 ± 19.4 ms | 75.6 ± 4.7 ms | 129.0 ± 4.3 ms |
+| synthetic: 400,000 files in 2,041 directories (1.31 GiB on disk) | 69.9 +/- 9.2 ms | 1025.9 +/- 48.3 ms | 156.1 +/- 8.6 ms | 370.6 +/- 17.0 ms |
+| ~/.cargo/registry/src (1.4 GiB) | 38.0 +/- 3.7 ms | 338.3 +/- 19.4 ms | 75.6 +/- 4.7 ms | 129.0 +/- 4.3 ms |
 
 All four agree on the synthetic tree's disk use (1.31 GiB). More dua
 threads (=-t 8=, =-t 24=) and =gdu -m 8= did not change their times.
 Memory: rtrash 5 MiB, dua 4 MiB, gdu 26 to 41 MiB, du 2 MiB. A cold
-cache was not measured (no root on the build host to drop caches).
+cache was not measured (no root on the benchmark machine to drop caches).
 
 Reproduce:
 

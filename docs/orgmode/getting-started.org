@@ -7,7 +7,7 @@
 |----------------------------------+-----------------------------------------------|
 | Interactive shell / scripts | =rtrash= CLI (or multi-call =trash-put= etc.) |
 | Safer than permanent delete in Python | =rtrash.unlink(path)= (after importing =rtrash=) |
-| Drop-in mental model for =rm= | =rtrash -rf path= or symlink =rm= → put |
+| Drop-in mental model for =rm= | =rtrash -rf path= or symlink =rm= -> put |
 | Permanent purge of trash entries | =rtrash empty= / =rtrash rm PATH= |
 | Windows system Recycle Bin | =rtrash put/list/restore/empty= (from source; not FreeDesktop layout) |
 | macOS Finder Trash | Default for plain put, list, restore and empty (experimental); =RTRASH_MACOS_TRASH=freedesktop= keeps the FreeDesktop home trash |
@@ -42,7 +42,7 @@ pip install rtrash
 python -c "import rtrash; print(rtrash.version())"
 #+end_src
 
-Linux x86_64 wheels for CPython 3.10–3.14.
+Linux x86_64 wheels for CPython 3.10-3.14.
 Dev checkout: =pip install maturin && maturin develop --features python=.
 
 * Shortest CLI path
@@ -79,12 +79,12 @@ assert p.read_text() == "data"
 
 * Next
 
-- [[file:architecture.org][architecture.org]] — FreeDesktop placement, fail-safes vs =rm= / =os.remove=
-- [[file:benchmarks.org][benchmarks.org]] — safer / better / faster vs trash-cli (measured)
-- [[file:bindings.org][bindings.org]] — full Python surface
+- [[file:architecture.org][architecture.org]]: FreeDesktop placement, fail-safes vs =rm= / =os.remove=
+- [[file:benchmarks.org][benchmarks.org]]: safer / better / faster vs trash-cli (measured)
+- [[file:bindings.org][bindings.org]]: full Python surface
 
 
-* Interactive restore (first-class)
+* Interactive restore
 
 On a TTY, =rtrash restore= opens the ratatui restore browser (filter =/=, navigate,
 Enter restore, multi-session until =q=). This is intentional product UX.

@@ -4,10 +4,10 @@
 
 | Question | Verdict |
 |----------|---------|
-| **Safer** than permanent `os.remove` / bare `rm`? | **Yes** — FreeDesktop trash and rm-shaped fail-safes; recoverable until empty |
+| **Safer** than permanent `os.remove` / bare `rm`? | **Yes**: FreeDesktop trash and rm-shaped fail-safes; recoverable until empty |
 | **Safer** than trash-cli? | **Roughly equivalent** FreeDesktop correctness; rtrash has stronger GNU-style put fail-safes (`-f`/`-i` last-wins, preserve-root, and related flags) |
-| **Better** for this niche? | **Yes** if you want one native multi-call binary and in-process Python (`import rtrash`) without spawning trash-cli |
-| **Faster**? | **Yes on the measured fixtures** below — not a claim for every machine or trash size |
+| **Better** for this niche? | **Yes**, for one native multi-call binary and in-process Python (`import rtrash`) without spawning trash-cli |
+| **Faster**? | **Yes on the measured fixtures** below, scoped to that machine and trash size |
 
 Prefer trash-cli when you only want distro Python packaging and no Rust toolchain.
 
@@ -32,7 +32,7 @@ On the 2026-07-08 run they were not installed.
 
 ## Measured results (Linux x86_64, 2026-07-08)
 
-This is the last 400-file put/empty compare shipped in-tree. The table below is still **rtrash 0.1.2**. Re-run `benches/compare_trash_cli.py` before quoting it as current. List, EXDEV put, and 10k+ empty are **unmeasured** by this harness (`n_small=400`; ASV params 50/200). Later sections of this page are other measurements, including `du` runs from 2026-10-10, 2026-10-13, and 2026-10-14.
+This is the last 400-file put/empty compare recorded in-tree, measured with **rtrash 0.1.2**. Re-run `benches/compare_trash_cli.py` before quoting it as current. List, EXDEV put, and 10k+ empty are **unmeasured** by this harness (`n_small=400`; ASV params 50/200). Later sections of this page are other measurements, including `du` runs from 2026-10-10, 2026-10-13, and 2026-10-14.
 
 Host class: **Linux x86_64** (`sysname=Linux machine=x86_64`, the host of that run).
 Peers: **rtrash 0.1.2** (release build of that tree), **trash-cli 0.24.5.26** (isolated venv; not multi-call rtrash).
@@ -44,13 +44,13 @@ From `benches/compare_trash_cli.py` (two trials each; log ends with `COMPARE_OK`
 |------|-------------|----------------|
 | **rtrash** (release) | **0.005449** | **0.002986** |
 | trash-cli 0.24.5.26 | 0.074310 | 0.039565 |
-| **speedup (trash-cli / rtrash)** | **~13.6×** | **~13.3×** |
+| **speedup (trash-cli / rtrash)** | **~13.6x** | **~13.3x** |
 
 Both tools: `ec=0`, multi-entry trash after put (`entries=401`), empty leaves `files_left=0` and `info_left=0`, `LIST_OK` for a single-file put.
 
 ### Earlier snapshot (same host class, 2026-07-07)
 
-Prior run (rtrash 0.1.0 vs trash-cli 0.24.5.26): put ~0.00507 s / empty ~0.00267 s vs trash-cli ~0.0674 / ~0.0334 (~13× / ~12×).
+Prior run (rtrash 0.1.0 vs trash-cli 0.24.5.26): put ~0.00507 s / empty ~0.00267 s vs trash-cli ~0.0674 / ~0.0334 (~13x / ~12x).
 Absolute times vary with load and filesystem state. Of the two 400-file put/empty compares, the **2026-07-08** table is the later one.
 
 ## Safety (not a timer)
@@ -66,20 +66,20 @@ Absolute times vary with load and filesystem state. Of the two 400-file put/empt
 
 ## Prior empty microbench (rtrash-only)
 
-An earlier same-host empty microbench (2001 top-level entries) measured bulk unlink empty about ~1.35× versus a pre-fastdelete rtrash binary.
+An earlier same-host empty microbench (2001 top-level entries) measured bulk unlink empty about ~1.35x versus a pre-fastdelete rtrash binary.
 That is rtrash evolution, not a trash-cli comparison.
 Prefer the harness above for cross-tool claims.
 
 ## Large full-empty (rtrash vs prior rtrash)
 
-Fixture on a Linux x86_64 btrfs home (2026-07-05): **8000** small top-level files plus one deep tree (1000 nested files and 250 wide dirs) → **8001** top-level trash entries.
-Timed `rtrash empty --trash-dir=…` only; **7 trials** each after warm-up.
+Fixture on a Linux x86_64 btrfs home (2026-07-05): **8000** small top-level files plus one deep tree (1000 nested files and 250 wide dirs) -> **8001** top-level trash entries.
+Timed `rtrash empty --trash-dir=...` only; **7 trials** each after warm-up.
 
 | Binary | avg wall (ms) | best | median | trimmed avg |
 |--------|---------------|------|--------|-------------|
 | Prior release (`fc7272f` baseline) | 274.4 | 236 | 286 | 275.0 |
 | Post-fastdelete empty path (2026-07-05) | **144.0** | **138** | **143** | **143.8** |
-| speedup | **~1.91×** | ~1.71× | **~2.00×** | **~1.91×** |
+| speedup | **~1.91x** | ~1.71x | **~2.00x** | **~1.91x** |
 
 Every timed trial: `ec=0`, `top_before=8001`, `files_left=0`, `info_left=0`.
 
@@ -133,7 +133,7 @@ Mean wall time in milliseconds, ± one standard deviation.
 
 After the change, the source tree gained the most, from 110 to 43 milliseconds by default.
 Each repository now gets one batched ignore check, and the status and log probes of all repositories run in parallel.
-Peak memory fell from between 6 and 12 MiB to between 4 and 8 MiB, because only the kept rows get a path.
+Peak memory fell from between 6 and 12 MiB to between 4 and 8 MiB; only the kept rows store a path.
 
 The release tarballs contain a static musl build, and that build gained even more.
 Its `stat` goes through the full path, and its allocator takes one global lock.
@@ -162,12 +162,12 @@ Cold or warm, with 24 threads or the default, the totals still match coreutils `
 | synthetic: 400,000 files in 2,041 directories (1.31 GiB on disk) | 69.9 ± 9.2 ms | 1025.9 ± 48.3 ms | 156.1 ± 8.6 ms | 370.6 ± 17.0 ms |
 | ~/.cargo/registry/src (1.4 GiB) | 38.0 ± 3.7 ms | 338.3 ± 19.4 ms | 75.6 ± 4.7 ms | 129.0 ± 4.3 ms |
 
-All four agree on the synthetic tree's disk use (1.31 GiB). More dua threads (`-t 8`, `-t 24`) and `gdu -m 8` did not change their times. Memory: rtrash 5 MiB, dua 4 MiB, gdu 26 to 41 MiB, du 2 MiB. A cold cache was not measured (no root on the build host to drop caches).
+All four agree on the synthetic tree's disk use (1.31 GiB). More dua threads (`-t 8`, `-t 24`) and `gdu -m 8` did not change their times. Memory: rtrash 5 MiB, dua 4 MiB, gdu 26 to 41 MiB, du 2 MiB. A cold cache was not measured on this machine (dropping caches requires root).
 
 Reproduce: `cargo build --release && benches/compare_du.sh target/release/rtrash /path/to/tree ~/.cargo/registry/src`
 
 A cold-cache run needs root to drop the page cache: `COLD=1 RUNS=5 benches/compare_du.sh ...` drops it with sudo before each run.
-The "du cold cache" workflow (`.github/workflows/ci_du_cold.yml`) runs it on a GitHub Linux runner on each push to main and writes the tables to the job summary; it reports numbers and gates nothing.
+The "du cold cache" workflow (`.github/workflows/ci_du_cold.yml`) runs it on a GitHub Linux runner on each push to main and writes the tables to the job summary; it reports numbers and does not fail CI.
 
 ### One wide directory (2026-10-14)
 

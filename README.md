@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <strong>Native FreeDesktop trash</strong> — rm-compatible put, full trash-cli suite, Python bindings.<br/>
+  <strong>Native FreeDesktop trash</strong>: rm-compatible put, full trash-cli suite, Python bindings.<br/>
   One multi-call binary · recoverable by design · parallel empty
 </p>
 
@@ -20,14 +20,14 @@
   <a href="https://github.com/HaoZeke/rtrash/blob/main/docs/demo/rtrash-quickstart.cast">
     <img
       src="https://raw.githubusercontent.com/HaoZeke/rtrash/main/docs/demo/rtrash-quickstart.gif"
-      alt="Terminal demo: rtrash put → list → restore → empty in a pinned sandbox trash"
+      alt="Terminal demo: rtrash put -> list -> restore -> empty in a pinned sandbox trash"
       width="720"
     />
   </a>
 </p>
 
 <p align="center">
-  <em>put → list/status → restore → empty</em>
+  <em>put -> list/status -> restore -> empty</em>
   · <a href="https://raw.githubusercontent.com/HaoZeke/rtrash/main/docs/demo/rtrash-quickstart.cast">asciicast</a>
   · <a href="https://rtrash.rgoswami.me/">docs site</a>
 </p>
@@ -59,15 +59,15 @@ $ rtrash empty --plain
 | ------- | ---- |
 | FreeDesktop put / list / restore / empty | quickstart GIF above |
 | `rtrash -rf` rm-shaped put | suite GIF |
-| Multi-call `trash-put` / `trash-list` / … | suite GIF |
+| Multi-call `trash-put` / `trash-list` / ... | suite GIF |
 | `rtrash rm` / `trash-rm` globs | suite GIF |
 | `empty --dry-run` | suite GIF |
 | Custom keys (`rtrash keys`, `keys.toml`) | suite GIF |
-| Interactive TUI (fuzzy, multi-select, `?`) | **TTY** — not in the GIF; run `rtrash restore` |
+| Interactive TUI (fuzzy, multi-select, `?`) | **TTY** (not in the GIF; run `rtrash restore`) |
 | Desktop status (`rtrash-hud`) | optional crate; same counts as `rtrash status`; not in the musl tarball |
 | Python `unlink` / `rmtree` | [bindings](docs/bindings.md) |
 
-Demos are regenerable: `./docs/demo/record.sh` (pinned `--trash-dir` sandbox — safe).
+Demos are regenerable: `./docs/demo/record.sh` (safe pinned `--trash-dir` sandbox).
 Source: [docs/demo/](docs/demo/).
 
 </details>
@@ -125,7 +125,7 @@ Always run **`rtrash setup`** after the CLI binary lands on `PATH` (override wit
 Uses [cargo-binstall](https://github.com/cargo-bins/cargo-binstall) to download
 the prebuilt tarball for your OS and CPU (no local compile). Linux tarballs are
 musl static.
-GitHub Releases ship **x86_64** and **aarch64** assets for Linux (musl) and macOS
+GitHub Releases provide **x86_64** and **aarch64** assets for Linux (musl) and macOS
 for tag `v*`.
 Crate metadata remaps typical glibc hosts (`*-unknown-linux-gnu`) to the matching musl tarball, so a normal:
 
@@ -189,7 +189,7 @@ $ rtrash setup
 
 ### 4. Python (`pip install rtrash`)
 
-Prebuilt **manylinux** wheels for **CPython 3.10–3.14** on **Linux x86_64** (FreeDesktop only).
+Prebuilt **manylinux** wheels for **CPython 3.10-3.14** on **Linux x86_64** (FreeDesktop only).
 
 ```console
 $ pip install rtrash
@@ -202,14 +202,14 @@ From a checkout (dev): `pip install maturin && maturin develop --features python
 
 | What | Where (default) |
 | ---- | --------------- |
-| Multi-call symlinks (`trash-put`, `trash-empty`, `trash-list`, `trash-restore`, `trash-rm`, `trash`) | `~/.local/bin/` → this `rtrash` |
+| Multi-call symlinks (`trash-put`, `trash-empty`, `trash-list`, `trash-restore`, `trash-rm`, `trash`) | `~/.local/bin/` -> this `rtrash` |
 | bash completion | `~/.local/share/bash-completion/completions/rtrash` (+ multi-call links) |
 | zsh completion | `~/.local/share/zsh/site-functions/_rtrash` |
 | fish completion | `~/.config/fish/completions/rtrash.fish` (+ multi-call `*.fish` links) |
 | man page | `~/.local/share/man/man1/rtrash.1` |
-| Midnight Commander menu sample (optional) | `~/.local/share/rtrash/mc.menu.sample` — append into `~/.config/mc/menu` by hand; setup never overwrites your menu |
+| Midnight Commander menu sample (optional) | `~/.local/share/rtrash/mc.menu.sample`: append into `~/.config/mc/menu` by hand; setup never overwrites your menu |
 
-Useful flags: `rtrash setup --dry-run`, `--force` (refresh after upgrade), `--with-rm` (also link `rm` → put into trash), `--prefix=/usr/local`.
+Useful flags: `rtrash setup --dry-run`, `--force` (refresh after upgrade), `--with-rm` (also link `rm` -> put into trash), `--prefix=/usr/local`.
 
 Subcommands work without multi-call names: `rtrash put|empty|list|status|du|restore|undo|rm …`.
 
@@ -241,7 +241,7 @@ $ rtrash setup --prefix=/usr --force    # system prefix when packaging
 ## Contributing and releases
 
 - **Changelog:** add a towncrier fragment under `docs/newsfragments/` for user-visible changes:
-  - `towncrier create -c "Short description." +slug.added.md` (or `.fixed.md`, `.changed.md`, …)
+  - `towncrier create -c "Short description." +slug.added.md` (or `.fixed.md`, `.changed.md`, ...)
   - At release: `towncrier build --version X.Y.Z --yes` then tag `vX.Y.Z`
 - **Version lockstep:** cocogitto (`cog.toml`) bumps `Cargo.toml`, `pyproject.toml`, `crates/rtrash-hud/Cargo.toml` (its package version, and a pinned `rtrash` dependency version when one is set), and `docs/source/conf.py` together (`disable_changelog = true`; towncrier owns `CHANGELOG.md`). `scripts/check-version-lockstep.sh` checks the three package versions and that pin.
 - **Hooks:** `prek install` then `prek run -a` (builtin large-file check, yaml/toml, codespell, version lockstep). CI also runs [HaoZeke/large-file-auditor](https://github.com/HaoZeke/large-file-auditor) and [lychee](https://github.com/lycheeverse/lychee).
@@ -273,7 +273,7 @@ $ rtrash list              # b.c still listed
 
 `rtrash FILE` with no subcommand behaves like `rm`, so shell habits carry over: `rtrash -rf build/` moves `build/` to the trash instead of unlinking it.
 
-**Scripts / tests:** pin with `--trash-dir=…` and/or isolate `XDG_DATA_HOME` so list/empty/restore/rm do not walk every mount’s trash.
+**Scripts / tests:** pin with `--trash-dir=...` and/or isolate `XDG_DATA_HOME` so list/empty/restore/rm do not walk every mount's trash.
 
 ## Reference
 
@@ -302,7 +302,7 @@ Names are reserved atomically, so concurrent invocations never clobber each othe
 
 **Script output:** `--json` prints one object, `{"trashed": [...], "failed": N}`. Each trashed entry lists `original` (the original path), `name` (the payload name in the trash: under `files/` on FreeDesktop, in the Finder Trash, or `$R...` in the Windows Recycle Bin), and `trash_dir` (the trash root). Pass the original path to `rtrash rm` or to restore; `rtrash rm` selects the trash name with `--match=glob`.
 
-Putting a **directory** updates that trash dir’s FreeDesktop `directorysizes` cache (`size mtime percent-encoded-name`).
+Putting a **directory** updates that trash dir's FreeDesktop `directorysizes` cache (`size mtime percent-encoded-name`).
 Sizes count allocated blocks the way `du -B1` does, the directories' own blocks included and each hard-linked file once.
 rtrash reads the lines other tools write in any encoding the spec allows, from one that encodes only `%` and newline to full percent-encoding, and each update leaves one line per directory.
 Put measures the tree in parallel after the move, outside the trash lock.
@@ -351,7 +351,7 @@ List, status, undo, trash-stats, retention and the Python `list_trash` binding r
 Per-root item count and reclaimable size (uses `directorysizes` when valid). Same discovery pins as list. Also accepts `--json`, `--older-than=DAYS`, `--newer-than=DAYS`, `--larger-than=SIZE`, `--smaller-than=SIZE`.
 Orphans count as items, noted as `(N without .trashinfo)` per root and as `orphans` in JSON.
 
-The optional `rtrash-hud` program prints that same per-root item count and reclaimable size. It does not take the trash lock or rewrite `directorysizes`, and it has no age or size filter (`--older-than`, `--newer-than`, `--larger-than` and `--smaller-than` are unrecognized options and the program exits 2). It is a workspace member and not a default one, so `cargo build` of the CLI does not build it and the musl tarball does not ship it. Build it with `cargo build -p rtrash-hud`. `crates/rtrash-hud/rtrash-hud.desktop` is a desktop launcher; `desktop-file-validate` checks that file. The program calls the status library for the numbers and does not parse `.trashinfo` files itself. It reads a FreeDesktop trash, not the Finder Trash or the Recycle Bin. On macOS, where Finder is the default, pass `--trash-dir` or set `RTRASH_MACOS_TRASH=freedesktop` (or `macos.trash = "freedesktop"`). Its `--json` object uses `items`, `bytes`, and `roots` (`path`, `items`, `bytes`, `orphans`, `dangling`), not the `total_items`, `total_bytes`, and `fs_*` names of `status --json`. With no trash found, the text display writes `No trash directories found` and `Total: 0 items (0 B)` to stderr. A `--trash-dir` that is not a trash prints `rtrash: ignoring --trash-dir='...'` (the path in single quotes). When that pin is the only one, it then prints `rtrash-hud: no valid --trash-dir pins` and exits 2. Beside a valid trash it exits 0 and prints only the ignoring line. With `--json`, both this program and `rtrash status` write only their JSON object to stdout and leave stderr empty. This program prints `{"items":0,"bytes":0,"roots":[]}`. `rtrash status --json` prints its own object, with an empty `roots` array and `total_items` and `total_bytes` of 0.
+The optional `rtrash-hud` program prints that same per-root item count and reclaimable size. It does not take the trash lock or rewrite `directorysizes`, and it has no age or size filter (`--older-than`, `--newer-than`, `--larger-than` and `--smaller-than` are unrecognized options and the program exits 2). It is a workspace member and not a default one, so `cargo build` of the CLI does not build it and the musl tarball excludes it. Build it with `cargo build -p rtrash-hud`. `crates/rtrash-hud/rtrash-hud.desktop` is a desktop launcher; `desktop-file-validate` checks that file. The program calls the status library for the numbers and does not parse `.trashinfo` files itself. It reads a FreeDesktop trash, not the Finder Trash or the Recycle Bin. On macOS, where Finder is the default, pass `--trash-dir` or set `RTRASH_MACOS_TRASH=freedesktop` (or `macos.trash = "freedesktop"`). Its `--json` object uses `items`, `bytes`, and `roots` (`path`, `items`, `bytes`, `orphans`, `dangling`), not the `total_items`, `total_bytes`, and `fs_*` names of `status --json`. With no trash found, the text display writes `No trash directories found` and `Total: 0 items (0 B)` to stderr. A `--trash-dir` that is not a trash prints `rtrash: ignoring --trash-dir='...'` (the path in single quotes). When that pin is the only one, it then prints `rtrash-hud: no valid --trash-dir pins` and exits 2. Beside a valid trash it exits 0 and prints only the ignoring line. With `--json`, both this program and `rtrash status` write only their JSON object to stdout and leave stderr empty. This program prints `{"items":0,"bytes":0,"roots":[]}`. `rtrash status --json` prints its own object, with an empty `roots` array and `total_items` and `total_bytes` of 0.
 
 ### `rtrash du [PATH]...`
 
@@ -393,7 +393,7 @@ Finds what to delete. It walks each `PATH` (default `.`) in parallel and lists t
 | `rtrash du -f base.snap` | List the largest directories from a snapshot without scanning; an ncdu export (`ncdu -o`, `gdu -o`, compressed `ncdu -c -o`, or ncdu 2's binary `ncdu -O`) works too, here and in `du diff` |
 | `rtrash du -f base.snap -i` | Browse a snapshot or ncdu export in the explorer, read-only and with no scan (ncdu #247): its directories open from the file, so they need not exist any more |
 | `rtrash du --stacks ~ \| inferno-flamegraph --countname=bytes > du.svg` | Folded stacks of each directory's own bytes for a flame graph (`flamegraph.pl`, inferno, speedscope); works with `-f FILE` |
-| `rtrash du -i ~/src` | Explore one directory at a time, like ncdu (`du -i ~/src ~/work`, as `dua i a b`, opens on a view with one row per directory): `d` trashes in the background, one row at a time, with a count of the rows and bytes left and of the bytes copied of a row that crosses file systems (`q` stops it, and a row partway through its copy stays whole in place; a row that stays says why, `e` lists every one, and marks wait until the delete ends), `u` undoes, `r` rescans, and `s`, `n`, `C` and `M` sort by size, name, item count or newest change, `S` switches between disk use and apparent size, `i` shows a row's details, `/` filters the directory by name or glob, `.` hides names that start with a dot, `%` cycles each row's share between a bar, a percent, both and neither (ncdu's `g`), `L` draws the bars on a log scale so small rows still show (ncdu #75), `p` quits and prints the marked paths (with `?` for each control character when stdout is a terminal, dua #365), `y` copies them to the clipboard (OSC 52), `E` writes the directory as a `du -o` snapshot file from the scan in memory, for `du -f` and `du diff` (ncdu #174), or on the view above two or more directories all of them as one snapshot, `b` opens a shell in the directory, as in ncdu and gdu, `v` shows a file in `$PAGER`, and `o` opens a row with its default program or `$RTRASH_OPENER` (gdu's `v` and `o`, gdu #584); Ctrl-L redraws the screen and Ctrl-Z suspends to the shell until `fg`, as in dua (Windows has no job control, so Ctrl-Z does nothing there); a scan or delete of 10 s or more rings the bell when it ends (dua #347; `RTRASH_NOTIFY` or config `notify` = `off`, `bell`, `osc9` or `osc777`, `notify_after` the seconds); rows carry size bars, artefact and git badges, and `reap:NAME` on a directory a reap profile empties by age (gdu #695). Directories open at once and scan in the background, so you can browse before the sizes are in; `q` or Ctrl-C stops a running scan and keeps its partial sizes |
+| `rtrash du -i ~/src` | Explore one directory at a time, like ncdu (`du -i ~/src ~/work`, as `dua i a b`, opens on a view with one row per directory): `d` trashes in the background, one row at a time, with a count of the rows and bytes left and of the bytes copied of a row that crosses file systems (`q` stops it, and a row partway through its copy stays whole in place; a row that stays says why, `e` lists every one, and marks wait until the delete ends), `u` undoes, `r` rescans, and `s`, `n`, `C` and `M` sort by size, name, item count or newest change, `S` switches between disk use and apparent size, `i` shows a row's details, `/` filters the directory by name or glob, `.` toggles dotfiles, `%` cycles each row's share between a bar, a percent, both and neither (ncdu's `g`), `L` draws the bars on a log scale so small rows still show (ncdu #75), `p` quits and prints the marked paths (with `?` for each control character when stdout is a terminal, dua #365), `y` copies them to the clipboard (OSC 52), `E` writes the directory as a `du -o` snapshot file from the scan in memory, for `du -f` and `du diff` (ncdu #174), or on the view above two or more directories all of them as one snapshot, `b` opens a shell in the directory, as in ncdu and gdu, `v` shows a file in `$PAGER`, and `o` opens a row with its default program or `$RTRASH_OPENER` (gdu's `v` and `o`, gdu #584); Ctrl-L redraws the screen and Ctrl-Z suspends to the shell until `fg`, as in dua (Windows has no job control, so Ctrl-Z does nothing there); a scan or delete of 10 s or more rings the bell when it ends (dua #347; `RTRASH_NOTIFY` or config `notify` = `off`, `bell`, `osc9` or `osc777`, `notify_after` the seconds); rows carry size bars, artefact and git badges, and `reap:NAME` on a directory a reap profile empties by age (gdu #695). Directories open at once and scan in the background, allowing navigation before the sizes finish; `q` or Ctrl-C stops a running scan and keeps its partial sizes |
 | `rtrash du -i --no-delete /srv` | The same explorer, read-only: `d`, `u` and `b` only show a note (config key `no_delete` makes it the default) |
 | `rtrash du --si` | Sizes in powers of 1000 (kB, MB, GB), as disk vendors and `df -H` count; JSON stays in bytes (config key `si`) |
 
@@ -401,7 +401,7 @@ Symlinks are not followed unless `-L`/`--follow-symlinks` is given (a directory 
 
 Filters use gitignore syntax. A pattern without a `/` matches a name at any depth (`--exclude='*.iso'`, `--exclude=node_modules/`); a pattern with a `/` matches the path relative to the scanned `PATH` (`--exclude=/build`, `--exclude='docs/**/*.pdf'`), and an absolute path under `PATH` works too. `-X FILE` reads one pattern per line, with `#` comments and `!` to re-include. An excluded directory is never opened, so filters also speed up a scan, and the total reports how many entries were left out. `--gitignore` applies ignore files only inside git repositories, and a nested repository does not inherit the rules of the one around it, as in git. It reads the `core.excludesFile` of git config, asked of git once per repository, or `~/.config/git/ignore` when that is unset or git is missing, and the `info/exclude` of a linked worktree's main repository. The global file ranks lowest, then `info/exclude`, then each `.gitignore`, as in git. A `!` pattern re-includes what an earlier one left out, and the last pattern that matches decides. Nothing comes back from inside an excluded directory, since git never opens it: `build/` then `!build/keep.txt` keeps nothing. A `PATH` below an excluded directory lists nothing, with a note on stderr. On Unix the match works on bytes, so a pattern with bytes that are not UTF-8 matches names that carry them, and such a byte in an ignore file no longer drops the file.
 
-A filter leaves entries out of the sizes, but trashing a directory takes all of it. So `--print0`, `--pick` and the explorer (`-i`) never offer a directory that holds entries the filters left out: `--print0` and `--pick` drop such rows with a count on stderr, and the explorer refuses to trash one and names it. `--allow-filtered` offers them anyway, and the `--json` row of such a directory counts the entries in `filtered_out`. gdu goes further and refuses every delete while a filter is active; this keeps files and fully shown directories deletable. Age and size filters (`--older-than`, `--since`, `--min-size` and the like) only choose which rows are listed, and every size stays whole, so they hide nothing.
+A filter leaves entries out of the sizes, but trashing a directory takes all of it. So `--print0`, `--pick` and the explorer (`-i`) never offer a directory that holds entries the filters left out: `--print0` and `--pick` drop such rows with a count on stderr, and the explorer refuses to trash one and names it. `--allow-filtered` offers them anyway, and the `--json` row of such a directory counts the entries in `filtered_out`. gdu goes further and refuses every delete while a filter is active; this keeps files and fully shown directories deletable. Age and size filters (`--older-than`, `--since`, `--min-size`, and similar flags) only choose which rows are listed, and every size stays whole, with no entries omitted from totals.
 
 The NOTE column tags regenerable artefacts (`cargo-target`, `node-modules`, `python-cache`, `python-env`, `cmake-build`, `cache`, and a few more listed in `man rtrash`). An artefact is one row; nothing below it is listed on its own, so the list names the `target` directory instead of the largest `.rlib` inside it. Scanning an artefact directly (`rtrash du target`) lists what is inside it, and the total names its kind. Names that are ambiguous on their own (`target`, `build`, `venv`) need a marker file such as `.rustc_info.json`, `CMakeCache.txt` or `pyvenv.cfg`.
 
@@ -507,7 +507,7 @@ Options: `--trash-dir=PATH` (repeatable), `--home-only`, `--cwd-only`.
 
 ### `rtrash who PATH...`
 
-One line per process that holds PATH or anything below it: the path asked about, the process id, the user, the command (the short name, and the command line when it says more), how the path is held, and the path held. A path nobody holds gets one line, `PATH: no process holds this path`. That line says the result is partial when that path could not be checked in full, or when some process could not be inspected. A note on stderr, in `--json` mode too, counts those processes and, for a user who is not root, says to run as root to inspect them. `--json` prints one object, `{"holders": [...], "unreadable": N}`, and nothing else on stdout. Each holder has `pid`, `uid`, `user`, `command`, `cmdline`, `how` and `path`. Exit status is 0 when some process holds a path, 1 when none was seen or the platform cannot tell, and 2 on a usage error. Check stderr for the note about processes that could not be inspected before taking status 1 as proof that a path is free.
+One line per process that holds PATH or anything below it: the path asked about, the process id, the user, the command (the short name, and the command line when it says more), how the path is held, and the path held. A path nobody holds gets one line, `PATH: no process holds this path`. That line says the result is partial when that path could not be checked in full, or when some process could not be inspected. A note on stderr, in `--json` mode too, counts those processes and, for a user who is not root, says to run as root to inspect them. `--json` prints one object, `{"holders": [...], "unreadable": N}`, and nothing else on stdout. Each holder has `pid`, `uid`, `user`, `command`, `cmdline`, `how` and `path`. Exit status is 0 when some process holds a path, 1 when none was seen or the platform cannot tell, and 2 on a usage error. Check stderr for the note about processes that could not be inspected before taking status 1 as confirmation that a path is free.
 
 ### `rtrash undo [BATCH]`
 
@@ -595,22 +595,22 @@ Every question rtrash asks on the command line (`put -i`, `put --inspect`, `empt
 
 ## FreeDesktop durability notes
 
-Previously deferred items are implemented in the shipped put/empty path:
+Previously deferred items are implemented in the current put/empty path:
 
 - **Durable `.trashinfo`:** put `fsync`s the reserved info file (and best-effort the `info/` dir) before moving the payload.
-- **Cross-device fidelity:** a put into a trash on another file system is refused unless `--allow-cross-device` is given. With the flag, and on every restore across file systems, rtrash renames the source aside without replacing an existing name, copies that staged object into a private directory it created, checks it, syncs the copy, and publishes the destination by a rename that also refuses to replace. Where the kernel has no such rename, a regular file or a symbolic link is published by creating that name and then unlinking the old one only when it is still the linked inode. A name that changed is left in place and the new name is removed. A failure while checking that name does the same. If the new name cannot be removed, the trash record stays; when the old name is still the linked inode, the error also names the extra hard link. A directory is refused, because a link cannot publish it. It then fstats the descriptors it held open, comparing size, modification time and change time. That look is best-effort: a descriptor that was already open can still write the same number of bytes after the last look and before the source is removed, and rtrash does not take a write lease. A change the look does see keeps the staged source at a reported path and keeps the trash record. The staging directory is removed only when it is still the directory this move created. The source directory is synced after the staging rename, after the source is removed, and after it is restored. A failure to sync the destination directory after the publish keeps the record as well. The copy keeps bytes, holes in sparse files, mode, owner where allowed, times, extended attributes (which carry access control lists and capabilities on Linux; on macOS the access control list is copied on its own), symlinks as links, named pipes, and hard links inside the tree. Where both sides share one btrfs file system, such as two subvolumes, it clones instead. A tree with a directory this user can't empty is refused before anything moves. A copy that fails partway, or whose size or contents do not match, is removed again and the original stays whole; when that removal itself fails, the partial copy is left at a private name, not published as the trash payload, and the error says where. Once the copy matches, it stays even when the original can't all go, so no file is lost (trash-cli #429).
+- **Cross-device fidelity:** a put into a trash on another file system is refused unless `--allow-cross-device` is given. With the flag, and on every restore across file systems, rtrash renames the source aside without replacing an existing name, copies that staged object into a private directory it created, checks it, syncs the copy, and publishes the destination by a rename that also refuses to replace. Where the kernel has no such rename, a regular file or a symbolic link is published by creating that name and then unlinking the old one only when it is still the linked inode. A name that changed is left in place and the new name is removed. A failure while checking that name does the same. If the new name cannot be removed, the trash record stays; when the old name is still the linked inode, the error also names the extra hard link. A directory is refused, since a link cannot publish it. It then fstats the descriptors it held open, comparing size, modification time and change time. That look is best-effort: a descriptor that was already open can still write the same number of bytes after the last look and before the source is removed, and rtrash does not take a write lease. A change the look does see keeps the staged source at a reported path and keeps the trash record. The staging directory is removed only when it is still the directory this move created. The source directory is synced after the staging rename, after the source is removed, and after it is restored. A failure to sync the destination directory after the publish keeps the record as well. The copy keeps bytes, holes in sparse files, mode, owner where allowed, times, extended attributes (which carry access control lists and capabilities on Linux; on macOS the access control list is copied on its own), symlinks as links, named pipes, and hard links inside the tree. Where both sides share one btrfs file system, such as two subvolumes, it clones instead. A tree with a directory this user can't empty is refused before anything moves. A copy that fails partway, or whose size or contents do not match, is removed again and the original stays whole; when that removal itself fails, the partial copy is left at a private name, not published as the trash payload, and the error says where. Once the copy matches, it stays even when the original can't all go, so no file is lost (trash-cli #429).
 - **Put/empty exclusion:** each trash root takes an exclusive `flock` on `.rtrash.lock` for put and empty so the pair cannot tear mid-operation.
 - **Btrfs multi-subvol topdir:** volume topdir is the **longest mount-point prefix** from `/proc/self/mounts`, not a pure `st_dev` parent walk.
 - **No mount table (Termux):** when `/proc/self/mounts` cannot be read, the volume topdir comes from the `st_dev` parent walk, and `du --devices` lists the file systems of `/`, the home directory and the current directory.
 - **Names that are not UTF-8:** put keeps the bytes of such a name in `files/` and `info/`, so two such names never fold into one. A `.trashinfo` whose `Path=` carries raw bytes from another tool still lists and restores, and an age filter can empty it. Output shows each stray byte as the Unicode replacement character.
 - **Terminal-safe names:** when stdout is a terminal, text output shows control characters and bidirectional overrides in names as `?`, as `ls` does, so a hostile `Path=` in a shared trash can't rewrite the screen or fake rows. Pipes, files, and `--json` keep the raw name.
-- **Default multi-volume empty:** with no `--trash-dir`, empty/list/restore/rm discover home trash plus existing user trash on every non-pseudo mount (including `/`), matching trash-cli’s multi-volume default. Pin with `--trash-dir` in scripts.
+- **Default multi-volume empty:** with no `--trash-dir`, empty/list/restore/rm discover home trash plus existing user trash on every non-pseudo mount (including `/`), matching trash-cli's multi-volume default. Pin with `--trash-dir` in scripts.
 
 ## Limitations
 
 - **Platform:** Linux FreeDesktop is the primary niche. On macOS, plain put, list, restore and empty use the Finder Trash (experimental); `RTRASH_MACOS_TRASH=freedesktop` keeps the FreeDesktop home trash. Windows uses the system Recycle Bin (not FreeDesktop layout).
-- **Restore UI:** bare `rtrash restore` on a TTY opens the **ratatui restore browser** (filter, navigate, multi-restore). Use `--plain` or a piped index for non-interactive selection. Scripts and path restore stay first-class.
-- **Not a general soft-delete database:** only the FreeDesktop on-disk layout.
+- **Restore UI:** bare `rtrash restore` on a TTY opens the **ratatui restore browser** (filter, navigate, multi-restore). Use `--plain` or a piped index for non-interactive selection; scripts and path restore remain primary interfaces.
+- **Layout scope:** implements the FreeDesktop on-disk trash layout rather than a general soft-delete database.
 - **Across file systems:** hard links to files outside the trashed tree become separate copies, the copy leaves out an extended attribute the target refuses, sockets fail, and device nodes need privilege.
 - **Locks are local `flock`** (advisory on some network FS).
 

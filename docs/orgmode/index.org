@@ -16,14 +16,14 @@
      <!-- light/dark wordmarks for themes that only load img logos -->
      <img class="rt-hero-logo rt-hero-logo-light" src="_static/logo.svg" width="300" height="60" alt="rtrash" />
      <img class="rt-hero-logo rt-hero-logo-dark" src="_static/logo-dark.svg" width="300" height="60" alt="rtrash" />
-     <p class="rt-hero-tagline">One native FreeDesktop trash tool — rm-compatible put, full trash-cli suite, optional Python bindings. Recoverable by design.</p>
+     <p class="rt-hero-tagline">One native FreeDesktop trash tool: rm-compatible put, full trash-cli suite, optional Python bindings. Recoverable by design.</p>
      <div class="rt-hero-pills">
        <span>FreeDesktop</span>
        <span>rm-compatible</span>
        <span>Linux</span>
        <span>Rust + Python</span>
      </div>
-     <p class="rt-hero-demo-caption">put → list → restore → empty</p>
+     <p class="rt-hero-demo-caption">put -> list -> restore -> empty</p>
      <a class="rt-hero-demo" href="_static/demo/rtrash-quickstart.cast">
        <img class="rt-hero-demo-gif"
             src="_static/demo/rtrash-quickstart.gif"
@@ -32,7 +32,7 @@
      </a>
      <p class="rt-hero-demo-links">
        <a href="_static/demo/rtrash-suite.gif">suite demo</a>
-       · <a href="https://github.com/HaoZeke/rtrash/tree/main/docs/demo">source / re-record</a>
+       | <a href="https://github.com/HaoZeke/rtrash/tree/main/docs/demo">source / re-record</a>
      </p>
    </div>
 #+end_export
@@ -40,11 +40,11 @@
 ** Why rtrash
 
 Permanent =os.remove= / bare =rm= is instant and unforgiving.
-Desktop environments already share a FreeDesktop trash layout — *rtrash* is a single Rust binary (and library) that puts files there with *GNU rm–shaped* flags, then lists, restores, empties, and selectively purges like the trash-cli suite — without CPython startup on every call.
+Desktop environments already share a FreeDesktop trash layout. *rtrash* is a single Rust binary (and library) that puts files there with *GNU rm-shaped* flags, then lists, restores, empties, and selectively purges like the trash-cli suite, without CPython startup on every call.
 
 | Need | Use |
 |------+-----|
-| Safer interactive delete | =rtrash path= or multi-call =rm= → trash |
+| Safer interactive delete | =rtrash path= or multi-call =rm= -> trash |
 | Scripts / tests | pin with =--trash-dir= ; isolate =XDG_DATA_HOME= |
 | Python instead of permanent unlink | =rtrash.unlink(path)= after =import rtrash= |
 | See reclaim before empty | =rtrash empty --dry-run= |
@@ -77,7 +77,7 @@ Details, multi-call symlinks, and MSRV: [[file:getting-started.org][Getting star
 - *Dry-run reclaim*: =empty -n= reports approximate space that would be freed
 - *Python*: in-process =unlink= / =rmtree= over the same core as the CLI
 
-Honest comparison to trash-cli (measured on the project build host): [[file:benchmarks.org][Benchmarks]].
+Measured comparison to trash-cli: [[file:benchmarks.org][Benchmarks]].
 Safety model vs permanent delete: [[file:architecture.org][Architecture]].
 
 ** Documentation map
@@ -134,4 +134,4 @@ Safety model vs permanent delete: [[file:architecture.org][Architecture]].
 
 - Repository: https://github.com/HaoZeke/rtrash
 - License: MIT
-- Org sources for this site: =docs/orgmode/= (export → Sphinx / Shibuya)
+- Org sources for this site: =docs/orgmode/= (export -> Sphinx / Shibuya)
