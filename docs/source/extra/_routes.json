@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "include": ["/", "/index.html", "/.well-known/*"],
+  "exclude": [
+    "/.well-known/security.txt",
+    "/.well-known/agent-skills/*"
+  ]
+}

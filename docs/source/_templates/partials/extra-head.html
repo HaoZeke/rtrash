@@ -1,6 +1,8 @@
 {% set card = (meta.cover or meta.image) if meta else "https://rtrash.rgoswami.me/_static/preview.png" %}
 {% set desc = meta.description if (meta and meta.description) else "Native Rust FreeDesktop trash CLI and Python bindings with rm-compatible put, full trash-cli suite, and fast parallel empty." %}
 {% set canonical_href = pageurl if pageurl else "https://rtrash.rgoswami.me/" %}
+<meta name="color-scheme" content="light dark">
+<link rel="alternate" type="text/markdown" href="/llms.txt" title="LLMs summary">
 {% if pagename in ("search", "genindex", "py-modindex") %}
 <link rel="canonical" href="{{ canonical_href|e }}">
 <meta name="description" content="{{ desc|e }}">
@@ -29,6 +31,7 @@
 <script defer src="https://antics-api.turtletech.us/antics.js" data-token="7b3fea123aa1480f89937f69bcd3506c" data-errors="true"></script>
 <script>window.antics=window.antics||{event:function(){}};document.addEventListener('click',function(e){var a=e.target.closest('a');if(a&&a.hostname!==location.hostname)antics.event('Outbound Link',{url:a.href})});</script>
 <script defer src="https://snapper.turtletech.us/sembr.js" data-sembr-engine="wasm"></script>
+<script defer src="{{ pathto('_static/js/webmcp.js', 1) }}"></script>
 <style>
 .manual-services{display:flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:.5rem 1rem;padding:1rem 0;max-width:100%;box-sizing:border-box}
 .manual-services a{display:inline-flex;align-items:center;min-height:44px;max-width:100%}
